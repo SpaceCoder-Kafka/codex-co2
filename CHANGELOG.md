@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.3
+
+Update the public app version to 0.6.3 (build 43).
+
 ## 0.6.2
 
 [中文版 →](https://github.com/SpaceCoder-Kafka/codex-co2/blob/main/docs/release-notes/v0.6.2-zh.md)
