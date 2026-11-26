@@ -8,6 +8,7 @@ import path from 'node:path';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { InviteRecovery } from '../lib/invite-recovery.mjs';
 import { clearRecoveryStore, openRecoveryStore } from '../lib/recovery-store.mjs';
+import { e2ee } from '../lib/e2ee.mjs';
 
 const DAY = 86400000, HOUR = 3600000;
 const origin = 'http://192.168.1.20:47870';
@@ -30,7 +31,7 @@ async function fixture(t) {
     title: 'Synthetic selected conversation', ownerName: 'Synthetic host', requireApproval: true,
     intranetOnly: true, inviteLifetime: '1d', inviteExpiresAt: now + DAY,
     expiresAt: now + HOUR, state: 'online', origin, ...overrides });
-  const request = source => ({ roomId: source.roomId, inviteToken: source.inviteToken,
+  const request = source => ({ sealKey: e2ee.recoveryKeyPair().pub, roomId: source.roomId, inviteToken: source.inviteToken,
     requestId: randomUUID(), receiptToken: secret(), visitorToken: secret(), name: 'Synthetic visitor' });
   return { root, directory, file, open, room, request, now: () => now, advance: value => { now += value; } };
 }
@@ -152,14 +153,14 @@ test('approved URLs and unused or consumed admission grants never survive servic
   first.registerRoom(source); first.updateRoom(source.roomId, { state: 'revoked', endReason: 'interrupted' });
   const requests = [f.request(source), f.request(source)];
   const target = f.room(); first.registerRoom(target);
-  const inviteUrl = `${origin}/#room=${target.roomId}&invite=${target.inviteToken}&scope=synthetic-scope`;
+  const key = e2ee.newKey(), inviteUrl = `${origin}/#room=${target.roomId}&invite=${target.inviteToken}&scope=synthetic-scope&k=${key}`;
   for (const request of requests) {
     first.request(request, origin); first.beginApproval(request.requestId);
     assert.equal(first.approve(request.requestId, { ...target, inviteUrl }), true);
   }
   assert.ok(first.consumeGrant(target.roomId, hash(requests[0].visitorToken)));
   const snapshot = await fs.readFile(f.file, 'utf8');
-  for (const value of [source.inviteToken, target.inviteToken, inviteUrl, ...requests.flatMap(request => [request.receiptToken, request.visitorToken])]) {
+  for (const value of [source.inviteToken, target.inviteToken, inviteUrl, key, ...requests.flatMap(request => [request.receiptToken, request.visitorToken])]) {
     assert.equal(snapshot.includes(value), false);
   }
   assert.equal(snapshot.includes('targetRoomId'), false);

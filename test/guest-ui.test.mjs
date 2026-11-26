@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import MarkdownIt from 'markdown-it';
+import { e2ee } from '../lib/e2ee.mjs';
 
 // Exercise the real browser script with synthetic UI/transport only. These tests
 // establish rendering decisions, not mobile browser layout or live transport.
@@ -13,6 +14,12 @@ const notificationScript = fs.readFileSync(new URL('../public/notifications.js',
 const imageScript = fs.readFileSync(new URL('../public/images.js', import.meta.url), 'utf8');
 const markdownScript = fs.readFileSync(new URL('../public/markdown.js', import.meta.url), 'utf8');
 const inviteRecoveryScript = fs.readFileSync(new URL('../public/invite-recovery.js', import.meta.url), 'utf8');
+
+// Every synthetic room uses this invitation key. The socket below plays the
+// host side of the sealed protocol, so tests keep reading plaintext frames.
+const KEY = e2ee.newKey();
+const withKey = invitation => /[#&]invite=[A-Za-z0-9_-]{32,}/.test(invitation) && !/[#&]k=/.test(invitation) ? `${invitation}&k=${KEY}` : invitation;
+const recoverySealKeys = new Map();
 
 class Element {
   constructor(tag = 'div') {
@@ -49,7 +56,8 @@ function nodesByClass(node, name) {
 }
 
 function browser({ storage = new Map(), persistentStorage = new Map(), storageBlocked = false, sessionStorageBlocked = false, viewport = null, notification = null, focused = true, markdown = false, inviteRecovery = false, previewLoader = undefined,
-  invitation = `#room=synthetic-room&invite=${'x'.repeat(43)}` } = {}) {
+  invitation: requestedInvitation = `#room=synthetic-room&invite=${'x'.repeat(43)}`, rawInvitation = false, e2eeLoaded = true } = {}) {
+  const invitation = rawInvitation ? requestedInvitation : withKey(requestedInvitation);
   const urls = { created: [], revoked: [] };
   class PreviewURL extends URL {
     static createObjectURL(blob) { const url = `blob:synthetic-${urls.created.length}`; urls.created.push({ url, size: blob.size, blob }); return url; }
@@ -67,13 +75,42 @@ function browser({ storage = new Map(), persistentStorage = new Map(), storageBl
   class Socket {
     static OPEN = 1;
     constructor(url) {
-      Object.assign(this, { url: String(url), readyState: 0, listeners: new Map(), sent: [] });
+      Object.assign(this, { url: String(url), readyState: 0, listeners: new Map(), sent: [], frames: [], host: null, identity: null });
       sockets.push(this);
     }
     addEventListener(name, listener) { this.listeners.set(name, listener); }
-    send(raw) { assert.equal(this.readyState, 1); this.sent.push(JSON.parse(raw)); }
+    send(raw) {
+      assert.equal(this.readyState, 1);
+      const frame = JSON.parse(raw); this.frames.push(frame);
+      if (frame.type === 'join') { this.join = frame; this.sent.push(frame); return; }
+      if (frame.type === 'request' && frame.sealKey) recoverySealKeys.set(frame.requestId, frame.sealKey);
+      if (frame.type === 'hello') {
+        const accepted = e2ee.hostAccept({ key: KEY, roomId: this.join.roomId, guestId: this.guestId, hello: frame });
+        this.host = accepted.session;
+        this.receive({ type: 'handshake', payload: accepted.message });
+        return;
+      }
+      if (frame.type === 'sealed') {
+        const { message, lane } = this.host.open(frame);
+        assert.equal(lane, message.type === 'upload-chunk' ? 'upload' : 'default');
+        if (message.type === 'identity') { this.identity = message; return; }
+        this.sent.push(message); return;
+      }
+      this.sent.push(frame);
+    }
     open() { this.readyState = 1; this.listeners.get('open')?.(); }
-    receive(message) { this.listeners.get('message')?.({ data: JSON.stringify(message) }); }
+    receive(message) {
+      // The relay always sends pending (and so the handshake) before admission.
+      if (message.type === 'admitted' && !this.host && !this.guestId && this.join) this.receive({ type: 'pending', guestId: message.guestId ?? 'synthetic-guest' });
+      if (message.type === 'pending') this.guestId = message.guestId;
+      if (message.type === 'data' && this.host && message.payload && typeof message.payload === 'object' && message.payload.type !== 'sealed') {
+        message = { ...message, payload: this.host.seal(message.payload) };
+      }
+      if (message.type === 'recovery-request' && message.status === 'approved' && !message.sealedKey && recoverySealKeys.has(message.requestId)) {
+        message = { ...message, sealedKey: e2ee.sealRecoveryKey({ key: KEY, recipient: recoverySealKeys.get(message.requestId), requestId: message.requestId }) };
+      }
+      this.listeners.get('message')?.({ data: JSON.stringify(message) });
+    }
     close() { this.readyState = 3; this.listeners.get('close')?.(); }
   }
   const hash = invitation;
@@ -111,7 +148,7 @@ function browser({ storage = new Map(), persistentStorage = new Map(), storageBl
     window: {
       ...(viewport ? { visualViewport: viewport } : {}),
       ...(notification ? { Notification: notification } : {}),
-      location, focus() {}, co2PreviewLoader: previewLoader,
+      location, focus() {}, co2PreviewLoader: previewLoader, ...(e2eeLoaded ? { Co2E2EE: e2ee } : {}),
       history: { replaceState(_state, _title, url) {
         const next = new URL(url, location.href);
         location.href = next.href; location.hash = next.hash;
@@ -297,10 +334,14 @@ test('download is available before an explicit native launch, which requires a f
   const ticket = socket.sent.at(-1).ticket;
   assert.deepEqual(socket.sent.at(-1), { type: 'import-offer', ticket });
   assert.match(ticket, /^[a-f0-9]{64}$/);
+  // The one-time import key reaches the host sealed, and the relay sees only the ticket.
+  const { key } = socket.sent.at(-2);
+  assert.deepEqual(socket.sent.at(-2), { type: 'import-key', key }); assert.equal(e2ee.validKey(key), true);
+  assert.equal(socket.frames.at(-2).type, 'sealed'); assert.equal(JSON.stringify(socket.frames).includes(key), false);
   const target = new URL(page.appLaunches[0]);
   assert.equal(target.protocol, 'codex-co2:');
   assert.equal(target.hostname, 'import');
-  assert.deepEqual([...target.searchParams], [['origin', 'https://synthetic.invalid'], ['ticket', ticket]]);
+  assert.deepEqual([...target.searchParams], [['origin', 'https://synthetic.invalid'], ['ticket', ticket], ['key', key]]);
   assert.equal(target.hash, '');
   ui['retry-codex-import'].click();
   const next = socket.sent.at(-1).ticket;
@@ -526,7 +567,8 @@ test('approval changes only the invitation and applicant credential; admission a
   // Refresh before confirmation must still find the original recovery receipt.
   assert.equal(new URLSearchParams(page.hash.slice(1)).get('room'), 'synthetic-room');
   confirmIdentity(joined, 'updated-scope');
-  assert.equal(page.hash, new URL(updatedInvitation).hash);
+  // The recovered key was sealed to this browser; it now rejoins the fragment.
+  assert.equal(page.hash, `${new URL(updatedInvitation).hash}&k=${KEY}`);
   assert.ok(!page.hash.includes(request.visitorToken));
 });
 
@@ -780,7 +822,7 @@ test('a valid same-document invitation reloads once without sending or mixing ol
   page.elements['proposal-form'].trigger('submit');
   socket.receive({ type: 'revoked' });
   const sent = socket.sent.length;
-  const nextHash = `#room=new-synthetic-room&invite=${'n'.repeat(43)}`;
+  const nextHash = `#room=new-synthetic-room&invite=${'n'.repeat(43)}&k=${KEY}`;
   assert.equal(new URLSearchParams(page.hash.slice(1)).get('room'), 'synthetic-room');
   page.navigateHash(nextHash);
   assert.equal(page.reloadCount, 1);
@@ -1157,7 +1199,10 @@ test('new temporary origin accepts an explicit recovery credential; it remains s
   page.elements['recovery-input'].trigger('input'); assert.equal(page.elements['display-name'].required, false);
   page.elements['join-form'].trigger('submit'); page.sockets[0].open();
   const join = page.sockets[0].sent[0]; assert.equal(join.sessionId, credential);
-  assert.equal(join.name, '恢复中的同伴');
+  // The relay sees no display name; it travels in the sealed identity message.
+  assert.equal(join.name, undefined); assert.equal(join.e2ee, true);
+  page.sockets[0].receive({ type: 'pending', guestId: 'synthetic-guest' });
+  assert.equal(page.sockets[0].identity.name, '恢复中的同伴');
   assert.equal(new URLSearchParams(page.hash.slice(1)).get('room'), 'synthetic-room');
   assert.ok(!page.hash.includes(credential));
   assert.equal(page.elements['recovery-input'].value, '');
@@ -2143,4 +2188,57 @@ test('cross-chat delivery intent remains a user message and omitted activity cou
   assert.equal(page.elements['history-note'].hidden, false);
   assert.match(page.elements['history-note'].textContent, /14 条较早活动/);
   assert.match(page.elements.messages.textContent, /合成审查输入.*合成审查结果/s);
+});
+
+test('relay-visible frames carry no transcript, proposal text, display name or invitation key', () => {
+  const page = browser(), socket = page.join();
+  assert.deepEqual(Object.keys(socket.frames[0]).sort(), ['e2ee', 'inviteToken', 'roomId', 'sessionId', 'type']);
+  snapshot(socket, 1, [prompt, reply('私密的合成回复')], 'idle');
+  page.elements['proposal-text'].value = '私密的合成建议'; page.elements['proposal-form'].trigger('submit');
+  assert.ok(socket.sent.some(m => m.type === 'proposal' && m.text === '私密的合成建议'));
+  const relayView = JSON.stringify(socket.frames);
+  for (const secret of ['私密的合成建议', '合成访客', KEY]) assert.equal(relayView.includes(secret), false, secret);
+  assert.deepEqual([...new Set(socket.frames.map(frame => frame.type))].sort(), ['hello', 'join', 'sealed']);
+  assert.deepEqual(page.messages().at(-1), '私密的合成回复');
+});
+
+test('an invitation without its key never connects, and a missing crypto bundle fails closed', () => {
+  for (const options of [{ rawInvitation: true }, { e2eeLoaded: false }]) {
+    const page = browser(options);
+    page.elements['display-name'].value = '合成访客'; page.elements['join-form'].trigger('submit');
+    assert.equal(page.sockets.length, 0);
+    assert.equal(page.elements['join-button'].disabled, true);
+  }
+  const missing = browser({ rawInvitation: true });
+  assert.match(missing.elements.notice.textContent, /缺少加密密钥/);
+});
+
+test('unsealed relay content is never rendered and tampering drops the connection without replay', () => {
+  const page = browser(), socket = page.join();
+  snapshot(socket, 1, [prompt], 'idle');
+  // Bypass the synthetic host: a relay injects a plaintext snapshot.
+  socket.listeners.get('message')({ data: JSON.stringify({ type: 'data', payload: { type: 'snapshot', title: 'x', status: 'idle', revision: 2,
+    items: [reply('relay-injected')] } }) });
+  assert.ok(!page.messages().includes('relay-injected'));
+  assert.equal(socket.readyState, 3);
+  assert.match(page.elements.notice.textContent, /加密校验/);
+});
+
+test('a host that cannot prove the invitation key, or reports a failed handshake, ends access', () => {
+  const forged = browser(), e = forged.elements;
+  e['display-name'].value = '合成访客'; e['join-form'].trigger('submit');
+  const socket = forged.sockets[0]; socket.open();
+  socket.send = raw => { socket.frames.push(JSON.parse(raw)); };
+  socket.receive({ type: 'pending', guestId: 'synthetic-guest' });
+  const hello = socket.frames.find(frame => frame.type === 'hello');
+  const other = e2ee.newKey(), wrong = e2ee.hostAccept({ key: other, roomId: 'synthetic-room', guestId: 'synthetic-guest',
+    hello: e2ee.guestHello({ key: other, roomId: 'synthetic-room', guestId: 'synthetic-guest' }).message });
+  assert.ok(hello);
+  socket.listeners.get('message')({ data: JSON.stringify({ type: 'handshake', payload: wrong.message }) });
+  assert.equal(e['connection-label'].textContent, '加密连接失败');
+  assert.ok(!socket.frames.some(frame => frame.type === 'sealed'), 'no identity is sent to an unauthenticated host');
+
+  const reported = browser(), guest = reported.join({ admitted: false });
+  guest.receive({ type: 'e2ee-failed' });
+  assert.equal(reported.elements['connection-label'].textContent, '加密连接失败');
 });

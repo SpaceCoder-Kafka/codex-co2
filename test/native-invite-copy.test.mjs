@@ -22,7 +22,7 @@ test('native invitation copying accepts LAN HTTP and public HTTPS, reports the r
 let board = NSPasteboard(name: NSPasteboard.Name("co2-synthetic-copy-" + UUID().uuidString))
 defer { board.releaseGlobally() }
 let token = String(repeating: "A", count: 43)
-let fragment = "room=123e4567-e89b-42d3-a456-426614174000&invite=" + token
+let fragment = "room=123e4567-e89b-42d3-a456-426614174000&invite=" + token + "&k=" + token
 let scope = "123e4567-e89b-42d3-a456-426614174001"
 let hosts = ["https://synthetic.example/", "http://192.168.40.20:35001/", "http://10.5.0.20:8080/", "http://172.16.40.20:8080/", "http://172.31.1.2:8080/",
     "http://synthetic-mac.local:35001/", "http://a.local:8080/", "http://v4-c0a82814.synthetic-co2-35001.local:35001/"]
@@ -33,7 +33,8 @@ for (index, host) in hosts.enumerated() {
     precondition(result["ok"] as? Bool == true)
     precondition(board.string(forType: .string) == url)
 }
-precondition(InvitationClipboard.accepts("https://synthetic.example/#room=old_room-123&invite=" + token))
+precondition(InvitationClipboard.accepts("https://synthetic.example/#room=old_room-123&invite=" + token + "&k=" + token))
+precondition(!InvitationClipboard.accepts("https://synthetic.example/#room=old_room-123&invite=" + token), "a link without its key is refused")
 let invalid = [
     "http://203.0.113.1:8080/#" + fragment,
     "http://127.0.0.1:8080/#" + fragment,
@@ -64,6 +65,8 @@ let invalid = [
     "https://synthetic.example/path#" + fragment,
     "https://synthetic.example/?invite=untrusted#" + fragment,
     "https://synthetic.example/#" + fragment + "&invite=" + token,
+    "https://synthetic.example/#" + fragment + "&k=" + token,
+    "https://synthetic.example/#room=123e4567-e89b-42d3-a456-426614174000&invite=" + token + "&k=invalid",
     "https://synthetic.example/#" + fragment + "&extra=value",
     "https://synthetic.example/#room=missing-token",
     "https://synthetic.example/#invite=" + token,

@@ -36,6 +36,8 @@ test('published service dependency closure is exact while notices retain browser
   const notices = await npmNotices(project);
   assert.match(notices, /mermaid@12\.2\.0/);
   assert.match(notices, /pdfjs-dist@6\.5\.438/);
+  // The guest page's end-to-end encryption is compiled from these packages.
+  for (const name of ['ciphers', 'curves', 'hashes']) assert.match(notices, new RegExp(`@noble/${name}@2\\.4\\.0`));
   assert.match(notices, /LICENSE_JBIG2/);
   assert.doesNotMatch(notices, /\nesbuild@/);
 });

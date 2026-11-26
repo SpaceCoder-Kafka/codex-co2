@@ -8,8 +8,11 @@
   const validToken = value => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
   const validRequestId = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
   const validName = value => typeof value === 'string' && value.trim() && [...value].length <= 40 && !/[\u0000-\u001f\u007f-\u009f]/u.test(value);
+  // sealSecret decrypts the approved invitation's end-to-end key. Records from
+  // older pages lack it; they can still be watched but cannot use the result.
   const validRecord = value => value && validId(value.originalRoomId) && validRequestId(value.requestId)
     && validToken(value.receiptToken) && validToken(value.visitorToken) && validName(value.name)
+    && (value.sealSecret === undefined || validToken(value.sealSecret))
     && Number.isSafeInteger(value.expiresAt) && value.expiresAt > Date.now() && value.expiresAt <= Date.now() + DAY;
   const records = () => {
     try {
@@ -17,6 +20,7 @@
       return Array.isArray(saved) ? saved.filter(validRecord).slice(0, 50).map(value => ({
         originalRoomId: value.originalRoomId, requestId: value.requestId, receiptToken: value.receiptToken,
         visitorToken: value.visitorToken, name: value.name, expiresAt: value.expiresAt, confirmed: value.confirmed === true,
+        ...(value.sealSecret ? { sealSecret: value.sealSecret } : {}),
       })) : [];
     } catch { return []; }
   };
@@ -33,7 +37,7 @@
     } catch { return null; }
   };
 
-  window.createInviteRecovery = ({ invitation, returningVisitor = false, getName, newToken, newRequestId, onRecoverable, onUnavailable, onApproved }) => {
+  window.createInviteRecovery = ({ invitation, e2ee, returningVisitor = false, getName, newToken, newRequestId, onRecoverable, onUnavailable, onApproved }) => {
     const ids = ['invite-recovery-panel', 'invite-recovery-title', 'invite-recovery-description', 'invite-recovery-form',
       'invite-recovery-name', 'invite-recovery-button', 'invite-recovery-feedback', 'invite-recovery-storage'];
     const ui = Object.fromEntries(ids.map(id => [id.replace('invite-recovery-', ''), document.getElementById(id)]));
@@ -107,7 +111,10 @@
           break;
         case 'approved': {
           const next = invitationFrom(message.inviteUrl);
-          if (!next || !Number.isSafeInteger(message.expiresAt) || message.expiresAt <= Date.now() || message.expiresAt > Date.now() + DAY) {
+          // The new invitation's key arrives sealed to this request's key pair.
+          try { if (next) next.key = e2ee.openRecoveryKey({ secret: record.sealSecret, sealed: message.sealedKey, requestId: record.requestId }); }
+          catch { if (next) next.key = ''; }
+          if (!next || !e2ee?.validKey(next.key) || !Number.isSafeInteger(message.expiresAt) || message.expiresAt <= Date.now() || message.expiresAt > Date.now() + DAY) {
             panel('暂时无法更新邀请', '返回的邀请不可用，请联系分享者。'); stop(); return;
           }
           record.confirmed = true; persist(); approved = next;
@@ -165,8 +172,10 @@
         window.clearTimeout(timer); timer = null; lastActivity = Date.now();
         if (queuedRequest && record && canVerify()) {
           queuedRequest = false;
+          let sealKey;
+          try { sealKey = e2ee.recoveryPublic(record.sealSecret); } catch { stop(); panel('无法提交申请', '浏览器缺少加密组件，请刷新页面后重试。'); return; }
           send({ type: 'request', roomId: original.roomId, inviteToken: original.inviteToken,
-            requestId: record.requestId, receiptToken: record.receiptToken, visitorToken: record.visitorToken, name: record.name });
+            requestId: record.requestId, receiptToken: record.receiptToken, visitorToken: record.visitorToken, name: record.name, sealKey });
         } else if (record) send({ type: 'watch', requestId: record.requestId, receiptToken: record.receiptToken });
         else send({ type: 'status', roomId: original.roomId, inviteToken: original.inviteToken });
         heartbeat = window.setInterval(() => {
@@ -190,8 +199,10 @@
       if (!validName(name)) { ui.feedback.textContent = '请填写 1–40 个字符的显示名称。'; ui.name.focus(); return; }
       if (!record) {
         if (recoveryExpiresAt <= Date.now()) { panel('恢复窗口已结束', '请联系分享者发送新的邀请。'); return; }
+        let sealSecret;
+        try { sealSecret = e2ee.recoveryKeyPair().secret; } catch { ui.feedback.textContent = '浏览器缺少加密组件，请刷新页面后重试。'; return; }
         record = { originalRoomId: original.roomId, requestId: newRequestId(), receiptToken: newToken(), visitorToken: newToken(),
-          name, expiresAt: Math.min(Date.now() + DAY, recoveryExpiresAt), confirmed: false };
+          name, expiresAt: Math.min(Date.now() + DAY, recoveryExpiresAt), confirmed: false, sealSecret };
       }
       persist(); queuedRequest = true;
       panel('正在提交申请', '正在联系分享者的 Co² 服务，尚未确认送达。'); connect();

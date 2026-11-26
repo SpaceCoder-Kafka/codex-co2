@@ -7,6 +7,7 @@ import WebSocket from 'ws';
 import { SharedRoom, startOwner, secret } from '../lib/host.mjs';
 import { ScopedThread } from '../lib/scoped-thread.mjs';
 import { startRelay } from '../lib/relay.mjs';
+import { sealedGuest, sealIncoming } from './helpers/e2ee-peers.mjs';
 
 const until = async predicate => {
   for (let i = 0; i < 300; i++) { if (predicate()) return; await delay(10); }
@@ -30,6 +31,7 @@ async function fixture(t) {
   const rpc = new Rpc(), room = new SharedRoom({ relayUrl: 'http://127.0.0.1:1', registrationSecret: secret(), threadId: 'synthetic-thread' });
   room.thread = new ScopedThread({ rpc, threadId: room.threadId }); await room.thread.start(); room.state = 'online';
   room.guests.set('guest', { id: 'guest', participantId: 'synthetic-author', name: 'B', status: 'admitted' });
+  sealIncoming(room);
   t.after(() => room.close());
   const send = (text, extra = {}) => {
     const requestId = randomUUID(), payload = { type: 'proposal', requestId, text, ...extra };
@@ -42,8 +44,12 @@ async function fixture(t) {
 test('default direct input dispatches once to the shared thread and rejects guest capability fields', async t => {
   const { rpc, room, send } = await fixture(t);
   assert.equal(room.view().requireApproval, false);
-  send('invalid', { requireApproval: false }); send('invalid', { threadId: 'other' });
-  room.receive({ type: 'guest-message', guestId: 'guest', payload: { type: 'set-message-policy', requireApproval: false } });
+  // Sealed frames bypass relay validation, so the host closes the connection.
+  const restore = () => room.guests.set('guest', { id: 'guest', participantId: 'synthetic-author', name: 'B', status: 'admitted' });
+  for (const invalid of [() => send('invalid', { requireApproval: false }), () => send('invalid', { threadId: 'other' }),
+    () => room.receive({ type: 'guest-message', guestId: 'guest', payload: { type: 'set-message-policy', requireApproval: false } })]) {
+    invalid(); assert.equal(room.guests.has('guest'), false); restore();
+  }
   assert.equal(room.proposals.size, 0);
   const input = send('Exact synthetic input');
   await until(() => room.proposals.get(input.id)?.status === 'accepted');
@@ -117,7 +123,7 @@ test('authenticated owner configures room policy through WebSocket; admitted gue
   await until(() => messages.some(m => m.type === 'share-result'));
   const room = [...owner.rooms.values()][0]; assert.equal(room.requireApproval, false);
   const guestMessages = [], guest = new WebSocket(relay.url.replace('http:', 'ws:') + '/guest', { origin: relay.url });
-  t.after(() => guest.terminate()); guest.on('message', b => guestMessages.push(JSON.parse(b))); await once(guest, 'open');
+  t.after(() => guest.terminate()); sealedGuest(guest, { key: room.e2eeKey }); guest.on('message', b => guestMessages.push(JSON.parse(b))); await once(guest, 'open');
   guest.send(JSON.stringify({ type: 'join', roomId: room.roomId, inviteToken: room.inviteToken, name: 'Synthetic B' }));
   await until(() => room.guests.size === 1);
   assert.equal(guestMessages.some(m => m.type === 'data'), false);

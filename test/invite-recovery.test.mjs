@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { InviteRecovery } from '../lib/invite-recovery.mjs';
+import { e2ee } from '../lib/e2ee.mjs';
 
 const DAY = 86400000;
 const secret = () => randomBytes(32).toString('base64url');
@@ -17,14 +18,23 @@ function fixture(t, options = {}) {
   const source = room();
   assert.equal(broker.registerRoom(source), true);
   const end = (reason = 'expired') => broker.updateRoom(source.roomId, { state: 'revoked', endReason: reason });
-  const input = (overrides = {}) => ({ type: 'request', roomId: source.roomId, inviteToken: source.inviteToken,
-    requestId: randomUUID(), receiptToken: secret(), visitorToken: secret(), name: 'Synthetic guest', ...overrides });
-  const target = (overrides = {}) => {
-    const next = room(overrides);
-    assert.equal(broker.registerRoom(next), true);
-    return { ...next, inviteUrl: `${next.origin}/#room=${next.roomId}&invite=${next.inviteToken}&scope=synthetic-scope` };
+  // Each request carries the public half of a browser-held recovery key pair.
+  const sealSecrets = new Map();
+  const input = (overrides = {}) => {
+    const pair = e2ee.recoveryKeyPair(), value = { type: 'request', roomId: source.roomId, inviteToken: source.inviteToken,
+      requestId: randomUUID(), receiptToken: secret(), visitorToken: secret(), name: 'Synthetic guest', sealKey: pair.pub, ...overrides };
+    sealSecrets.set(value.requestId, pair.secret);
+    return value;
   };
-  return { broker, source, room, end, input, target, advance: ms => { now += ms; }, now: () => now };
+  // inviteUrl is what the host offers (with k); publicUrl is what the browser may see.
+  const target = (overrides = {}) => {
+    const next = room(overrides), key = e2ee.newKey();
+    assert.equal(broker.registerRoom(next), true);
+    const publicUrl = `${next.origin}/#room=${next.roomId}&invite=${next.inviteToken}&scope=synthetic-scope`;
+    return { ...next, key, publicUrl, inviteUrl: `${publicUrl}&k=${key}` };
+  };
+  const openKey = view => e2ee.openRecoveryKey({ secret: sealSecrets.get(view.requestId), sealed: view.sealedKey, requestId: view.requestId });
+  return { broker, source, room, end, input, target, openKey, advance: ms => { now += ms; }, now: () => now };
 }
 
 test('recovery status verifies invitation and origin before revealing only lifecycle state', t => {
@@ -89,7 +99,10 @@ test('approval binds only the selected requester to one target and watch never r
   const target = f.target();
   assert.equal(f.broker.approve(first.requestId, target), true);
   assert.equal(f.broker.approve(first.requestId, target), false);
-  assert.equal(f.broker.watch(first, origin).inviteUrl, target.inviteUrl);
+  // The browser receives the invitation without k and the key sealed to its own pair.
+  assert.equal(f.broker.watch(first, origin).inviteUrl, target.publicUrl);
+  assert.equal(f.openKey(f.broker.watch(first, origin)), target.key);
+  assert.equal(JSON.stringify(f.broker.watch(first, origin)).includes(target.key), false);
   assert.equal(f.broker.watch(second, origin).inviteUrl, undefined);
   assert.equal(f.broker.consumeGrant(target.roomId, hash(second.visitorToken)), null);
   assert.equal(f.broker.consumeGrant(randomUUID(), hash(first.visitorToken)), null);
@@ -194,4 +207,21 @@ test('request cooling and finite capacities reject new work without deleting pen
   assert.equal(f.broker.registerRoom(f.room()), false);
   assert.equal(f.broker.status(target, origin).status, 'active');
   assert.equal(f.broker.watch(first, origin).status, 'pending');
+});
+
+test('approval requires a recovery seal key and never returns the invitation key in clear', t => {
+  const f = fixture(t); f.end();
+  const legacy = f.input({ sealKey: undefined });
+  delete legacy.sealKey;
+  assert.equal(f.broker.request(legacy, origin).status, 'pending');
+  f.broker.beginApproval(legacy.requestId);
+  const target = f.target();
+  assert.equal(f.broker.approve(legacy.requestId, target), false, 'no public key, no way to deliver k');
+  const sealed = f.input(); f.broker.request(sealed, origin); f.broker.beginApproval(sealed.requestId);
+  assert.equal(f.broker.approve(sealed.requestId, { ...target, inviteUrl: target.publicUrl }), false, 'targets must carry k');
+  assert.equal(f.broker.approve(sealed.requestId, target), true);
+  const view = f.broker.watch(sealed, origin);
+  assert.equal(new URLSearchParams(new URL(view.inviteUrl).hash.slice(1)).has('k'), false);
+  assert.equal(f.openKey(view), target.key);
+  assert.equal(f.broker.request({ ...sealed, sealKey: e2ee.recoveryKeyPair().pub }, origin).status, 'unavailable', 'a retry cannot swap keys');
 });

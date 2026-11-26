@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket, WebSocketServer } from 'ws';
 import { SharedRoom, secret } from '../lib/host.mjs';
 import { GuestPermissions } from '../lib/guest-permissions.mjs';
+import { sealRoomGuests } from './helpers/e2ee-peers.mjs';
 
 const HOUR = 3600000, LEAD = 300000;
 function unit(t, { canRenew = () => true } = {}) {
@@ -150,6 +151,8 @@ test('successful renewal refreshes only online admitted identities whose current
     identities.set(name, guest); permissions.allow(room.admissionScope, guest.resumeHash, guest, expiry);
     if (name !== 'offline') room.guests.set(name, guest);
   }
+  const sealed = sealRoomGuests(room);
+  for (const id of room.guests.keys()) sealed.attach(id);
   permissions.forget(room.admissionScope, identities.get('removed').resumeHash);
   permissions.scopes.find(scope => scope.id === room.admissionScope).grants.find(grant => grant.hash === identities.get('expired').resumeHash).expiresAt = Date.now() - 1;
   room.maybeRenew(); room.confirmRenewal(ack());
@@ -159,7 +162,7 @@ test('successful renewal refreshes only online admitted identities whose current
   assert.equal(permissions.get(room.admissionScope, identities.get('pending').resumeHash).expiresAt, expiry);
   assert.equal(permissions.get(room.admissionScope, identities.get('removed').resumeHash), undefined);
   assert.equal(permissions.get(room.admissionScope, identities.get('expired').resumeHash), undefined);
-  const refreshes = sent.filter(m => m.payload?.type === 'visitor-recovery');
+  const refreshes = sent.map(sealed.open).filter(m => m.payload?.type === 'visitor-recovery');
   assert.equal(refreshes.length, 1); assert.equal(refreshes[0].guestId, online.id);
   assert.equal(refreshes[0].payload.expiresAt, expiry + HOUR);
   assert.equal(refreshes[0].payload.scopeId, room.admissionScope);
@@ -176,7 +179,7 @@ class Rpc extends EventEmitter {
   }
   close() {}
 }
-async function syntheticRelay(t, { supported = true, dropAck = false } = {}) {
+async function syntheticRelay(t, { supported = true, dropAck = false, e2eeCapable = true } = {}) {
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 }); await once(server, 'listening');
   let expiry, renewal;
   const frames = [], sockets = [];
@@ -186,7 +189,8 @@ async function syntheticRelay(t, { supported = true, dropAck = false } = {}) {
       const m = JSON.parse(bytes); frames.push(m);
       if (m.type === 'register') {
         expiry ??= m.expiresAt;
-        ws.send(JSON.stringify({ type: 'registered', roomId: m.roomId, expiresAt: expiry, ...(supported ? { renewalSupported: true } : {}) }));
+        ws.send(JSON.stringify({ type: 'registered', roomId: m.roomId, expiresAt: expiry, ...(supported ? { renewalSupported: true } : {}),
+          ...(e2eeCapable ? { capabilities: ['e2ee'] } : {}) }));
       } else if (m.type === 'renew') {
         expiry = m.expiresAt; renewal = m;
         if (!dropAck) ws.send(JSON.stringify({ type: 'renewed', roomId: room.roomId, requestId: m.requestId, expiresAt: expiry }));
@@ -197,6 +201,7 @@ async function syntheticRelay(t, { supported = true, dropAck = false } = {}) {
   const room = new SharedRoom({ relayUrl: `http://127.0.0.1:${server.address().port}`, registrationSecret: secret(), threadId: 'synthetic',
     permissions: new GuestPermissions(), rpcFactory: async () => new Rpc() });
   t.after(async () => { room.close(); for (const ws of sockets) ws.terminate(); await new Promise(resolve => server.close(resolve)); });
+  if (!e2eeCapable) return { room, frames };
   await room.start();
   return { room, frames, sockets, renewal: () => renewal };
 }
@@ -234,4 +239,13 @@ test('native disconnection cancels pending renewal and a late relay ACK cannot r
   assert.equal(room.closed, true); assert.equal(room.expiresAt, originalExpiry);
   assert.equal(room.permissions.scopes.some(scope => scope.id === room.admissionScope), false);
   assert.equal(room.pendingRenewal, null);
+});
+
+test('a relay without end-to-end encryption cannot carry a room and never receives the key', async t => {
+  const { room, frames } = await syntheticRelay(t, { e2eeCapable: false });
+  await assert.rejects(room.start(), /end-to-end/);
+  assert.equal(room.closed, true); assert.match(room.lastError, /端到端加密/);
+  const register = frames.find(m => m.type === 'register');
+  assert.equal(register.e2ee, true);
+  assert.equal(JSON.stringify(frames).includes(room.e2eeKey), false);
 });

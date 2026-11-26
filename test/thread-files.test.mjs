@@ -13,6 +13,7 @@ import { imageMessageText } from '../lib/thread-images.mjs';
 import { ScopedThread } from '../lib/scoped-thread.mjs';
 import { startRelay } from '../lib/relay.mjs';
 import { SharedRoom, secret } from '../lib/host.mjs';
+import { sealedGuest } from './helpers/e2ee-peers.mjs';
 
 const mp4 = Buffer.from([0, 0, 0, 24, ...Buffer.from('ftypisom'), 0, 0, 0, 0, ...Buffer.from('isommp42')]);
 async function fixture(t) {
@@ -305,6 +306,7 @@ test('real relay sends scoped previews, unknown attachments and original Office 
   t.after(() => room.close());
   const socket = async () => {
     const ws = new WebSocket(relay.url.replace('http:', 'ws:') + '/guest', { origin: relay.url }), messages = [];
+    sealedGuest(ws, { key: room.e2eeKey });
     ws.on('message', b => messages.push(JSON.parse(b))); t.after(() => ws.terminate()); await once(ws, 'open');
     ws.send(JSON.stringify({ type: 'join', roomId: room.roomId, inviteToken: room.inviteToken, name: 'Synthetic guest' }));
     await until(() => messages.some(m => m.type === 'pending')); return { ws, messages };

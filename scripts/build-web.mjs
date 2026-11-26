@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const inputs = ['package-lock.json', 'public/preview-renderers.mjs', 'public/office-preview.mjs', 'public/office-worker.mjs', 'public/xlsx-worker.mjs', 'public/rich-render.mjs', 'public/rich-render.html', 'scripts/build-web.mjs'];
+const inputs = ['package-lock.json', 'public/e2ee-entry.mjs', 'lib/e2ee-protocol.mjs', 'public/preview-renderers.mjs', 'public/office-preview.mjs', 'public/office-worker.mjs', 'public/xlsx-worker.mjs', 'public/rich-render.mjs', 'public/rich-render.html', 'scripts/build-web.mjs'];
 const mime = name => name.endsWith('.html') ? 'text/html; charset=utf-8' : name.endsWith('.css') ? 'text/css; charset=utf-8' : name.endsWith('.ttf') ? 'font/ttf' : /\.(?:bcmap|pfb)$/.test(name) ? 'application/octet-stream' : 'text/javascript; charset=utf-8';
 async function sourceDigest(root) {
   const hash = createHash('sha256');
@@ -30,9 +30,11 @@ export async function buildWeb({ root = projectRoot, publicDir = path.join(root,
   const common = { bundle: true, minify: true, sourcemap: false, platform: 'browser', target: ['chrome120', 'firefox122', 'safari17'], legalComments: 'inline', logLevel: 'silent', plugins: [isolatedDependencies] };
   const result = await build({ ...common, absWorkingDir: root, entryPoints: { previews: 'public/preview-renderers.mjs', 'office.worker': 'public/office-worker.mjs', 'xlsx.worker': 'public/xlsx-worker.mjs' }, outdir: vendor, format: 'esm', splitting: true, outExtension: { '.js': '.mjs' }, chunkNames: 'chunk-[hash]', metafile: true, external: ['node:*', '@napi-rs/canvas'] });
   await build({ ...common, absWorkingDir: root, entryPoints: ['public/rich-render.mjs'], outfile: path.join(vendor, 'rich-render.js'), format: 'iife', external: ['node:*'] });
+  // The guest page loads this classic script before invite-recovery.js and guest.js.
+  await build({ ...common, absWorkingDir: root, entryPoints: ['public/e2ee-entry.mjs'], outfile: path.join(vendor, 'e2ee.js'), format: 'iife' });
   await fs.copyFile(dependencyRequire.resolve('pdfjs-dist/build/pdf.worker.mjs'), path.join(vendor, 'pdf.worker.mjs'));
   const names = Object.keys(result.metafile.outputs).map(name => path.relative(vendor, path.resolve(root, name)));
-  names.push('rich-render.js', 'pdf.worker.mjs');
+  names.push('rich-render.js', 'e2ee.js', 'pdf.worker.mjs');
   const pdfRoot = path.resolve(path.dirname(dependencyRequire.resolve('pdfjs-dist/build/pdf.worker.mjs')), '..');
   for (const [source, destination, allowed] of [['cmaps', 'pdf-cmaps', /\.bcmap$/], ['standard_fonts', 'pdf-fonts', /\.(?:pfb|ttf)$/], ['wasm', 'pdf-codecs', /^(?:jbig2|openjpeg)_nowasm_fallback\.js$/]]) {
     const files = (await fs.readdir(path.join(pdfRoot, source))).filter(name => allowed.test(name)).sort();

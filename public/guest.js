@@ -1,8 +1,12 @@
 // Keep the invitation in the fragment so a reload or bookmark can reopen it.
-// The visitor's personal credential is never part of the URL.
+// The visitor's personal credential is never part of the URL. The end-to-end
+// key `k` is read here and never sent to the relay.
 const fragment = new URLSearchParams(window.location.hash.slice(1));
 let roomId = fragment.get('room') || '';
 let inviteToken = fragment.get('invite') || '';
+let e2eeKey = fragment.get('k') || '';
+const e2ee = window.Co2E2EE;
+let session = null, handshake = null;
 const validScope = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
 let scopeId = validScope(fragment.get('scope')) ? fragment.get('scope') : '';
 
@@ -36,11 +40,11 @@ let uploadEnabled = false, uploadPolicyKnown = false, uploadGeneration = 0, uplo
 let desktopBridge = false, desktopUploads = false;
 const uploadLimit = 32 * 1024 * 1024, uploadChunkBytes = 30 * 1024;
 let documentThumbnailCount = 0;
-function isValidInvitation(room, token) {
+function isValidInvitation(room, token, key) {
   return /^[A-Za-z0-9_-]{1,128}$/.test(room || '')
-    && /^[A-Za-z0-9_-]{32,128}$/.test(token || '');
+    && /^[A-Za-z0-9_-]{32,128}$/.test(token || '') && Boolean(e2ee?.validKey(key));
 }
-let validInvitation = isValidInvitation(roomId, inviteToken);
+let validInvitation = isValidInvitation(roomId, inviteToken, e2eeKey);
 let invitationRecovery = null;
 let invitationReloadPending = false;
 let recoveredInvitationPending = false;
@@ -285,14 +289,25 @@ function updateControls() {
     || socket?.readyState === WebSocket.OPEN;
 }
 
+// Only these frames stay readable by the relay. Everything else is sealed.
+const relayFrames = new Set(['join', 'ping', 'hello', 'import-offer']);
 function send(message) {
   if (socket?.readyState !== WebSocket.OPEN) return false;
   try {
-    socket.send(JSON.stringify(message));
+    let frame = message;
+    if (!relayFrames.has(message.type)) {
+      if (!session || session.broken) return false;
+      frame = session.seal(message, message.type === 'upload-chunk' ? 'upload' : 'default');
+    }
+    socket.send(JSON.stringify(frame));
     return true;
   } catch {
     return false;
   }
+}
+function endSession() { session?.close(); session = null; handshake = null; }
+function e2eeFailed() {
+  setTerminal('无法建立加密连接。请确认打开的是完整邀请链接（包括 k= 部分），或请分享者发送新邀请。', '加密连接失败', { preserveIdentity: true });
 }
 
 function clearConnectionTimer() {
@@ -315,6 +330,7 @@ function detachSocket() {
   pauseUploads();
   clearConnectionTimer();
   stopHeartbeat();
+  endSession();
   const previous = socket;
   socket = null;
   if (previous) previous.close();
@@ -492,6 +508,7 @@ function setTerminal(message, label, { preserveIdentity = false } = {}) {
   hostOnline = false;
   inviteToken = '';
   roomId = '';
+  e2eeKey = '';
   detachSocket();
   ui.messages.replaceChildren();
   images?.clear(); clearRichText(); contentCapabilities = [];
@@ -517,9 +534,9 @@ function useRecoveredInvitation(next, request) {
   if (invitationReloadPending) return;
   cancelReconnect(); detachSocket(); taskNotifications?.reset();
   forgetIdentity();
-  roomId = next.roomId; inviteToken = next.inviteToken; scopeId = next.scopeId;
+  roomId = next.roomId; inviteToken = next.inviteToken; scopeId = next.scopeId; e2eeKey = next.key;
   recoveredInvitationPending = true;
-  validInvitation = isValidInvitation(roomId, inviteToken);
+  validInvitation = isValidInvitation(roomId, inviteToken, e2eeKey);
   terminal = false; connecting = false; admitted = false; hostOnline = false;
   savedVisitor = false; visitorToken = request.visitorToken; displayName = request.name;
   lastRevision = null; receivedSnapshot = false; policyKnown = false; requireApproval = true; desktopBridge = false;
@@ -883,6 +900,11 @@ function handleMessage(message) {
       if (message.heartbeat === true && heartbeatTimer === null) {
         heartbeatTimer = window.setInterval(checkHeartbeat, 25000);
       }
+      if (!session && !handshake) {
+        try { handshake = e2ee.guestHello({ key: e2eeKey, roomId, guestId: message.guestId }); }
+        catch { e2eeFailed(); return; }
+        send(handshake.message);
+      }
       connecting = false;
       admitted = false;
       const restoring = savedVisitor && message.approvalRequired !== true;
@@ -895,7 +917,18 @@ function handleMessage(message) {
       updateControls();
       break;
     }
+    case 'handshake':
+      if (!handshake) return;
+      try { session = handshake.accept(message.payload); handshake = null; }
+      catch { e2eeFailed(); return; }
+      // The display name reaches the host only inside the sealed channel.
+      send({ type: 'identity', name: displayName });
+      break;
+    case 'e2ee-failed':
+      e2eeFailed();
+      break;
     case 'admitted':
+      if (!session) { e2eeFailed(); return; }
       reconnectAttempts = 0; cancelReconnect();
       connecting = false;
       admitted = true;
@@ -960,8 +993,15 @@ function handleMessage(message) {
       notice(typeof message.message === 'string' ? message.message.slice(0, 500) : '操作未完成，请稍后重试。', 'warning');
       break;
     case 'data': {
-      if (!admitted || !message.payload || typeof message.payload !== 'object') return;
-      const payload = message.payload;
+      if (!admitted || !session || !message.payload || typeof message.payload !== 'object') return;
+      // Plaintext content from the relay is never rendered once a key is in use.
+      let payload;
+      try { payload = session.open(message.payload).message; }
+      catch {
+        detachSocket();
+        disconnect('收到的内容未通过加密校验，已断开连接。页面会重新连接，旧建议不会自动重发。');
+        return;
+      }
       if (payload.type === 'upload-policy') {
         const enabled = canPropose() && (!desktopBridge || desktopUploads) && payload.enabled === true
           && payload.maxFileBytes === uploadLimit && payload.maxAttachments === 8 && payload.chunkBytes === uploadChunkBytes;
@@ -1003,6 +1043,7 @@ function handleMessage(message) {
         if (recoveredInvitationPending && persistent) {
           const params = new URLSearchParams({ room: roomId, invite: inviteToken });
           if (recoveryRecord.scopeId) params.set('scope', recoveryRecord.scopeId);
+          params.set('k', e2eeKey);
           window.history.replaceState(null, '', '#' + params.toString());
           recoveredInvitationPending = false;
         }
@@ -1084,7 +1125,8 @@ function connect() {
     if (socket !== current) return;
     clearConnectionTimer();
     lastActivity = Date.now();
-    send({ type: 'join', roomId, inviteToken, name: displayName, sessionId: visitorToken });
+    endSession();
+    send({ type: 'join', roomId, inviteToken, e2ee: true, sessionId: visitorToken });
     setStatus(savedVisitor ? '正在恢复访问' : '等待分享者确认', 'pending');
   });
   current.addEventListener('message', (event) => {
@@ -1184,8 +1226,11 @@ ui['import-to-codex'].addEventListener('click', () => {
 ui['retry-codex-import'].addEventListener('click', () => {
   if (!ui['codex-import-dialog'].open || !canPropose() || !hasImportableContent) return;
   const ticket = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, '0')).join('');
+  // A fresh key per attempt seals the manifest and originals for this
+  // device's Co². The host receives it sealed; the relay never sees it.
+  const importKey = e2ee.newKey();
   activeImportTicket = ticket;
-  if (!send({ type: 'import-offer', ticket })) {
+  if (!send({ type: 'import-key', key: importKey }) || !send({ type: 'import-offer', ticket })) {
     activeImportTicket = null;
     ui['codex-import-status'].textContent = '无法联系共享服务，请在连接恢复后重试。';
     return;
@@ -1195,6 +1240,7 @@ ui['retry-codex-import'].addEventListener('click', () => {
   const target = new URL('codex-co2://import');
   target.searchParams.set('origin', new URL(window.location.href).origin);
   target.searchParams.set('ticket', ticket);
+  target.searchParams.set('key', importKey);
   ui['codex-import-status'].textContent = '请允许浏览器打开 Co²，并在本机确认导入。';
   try {
     window.location.assign(target.href);
@@ -1258,7 +1304,7 @@ window.addEventListener('pageshow', event => {
 });
 window.addEventListener('hashchange', () => {
   const next = new URLSearchParams(window.location.hash.slice(1));
-  if (invitationReloadPending || !isValidInvitation(next.get('room'), next.get('invite'))) return;
+  if (invitationReloadPending || !isValidInvitation(next.get('room'), next.get('invite'), next.get('k'))) return;
   // Same-document invitation navigation must create a fresh page/session. Keep
   // the new fragment for startup to consume; never mix it into the old socket.
   invitationReloadPending = true;
@@ -1313,7 +1359,7 @@ ui['proposal-form'].addEventListener('submit', (event) => {
 });
 
 const returningVisitor = validInvitation && savedVisitor && Boolean(displayName);
-invitationRecovery = window.createInviteRecovery?.({ invitation: { roomId, inviteToken }, returningVisitor,
+invitationRecovery = window.createInviteRecovery?.({ invitation: { roomId, inviteToken }, e2ee, returningVisitor,
   getName: () => displayName || ui['display-name'].value, newToken: newVisitorToken, newRequestId: requestId,
   onRecoverable: reason => {
     setTerminal(reason === 'expired' ? '邀请已到期，可以向分享者申请恢复。' : '共享因故中断，可以向分享者申请恢复。',
@@ -1330,12 +1376,21 @@ if (!returningVisitor && invitationRecovery?.hasRequest) {
   emptyState('等待邀请恢复', '正在查询此前申请的处理结果。');
 } else if (!validInvitation) {
   terminal = true;
+  const missingKey = isValidInvitation(roomId, inviteToken, 'A'.repeat(43)) && !e2ee?.validKey(e2eeKey);
   roomId = '';
   inviteToken = '';
+  e2eeKey = '';
   setStatus('需要邀请链接', 'neutral');
-  notice('请从分享者发来的完整邀请链接打开此页面。');
-  emptyState('这里需要一份邀请', '请让分享者发送邀请链接，打开后即可申请加入。');
-  ui['join-feedback'].textContent = '当前链接没有有效的邀请信息。';
+  if (missingKey) {
+    // Older or truncated links lack the end-to-end key; never join without it.
+    notice('这份邀请缺少加密密钥（k=）。请打开分享者发来的完整链接，或请分享者发送新邀请。');
+    emptyState('邀请链接不完整', '新版 Co² 的邀请包含端到端加密密钥。请让分享者重新复制邀请链接。');
+    ui['join-feedback'].textContent = '当前链接缺少加密密钥。';
+  } else {
+    notice('请从分享者发来的完整邀请链接打开此页面。');
+    emptyState('这里需要一份邀请', '请让分享者发送邀请链接，打开后即可申请加入。');
+    ui['join-feedback'].textContent = '当前链接没有有效的邀请信息。';
+  }
 }
 updateControls();
 resizeComposer();

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **End-to-end encrypt shared conversation content.** Each share now has a key that travels only in the invitation link after `#`. The helper on the host's computer and each guest browser run their own handshake and seal snapshots, messages, attachments, activity details and display names with ChaCha20-Poly1305. The relay, the TLS terminator (including Cloudflare Quick Tunnel) and anyone on an intranet HTTP network see ciphertext plus connection metadata: room IDs, timing, frame sizes and guest counts.
+- **Know the remaining boundary.** The relay or tunnel still serves the guest page. A party that rewrites that page can read the key. Anyone who holds the full invitation link also holds the key, although the host must still admit them.
+- **Breaking: links and relays from earlier versions.** Invitation links without `k=` no longer open; ask for a new invitation. An independently deployed relay must be updated, or sharing stops instead of falling back to plaintext. To import from an encrypted share, the recipient's Co² must be updated too.
+- **Recovered invitations stay sealed.** When the host approves an invitation recovery request, the new key is encrypted to a key pair held only by the requesting browser.
+
 ## 0.6.3
 
 Update the public app version to 0.6.3 (build 43).

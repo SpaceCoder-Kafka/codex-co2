@@ -8,6 +8,8 @@ import { startOwner, secret } from '../lib/host.mjs';
 import { startRelay } from '../lib/relay.mjs';
 import { InviteRecovery } from '../lib/invite-recovery.mjs';
 import { createManagerSettings } from '../lib/manager-settings.mjs';
+import { sealedGuest } from './helpers/e2ee-peers.mjs';
+import { e2ee } from '../lib/e2ee.mjs';
 
 const until = async predicate => {
   for (let i = 0; i < 400; i++) { const value = predicate(); if (value) return value; await delay(5); }
@@ -48,11 +50,20 @@ async function fixture(t, options = {}) {
   };
   const request = async room => {
     const client = await peer(t, relay.url, '/recovery');
+    const seal = e2ee.recoveryKeyPair();
     const input = { type: 'request', roomId: room.roomId, inviteToken: room.inviteToken,
-      requestId: randomUUID(), receiptToken: secret(), visitorToken: secret(), name: 'Same unverified name' };
+      requestId: randomUUID(), receiptToken: secret(), visitorToken: secret(), name: 'Same unverified name', sealKey: seal.pub };
     client.send(input);
     await until(() => client.messages.some(m => m.type === 'recovery-request' && m.status === 'pending'));
-    return { client, input, watch: () => recovery.watch(input, relay.url) };
+    // The approved key never appears in clear; only this request's secret opens it.
+    const withKey = view => {
+      if (view.status !== 'approved') return view;
+      assert.equal(new URLSearchParams(new URL(view.inviteUrl).hash.slice(1)).has('k'), false);
+      const key = e2ee.openRecoveryKey({ secret: seal.secret, sealed: view.sealedKey, requestId: input.requestId });
+      const { sealedKey, ...rest } = view;
+      return { ...rest, inviteUrl: `${view.inviteUrl}&k=${key}` };
+    };
+    return { client, input, watch: () => withKey(recovery.watch(input, relay.url)) };
   };
   const approve = async request => {
     local.send({ type: 'approve-recovery', requestId: request.input.requestId });
@@ -61,6 +72,7 @@ async function fixture(t, options = {}) {
   const join = async (inviteUrl, sessionId = secret()) => {
     const fragment = new URLSearchParams(new URL(inviteUrl).hash.slice(1));
     const guest = await peer(t, relay.url, '/guest');
+    sealedGuest(guest.ws, { key: fragment.get('k') });
     guest.send({ type: 'join', roomId: fragment.get('room'), inviteToken: fragment.get('invite'), name: 'Same unverified name', sessionId });
     const pending = await until(() => guest.messages.find(m => m.type === 'pending'));
     return { ...guest, id: pending.guestId, room: owner.rooms.get(fragment.get('room')) };

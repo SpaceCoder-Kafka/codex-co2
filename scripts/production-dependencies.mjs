@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 const projectRoot = fileURLToPath(new URL('..', import.meta.url));
 
-export const BROWSER_BUILD_DEPENDENCIES = Object.freeze(['dompurify', 'exceljs', 'fflate', 'highlight.js', 'katex', 'mermaid', 'papaparse', 'pdfjs-dist']);
+export const BROWSER_BUILD_DEPENDENCIES = Object.freeze(['@noble/ciphers', '@noble/curves', '@noble/hashes', 'dompurify', 'exceljs', 'fflate', 'highlight.js', 'katex', 'mermaid', 'papaparse', 'pdfjs-dist']);
 const runtimeRoots = ['markdown-it', 'ws'];
 // Reviewed published runtime files, bound to exact locked package versions.
 // Keep the Node import/require exports and the separately served Markdown

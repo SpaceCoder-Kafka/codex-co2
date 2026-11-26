@@ -11,6 +11,7 @@ import { startRelay } from '../lib/relay.mjs';
 import { openShareHistory } from '../lib/share-history.mjs';
 import { GuestPermissions } from '../lib/guest-permissions.mjs';
 import { openMessageAuthorHistory } from '../lib/message-author-history.mjs';
+import { sealedGuest, sealIncoming } from './helpers/e2ee-peers.mjs';
 
 const until = async predicate => {
   for (let i = 0; i < 300; i++) { if (predicate()) return; await delay(10); }
@@ -125,6 +126,7 @@ test('replacement invitations and owner restart recover authors through admitted
   first.rpc.emit('notification', { method: 'turn/started', params: { threadId: 'one', turn: { id: 'live' } } });
   first.rpc.emit('notification', { method: 'item/started', params: { threadId: 'one', turnId: 'live', item: ownerInput } });
   first.guests.set('guest', { id: 'guest', participantId: 'participant', name: '小林', status: 'admitted' });
+  sealIncoming(first);
   first.receive({ type: 'guest-message', guestId: 'guest', payload: { type: 'proposal', requestId: randomUUID(), text: 'Observed guest input' } });
   await until(() => [...first.proposals.values()].some(p => p.status === 'accepted'));
   const assertAuthors = snapshot => {
@@ -146,6 +148,7 @@ test('replacement invitations and owner restart recover authors through admitted
   second.send({ type: 'reshare', threadId: 'one' }); await until(() => second.messages.some(m => m.type === 'share-result'));
   const fresh = [...restarted.rooms.values()][0]; assertAuthors(fresh.thread.snapshot);
   const guest = new WebSocket(relay.url.replace('http:', 'ws:') + '/guest', { origin: relay.url }), messages = [];
+  sealedGuest(guest, { key: fresh.e2eeKey });
   guest.on('message', bytes => messages.push(JSON.parse(bytes))); t.after(() => guest.terminate()); await once(guest, 'open');
   guest.send(JSON.stringify({ type: 'join', roomId: fresh.roomId, inviteToken: fresh.inviteToken, name: '小林', sessionId: secret() }));
   await until(() => messages.some(m => m.type === 'pending'));
@@ -174,6 +177,7 @@ test('personal credential resumes admission across reconnect and replaced invita
   }
   async function join(room, token) {
     const ws = new WebSocket(relay.url.replace('http:', 'ws:') + '/guest', { origin: relay.url }), messages = [];
+    sealedGuest(ws, { key: room.e2eeKey });
     ws.on('message', bytes => messages.push(JSON.parse(bytes))); t.after(() => ws.terminate());
     await once(ws, 'open');
     ws.send(JSON.stringify({ type: 'join', roomId: room.roomId, inviteToken: room.inviteToken, name: 'Same display name', sessionId: token }));

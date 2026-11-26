@@ -36,11 +36,12 @@ struct InvitationClipboard {
         var fields: [String: String] = [:]
         for field in fragment.split(separator: "&", omittingEmptySubsequences: false) {
             let pair = field.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            guard pair.count == 2, ["room", "invite", "scope"].contains(String(pair[0])), fields[String(pair[0])] == nil else { return false }
+            guard pair.count == 2, ["room", "invite", "scope", "k"].contains(String(pair[0])), fields[String(pair[0])] == nil else { return false }
             fields[String(pair[0])] = String(pair[1])
         }
+        // Every current invitation carries its end-to-end key; a link without it cannot join.
         guard let room = fields["room"], room.range(of: "^[A-Za-z0-9_-]{8,128}$", options: .regularExpression) != nil,
-              let invite = fields["invite"], isToken(invite) else { return false }
+              let invite = fields["invite"], isToken(invite), let key = fields["k"], isToken(key) else { return false }
         return fields["scope"].map { $0.range(of: "^[A-Za-z0-9_-]{1,128}$", options: .regularExpression) != nil } ?? true
     }
     static func copy(_ raw: String, to board: NSPasteboard = .general) -> Bool {

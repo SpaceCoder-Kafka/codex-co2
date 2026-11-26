@@ -16,6 +16,7 @@ import { activityItem, activityDetail } from '../lib/thread-activities.mjs';
 import { GuestUploads, attachmentInput } from '../lib/guest-uploads.mjs';
 import { MessageAuthors } from '../lib/message-authors.mjs';
 import { NATIVE_INPUT_DIGEST, NATIVE_INPUT_ID } from '../lib/user-presentation.mjs';
+import { sealedGuest, sealIncoming } from './helpers/e2ee-peers.mjs';
 
 const THREAD = '11111111-1111-4111-8111-111111111111';
 const OTHER = '22222222-2222-4222-8222-222222222222';
@@ -790,6 +791,7 @@ test('only an explicit local decision submits exact text; no guest options or ap
   const scoped = new ScopedThread({ rpc, threadId: THREAD }); t.after(() => { scoped.close(); rpc.close(); }); await scoped.start();
   const room = new SharedRoom({ relayUrl: 'http://127.0.0.1:1', registrationSecret: 'a'.repeat(43), threadId: THREAD, requireApproval: true });
   room.thread = scoped; room.state = 'online'; room.guests.set('guest', { id: 'guest', participantId: 'guest-id', name: 'B', status: 'admitted' });
+  sealIncoming(room);
   const requestId = randomUUID();
   room.receive({ type: 'guest-message', guestId: 'guest', payload: { type: 'proposal', requestId, text: '批准的合成输入' } });
   assert.equal(f.requests.filter(r => r.method === 'thread-follower-start-turn').length, 0);
@@ -906,6 +908,7 @@ test('native connection loss revokes an admitted relay room and pending proposal
     rpcFactory: () => DesktopRpcClient.connect(f.endpoint) });
   await room.start(); t.after(() => room.close());
   const ws = new WebSocket(relay.url.replace('http:', 'ws:') + '/guest', { origin: relay.url });
+  sealedGuest(ws, { key: room.e2eeKey });
   const messages = []; ws.on('message', b => messages.push(JSON.parse(b))); t.after(() => ws.terminate());
   const until = async fn => { for (let i = 0; i < 300; i++) { if (fn()) return; await delay(10); } throw new Error('Relay scenario timed out'); };
   await once(ws, 'open');

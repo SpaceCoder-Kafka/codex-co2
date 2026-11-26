@@ -222,7 +222,8 @@ test('expiry, payload and proposal limits bound relay resources', async t => {
   await guest.next('rate-limited');
   const large = await connect(relay, '/guest');
   const closed = once(large.ws, 'close');
-  large.ws.send('x'.repeat(65 * 1024));
+  // Sealed snapshots need room for base64 ciphertext; the limit is now 96 KiB.
+  large.ws.send('x'.repeat(97 * 1024));
   assert.equal((await closed)[0], 1009);
 });
 

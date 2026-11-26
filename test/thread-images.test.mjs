@@ -12,6 +12,7 @@ import { ScopedThread } from '../lib/scoped-thread.mjs';
 import { projectDesktopThread } from '../lib/desktop-ipc.mjs';
 import { SharedRoom, secret } from '../lib/host.mjs';
 import { startRelay } from '../lib/relay.mjs';
+import { sealedGuest } from './helpers/e2ee-peers.mjs';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLttAAAAABJRU5ErkJggg==', 'base64');
 const imageEntry = file => `## ${path.basename(file)}:\n${file}\nImage attachment: true`;
@@ -307,6 +308,7 @@ test('admitted guest receives bounded PNG chunks through the real relay; arbitra
   rpc.thread.turns[0].items.push({ id: 'reply', type: 'agentMessage', text: `回复图片\n\n![README 页内播放实测](${file})` });
   const room = await new SharedRoom({ relayUrl: relay.url, registrationSecret, threadId: 'selected', rpcFactory: async () => rpc }).start(); t.after(() => room.close());
   const messages = [], guest = new WebSocket(relay.url.replace('http:', 'ws:') + '/guest', { origin: relay.url });
+  sealedGuest(guest, { key: room.e2eeKey });
   t.after(() => guest.terminate()); guest.on('message', b => messages.push(JSON.parse(b))); await once(guest, 'open');
   guest.send(JSON.stringify({ type: 'join', roomId: room.roomId, inviteToken: room.inviteToken, name: 'Synthetic B' }));
   await until(() => room.guests.size === 1); assert.equal(messages.some(m => m.type === 'data'), false);

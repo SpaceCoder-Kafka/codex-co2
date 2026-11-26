@@ -6,6 +6,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { WebSocket } from 'ws';
 import { InviteRecovery } from '../lib/invite-recovery.mjs';
 import { startRelay } from '../lib/relay.mjs';
+import { e2ee } from '../lib/e2ee.mjs';
 
 const secret = () => randomBytes(32).toString('base64url');
 async function connect(url, options = {}) {
@@ -38,7 +39,7 @@ async function fixture(t, { enabled = true, brokerOptions = {}, ...options } = {
   recovery.registerRoom(source);
   recovery.updateRoom(source.roomId, { state: 'revoked', endReason: 'expired' });
   const input = (patch = {}) => ({ type: 'request', roomId: source.roomId, inviteToken: source.inviteToken,
-    requestId: randomUUID(), receiptToken: secret(), visitorToken: secret(), name: 'Synthetic guest', ...patch });
+    requestId: randomUUID(), receiptToken: secret(), visitorToken: secret(), name: 'Synthetic guest', sealKey: e2ee.recoveryKeyPair().pub, ...patch });
   const endpoint = () => connect(relay.url + '/recovery', { origin: relay.url });
   return { relay, recovery, registrationSecret, source, input, endpoint };
 }
@@ -97,7 +98,7 @@ test('receipt streams deliver only their own approval and can be recovered witho
   const target = { ...f.source, roomId: randomUUID(), inviteToken: secret(), expiresAt: Date.now() + 60000 };
   f.recovery.registerRoom(target);
   const inviteUrl = `${target.origin}/#room=${target.roomId}&invite=${target.inviteToken}`;
-  f.recovery.approve(one.requestId, { ...target, inviteUrl });
+  f.recovery.approve(one.requestId, { ...target, inviteUrl: `${inviteUrl}&k=${e2ee.newKey()}` });
   assert.equal((await first.next('recovery-request')).inviteUrl, inviteUrl);
   first.ws.close();
   const restored = await f.endpoint();

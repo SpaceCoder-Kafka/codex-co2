@@ -4,6 +4,10 @@ import http from 'node:http';
 import { once } from 'node:events';
 import { claimReceiverImport, importManifestFromGuestView, validateImportManifest } from '../lib/import-handoff.mjs';
 import { structuredImageBindings } from '../lib/thread-images.mjs';
+import { e2ee } from '../lib/e2ee.mjs';
+import { openSealedAsset, parseImportLink } from '../lib/import-handoff.mjs';
+import { IMAGE_CHUNK_BYTES } from '../lib/thread-images.mjs';
+import { MAX_FILE_BYTES } from '../lib/thread-files.mjs';
 
 const id = n => n.toString(16).padStart(64, '0');
 const file = { id: id(1), name: '预算.xlsx' };
@@ -107,4 +111,28 @@ test('legacy hosts supply text without attachment permission and an asset redire
   const { fetchAsset } = await claimReceiverImport(uri);
   await assert.rejects(fetchAsset({ ...file, kind: 'file' }), /原件/);
   assert.equal(paths.includes('/external'), false);
+});
+
+test('sealed import links carry one valid key and sealed originals must arrive complete and in order', () => {
+  const key = e2ee.newKey(), origin = 'https://collaboration.example', ticket = 'a'.repeat(64);
+  assert.deepEqual(parseImportLink('codex-co2://import?' + new URLSearchParams({ origin, ticket, key })), { origin, ticket, key });
+  for (const extra of [{ key: 'short' }, { key, extra: '1' }]) {
+    assert.throws(() => parseImportLink('codex-co2://import?' + new URLSearchParams({ origin, ticket, ...extra })), /无效/);
+  }
+  assert.throws(() => parseImportLink(`codex-co2://import?origin=${encodeURIComponent(origin)}&ticket=${ticket}&key=${key}&key=${key}`), /无效/);
+  const id = 'b'.repeat(64), bytes = Buffer.alloc(IMAGE_CHUNK_BYTES + 5, 7);
+  const chunks = [bytes.subarray(0, IMAGE_CHUNK_BYTES), bytes.subarray(IMAGE_CHUNK_BYTES)];
+  const frame = (index, total, data, sealKey = key) => {
+    const sealed = Buffer.from(e2ee.importSeal(sealKey, ['asset', 'file', id, index, total], data));
+    const header = Buffer.alloc(8); header.writeUInt32BE(total, 0); header.writeUInt32BE(sealed.length, 4);
+    return Buffer.concat([header, sealed]);
+  };
+  const options = { key, kind: 'file', id, limit: MAX_FILE_BYTES };
+  assert.deepEqual(openSealedAsset(Buffer.concat([frame(0, 2, chunks[0]), frame(1, 2, chunks[1])]), options), bytes);
+  assert.throws(() => openSealedAsset(frame(0, 2, chunks[0]), options), /不完整/, 'truncated');
+  assert.throws(() => openSealedAsset(Buffer.concat([frame(1, 2, chunks[1]), frame(0, 2, chunks[0])]), options), 'reordered');
+  assert.throws(() => openSealedAsset(Buffer.concat([frame(0, 2, chunks[0]), frame(1, 2, chunks[1], e2ee.newKey())]), options), 'wrong key');
+  assert.throws(() => openSealedAsset(Buffer.concat([frame(0, 2, chunks[0]), frame(1, 2, chunks[1])]), { ...options, id: 'c'.repeat(64) }), 'other asset');
+  const empty = frame(0, 1, Buffer.alloc(0));
+  assert.equal(openSealedAsset(empty, options).length, 0);
 });

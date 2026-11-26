@@ -13,6 +13,8 @@ import { SharedRoom, secret } from '../lib/host.mjs';
 import { startRelay } from '../lib/relay.mjs';
 import { claimReceiverImport, importWindowChunks } from '../lib/import-handoff.mjs';
 import { IMAGE_CHUNK_BYTES } from '../lib/thread-images.mjs';
+import { sealedGuest } from './helpers/e2ee-peers.mjs';
+import { e2ee } from '../lib/e2ee.mjs';
 
 // Synthetic protocol boundaries only. No default Codex profile, real index,
 // account credentials, native conversation or external model is involved.
@@ -143,6 +145,7 @@ async function relayFixture(t, source = seed()) {
   async function join(room, admit = true) {
     const ws = new WebSocket(relay.url.replace('http:', 'ws:') + '/guest', { origin: relay.url }), messages = [];
     const peer = { ws, messages, send: payload => ws.send(JSON.stringify(payload)) }; peers.push(peer);
+    sealedGuest(ws, { key: room.e2eeKey });
     ws.on('message', b => messages.push(JSON.parse(b))); ws.on('error', () => {}); await once(ws, 'open');
     peer.send({ type: 'join', roomId: room.roomId, inviteToken: room.inviteToken, name: 'Synthetic viewer' });
     const pending = await until(() => messages.find(m => m.type === 'pending')); peer.guestId = pending.guestId;
@@ -202,11 +205,13 @@ test('native import waits for an active browser image, reads a multi-window orig
   ]));
   const peer = await h.join(room);
   async function claim() {
-    const ticket = randomBytes(32).toString('hex');
+    const ticket = randomBytes(32).toString('hex'), key = e2ee.newKey();
+    // The browser hands its one-time import key to the host inside the sealed channel.
+    peer.send({ type: 'import-key', key });
     peer.send({ type: 'import-offer', ticket });
     peer.messages.length = 0;
     peer.send({ type: 'ping' }); await until(() => peer.messages.some(m => m.type === 'pong'));
-    return claimReceiverImport('codex-co2://import?' + new URLSearchParams({ origin: h.relay.url, ticket }));
+    return claimReceiverImport('codex-co2://import?' + new URLSearchParams({ origin: h.relay.url, ticket, key }));
   }
   const readImage = room.thread.readImage.bind(room.thread);
   let releasePreview;
@@ -236,7 +241,7 @@ test('native import waits for an active browser image, reads a multi-window orig
   await until(() => room.imageTransfers.size === 0);
 });
 
-test('relay rejects unknown activity/file capabilities, extra fields and unsupported representations before host dispatch', async t => {
+test('unknown activity/file capabilities, extra fields and unsupported representations are rejected before dispatch', async t => {
   const h = await relayFixture(t), { room } = await h.makeRoom();
   for (const request of [
     { type: 'activity-request', activityId: 'a'.repeat(64), path: '/synthetic/private' },

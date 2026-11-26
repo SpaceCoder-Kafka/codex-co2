@@ -14,6 +14,7 @@ import { SharedRoom, startOwner, secret } from '../lib/host.mjs';
 import { GuestPermissions } from '../lib/guest-permissions.mjs';
 import { startRelay } from '../lib/relay.mjs';
 import { ScopedThread } from '../lib/scoped-thread.mjs';
+import { sealedGuest } from './helpers/e2ee-peers.mjs';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGP4z8DwH4QZYAwAR8oH+WdZbrcAAAAASUVORK5CYII=', 'base64');
 function fixture(t) {
@@ -145,6 +146,7 @@ async function live(t, requireApproval = false, rpc = new Rpc(), restart) {
   t.after(async () => { room.close(); await relay.close(); });
   async function join(admit = true, sessionId) {
     const ws = new WebSocket(relay.url.replace(/^http/, 'ws')+'/guest', { origin: relay.url }), messages = [];
+    sealedGuest(ws, { key: room.e2eeKey });
     ws.on('message', b => messages.push(JSON.parse(b))); await once(ws, 'open'); t.after(() => ws.terminate());
     ws.send(JSON.stringify({ type: 'join', roomId: room.roomId, inviteToken: room.inviteToken, name: 'Synthetic guest', ...(sessionId && { sessionId }) }));
     const pending = await until(() => messages.find(m => m.type === 'pending')); await until(() => room.guests.has(pending.guestId));
