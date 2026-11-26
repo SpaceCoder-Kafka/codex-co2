@@ -1359,7 +1359,9 @@ ui['proposal-form'].addEventListener('submit', (event) => {
 });
 
 const returningVisitor = validInvitation && savedVisitor && Boolean(displayName);
-invitationRecovery = window.createInviteRecovery?.({ invitation: { roomId, inviteToken }, e2ee, returningVisitor,
+// A link without a usable end-to-end key never contacts the relay with its invitation,
+// not even for a recovery status probe. Receipts from an earlier request in this tab still work.
+invitationRecovery = window.createInviteRecovery?.({ invitation: validInvitation ? { roomId, inviteToken } : {}, e2ee, returningVisitor,
   getName: () => displayName || ui['display-name'].value, newToken: newVisitorToken, newRequestId: requestId,
   onRecoverable: reason => {
     setTerminal(reason === 'expired' ? '邀请已到期，可以向分享者申请恢复。' : '共享因故中断，可以向分享者申请恢复。',

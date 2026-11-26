@@ -2213,6 +2213,23 @@ test('an invitation without its key never connects, and a missing crypto bundle 
   assert.match(missing.elements.notice.textContent, /缺少加密密钥/);
 });
 
+test('an invitation without its key sends nothing to the recovery service either', () => {
+  const legacy = `#room=synthetic-room&invite=${'x'.repeat(43)}&scope=${'s'.repeat(43)}`;
+  for (const options of [{ rawInvitation: true }, { rawInvitation: true, invitation: legacy }, { invitation: `${legacy}&k=${'A'.repeat(42)}B` }]) {
+    const page = browser({ inviteRecovery: true, ...options });
+    assert.equal(page.sockets.length, 0, options.invitation ?? 'truncated invitation');
+    assert.match(page.elements.notice.textContent, /缺少加密密钥/);
+    assert.equal(page.elements['invite-recovery-panel'].hidden, true);
+    page.tick(300000); page.online(); page.visibility('visible');
+    assert.equal(page.sockets.length, 0);
+  }
+  // Control: the complete invitation still probes recovery status with its credentials.
+  const complete = browser({ inviteRecovery: true });
+  complete.sockets[0].open();
+  assert.match(complete.sockets[0].url, /\/recovery$/);
+  assert.equal(complete.sockets[0].sent[0].type, 'status');
+});
+
 test('unsealed relay content is never rendered and tampering drops the connection without replay', () => {
   const page = browser(), socket = page.join();
   snapshot(socket, 1, [prompt], 'idle');
