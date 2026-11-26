@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket, WebSocketServer } from 'ws';
-import { SharedRoom, secret } from '../lib/host.mjs';
+import { RELAY_E2EE_REQUIRED, RELAY_REGISTRATION_REFUSED, SharedRoom, secret, startOwner } from '../lib/host.mjs';
 import { GuestPermissions } from '../lib/guest-permissions.mjs';
 import { sealRoomGuests } from './helpers/e2ee-peers.mjs';
 
@@ -248,4 +248,33 @@ test('a relay without end-to-end encryption cannot carry a room and never receiv
   const register = frames.find(m => m.type === 'register');
   assert.equal(register.e2ee, true);
   assert.equal(JSON.stringify(frames).includes(room.e2eeKey), false);
+});
+
+async function shareThroughLegacyRelay(t, onRegister) {
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 }); await once(server, 'listening');
+  server.on('connection', ws => ws.on('message', bytes => { const m = JSON.parse(bytes); if (m.type === 'register') onRegister(ws, m); }));
+  const owner = await startOwner({ ownerDir: new URL('../owner', import.meta.url).pathname, relayUrl: `http://127.0.0.1:${server.address().port}`,
+    registrationSecret: secret(), rpcFactory: async () => new Rpc() });
+  t.after(async () => { await owner.close(); for (const ws of server.clients) ws.terminate(); await new Promise(resolve => server.close(resolve)); });
+  const ws = new WebSocket(owner.baseUrl.replace('http:', 'ws:') + '/owner', { origin: owner.baseUrl }), messages = [];
+  t.after(() => ws.terminate());
+  ws.on('message', bytes => messages.push(JSON.parse(bytes))); await once(ws, 'open');
+  ws.send(JSON.stringify({ type: 'auth', token: new URLSearchParams(new URL(owner.url).hash.slice(1)).get('owner') }));
+  await until(() => messages.some(m => m.type === 'state'));
+  ws.send(JSON.stringify({ type: 'share', threadId: 'synthetic' }));
+  const error = await until(() => messages.find(m => m.type === 'error' && m.operation === 'share'));
+  assert.equal([...owner.rooms.values()].some(room => !room.closed), false);
+  return error.message;
+}
+
+test('the manager names a relay that registers without the e2ee capability instead of the generic share failure', async t => {
+  const message = await shareThroughLegacyRelay(t, (ws, m) =>
+    ws.send(JSON.stringify({ type: 'registered', roomId: m.roomId, expiresAt: m.expiresAt, renewalSupported: true })));
+  assert.equal(message, RELAY_E2EE_REQUIRED);
+});
+
+test('a relay that refuses the first registration, as 0.6.3 does for the e2ee field, points A at a relay upgrade', async t => {
+  // cad1b50 relays answer an unexpected register field with this frame, then close with 1008.
+  const message = await shareThroughLegacyRelay(t, ws => { ws.send(JSON.stringify({ type: 'registration-rejected' })); ws.close(1008, 'registration-rejected'); });
+  assert.equal(message, RELAY_REGISTRATION_REFUSED);
 });

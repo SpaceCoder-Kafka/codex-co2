@@ -304,7 +304,7 @@ function renderNetwork() {
   $('#save-network').textContent = t(networkSaving ? '正在保存…' : moving ? '在新地址继续共享' : '保存访问范围');
   $('#network-current').textContent = t(!network ? '正在读取访问范围…' : network.intranetOnly ? '当前：仅内网可访问' : '当前：公网分享');
   $('#network-hint').textContent = t(networkDraft.intranetOnly
-    ? '访客通过内网主机名或 IP 加入。HTTP 未加密，访客系统通知不可用。'
+    ? '访客通过内网主机名或 IP 加入。会话内容已端到端加密，但页面经 HTTP 传输，可能被同一网络中的攻击者篡改；访客系统通知不可用。'
     : '使用现有公网分享方式，同事可通过公网邀请加入。');
   const note = !network ? '正在读取访问范围…'
     : !network.configurable ? '访问范围由启动参数管理，请退出后调整启动参数。'
