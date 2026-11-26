@@ -59,6 +59,37 @@ test('LAN restart restores a hash-only recovery entry with an unchanged recovery
   assert.equal(third.status(source, origin).status, 'unavailable');
 });
 
+test('a closing helper keeps answering from its final checkpoint until the relay stops', supported, async t => {
+  // F6: a guest told `paused` probes /recovery while the service is still shutting down.
+  const f = await fixture(t), broker = await f.open(), source = f.room();
+  assert.equal(broker.registerRoom(source), true);
+  const waiting = f.request(source);
+  assert.equal(broker.request(waiting, origin).status, 'unavailable', 'an online room is not recoverable yet');
+  broker.updateRoom(source.roomId, { state: 'revoked', endReason: 'paused' });
+  const pending = broker.request(waiting, origin);
+  assert.equal(pending.status, 'pending');
+  broker.close({ preserve: true });
+  const checkpoint = await fs.readFile(f.file, 'utf8');
+
+  const closing = broker.status(source, origin);
+  assert.equal(closing.status, 'recoverable', 'not unavailable: the page would discard the identity');
+  assert.equal(broker.watch(waiting, origin).status, 'pending');
+  // Nothing can change after the final checkpoint.
+  assert.equal(broker.request(f.request(source), origin).status, 'unavailable');
+  assert.equal(broker.beginApproval(waiting.requestId), null);
+  assert.equal(broker.reject(waiting.requestId), false);
+  assert.equal(broker.consumeGrant(source.roomId, hash(waiting.visitorToken)), null);
+  assert.equal(broker.hostRestartAuthorization(source.roomId, origin), null);
+  assert.throws(() => broker.markRestarted(source.roomId, f.now() + HOUR, source.inviteToken));
+  broker.checkpointMembers(source.roomId, 'scope', []);
+  assert.equal(await fs.readFile(f.file, 'utf8'), checkpoint);
+
+  // The restarted helper restores the same answer from disk.
+  const second = await f.open();
+  assert.equal(second.status(source, origin).status, closing.status);
+  assert.equal(second.watch(waiting, origin).status, 'pending');
+});
+
 test('automatic LAN rejoin binds both proofs to the stored room, origin, authorization and invitation deadlines', supported, async t => {
   const f = await fixture(t), first = await f.open(), source = f.room({ admissionScope: randomUUID() });
   const personal = secret(), proof = { ...source, sessionId: personal };

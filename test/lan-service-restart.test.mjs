@@ -170,6 +170,25 @@ test('LAN service restores the same origin, receipt and explicit approval flow a
   assert.equal(fourth.recovery.watch(input, origin).status, 'unavailable');
 });
 
+test('a recovery probe while the helper shuts down sees the final checkpoint, so the page keeps its identity', async t => {
+  // F6: guests told `paused` probe /recovery after the broker checkpoints but before the relay stops.
+  const f = await fixture(t), first = await f.start(), { room } = await share(f, first, '1d');
+  const origin = first.inviteOrigin, invitation = { roomId: room.roomId, inviteToken: room.inviteToken };
+  const probe = await peer(t, origin, '/recovery', true), dispose = first.dispose.bind(first);
+  let during;
+  first.dispose = async options => {
+    probe.send({ type: 'status', ...invitation });
+    during = await until(() => probe.messages.find(m => m.type === 'recovery-status'));
+    return dispose(options);
+  };
+  await first.close();
+  assert.equal(during.status, 'recoverable', 'unavailable makes the guest page forget its identity');
+  const second = await f.start(), after = await peer(t, origin, '/recovery', true);
+  after.send({ type: 'status', ...invitation });
+  assert.notEqual((await until(() => after.messages.find(m => m.type === 'recovery-status'))).status, 'unavailable');
+  assert.equal(second.inviteOrigin, origin);
+});
+
 for (const crash of [false, true]) test(`returning LAN members reopen the same invitation after ${crash ? 'a crash checkpoint' : 'clean shutdown'}`, async t => {
   const f = await fixture(t), first = await f.start(), { room, local } = await share(f, first, '1d');
   const origin = first.inviteOrigin, invitation = { roomId: room.roomId, inviteToken: room.inviteToken };
