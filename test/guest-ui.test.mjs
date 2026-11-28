@@ -849,14 +849,17 @@ test('human authors display actual room names, roles and distinct bubble classes
     { id: 'g', role: 'user', text: '建议', author: { id: 'b', name: '小林', kind: 'guest' } },
     { id: 'unknown', role: 'user', text: '未知' },
     { id: 'pending', role: 'user', text: '待归属', author: { id: 'unknown', name: '作者待确认', kind: 'unknown' } },
+    { id: 'receipt', role: 'user', text: '有同文提交', author: { id: 'unknown', name: '作者待确认', kind: 'unknown' }, receiptName: '小吴' },
     reply('回复'),
   ] } });
   const articles = page.elements.messages.children;
-  assert.deepEqual(articles.map(a => a.children[0].textContent), ['阿明 · 分享者', '小林 · 协作者', '历史消息 · 作者未知', 'Codex 未提供作者信息', 'Codex']);
+  assert.deepEqual(articles.map(a => a.children[0].textContent), ['阿明 · 分享者', '小林 · 协作者', '历史消息 · 作者未知',
+    'Codex 未提供作者信息', '小吴 · 提交过相同内容', 'Codex']);
   assert.match(articles[0].className, /message-host/);
   assert.match(articles[1].className, /message-guest/);
   assert.match(articles[2].children[0].className, /message-author-historical/);
   assert.doesNotMatch(articles[3].children[0].className, /message-author-historical/);
+  assert.match(articles[4].className, /message-unknown/);
   socket.receive({ type: 'revoked' });
   assert.equal(page.elements.messages.children.length, 0);
   assert.equal(page.elements['proposal-feedback'].textContent, '访问已结束，旧建议不会自动重发。');

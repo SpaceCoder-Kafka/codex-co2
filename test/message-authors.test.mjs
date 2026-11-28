@@ -223,6 +223,37 @@ test('confirmed queue receipts recover the same-text authors by exact original i
   assert.deepEqual(authors.decorate(fromDesktop).map(item => item.author.name), ['历史消息 · 作者未知', guest.name, other.name]);
 });
 
+test('a unique known queue receipt keeps its name beside the readback after reopening, without changing authorship', () => {
+  const f = fixture();
+  f.add('older', '相同正文');
+  const record = f.authors.begin('request', '相同正文', guest, { clientUserMessageId: 'client-id' });
+  f.add('readback', '相同正文');
+  assert.equal(f.authors.decorate(f.items).at(-1).receiptName, undefined);
+  f.authors.queued(record);
+  const reopened = new MessageAuthors('新分享者', { evidence: JSON.parse(JSON.stringify(f.authors.checkpoint())) });
+  const rows = reopened.decorate(f.items);
+  assert.equal(rows.find(i => i.id === 'older').receiptName, undefined);
+  assert.equal(rows.at(-1).receiptName, '小林');
+  assert.equal(rows.at(-1).author.kind, 'unknown');
+  assert.ok(!JSON.stringify(rows).includes('client-id'));
+  f.add('same-text-again', '相同正文');
+  assert.ok(f.authors.decorate(f.items).every(i => i.receiptName === undefined));
+});
+
+test('identical submissions from distinct guests and foreign native IDs never get a receipt label', () => {
+  const f = fixture(), other = { ...guest, id: 'guest-2', name: '小吴' };
+  const first = f.authors.begin('first', '相同正文', guest, { clientUserMessageId: 'first-id' });
+  const second = f.authors.begin('second', '相同正文', other, { clientUserMessageId: 'second-id' });
+  f.authors.queued(first);
+  f.add('readback', '相同正文');
+  assert.equal(f.authors.decorate(f.items).at(-1).receiptName, undefined);
+  f.authors.discard('second');
+  assert.equal(f.authors.decorate(f.items).at(-1).receiptName, '小林');
+  f.items.at(-1)[NATIVE_INPUT_ID] = second.clientUserMessageId;
+  f.authors.observe(f.items, f.turns);
+  assert.equal(f.authors.decorate(f.items).at(-1).receiptName, undefined);
+});
+
 test('an accepted exact native ID recovers a post-dispatch input previously marked historical', () => {
   const f = fixture(), record = f.authors.begin('request', '新输入', guest);
   f.add('client-input', '新输入', 'temporary-turn');

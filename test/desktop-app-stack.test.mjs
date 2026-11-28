@@ -217,7 +217,11 @@ test('an admitted guest opens a verified imported file and sends across transien
       && item.status === 'running' && item.items.some(item => item.text === text)));
     const message = observed.items.find(item => item.text === text);
     assert.equal(message.author.kind, index === 0 ? 'unknown' : 'guest');
-    if (index === 1) assert.equal(message.author.name, 'Synthetic guest');
+    if (index === 0) assert.equal(message.receiptName, 'Synthetic guest');
+    else {
+      assert.equal(message.author.name, 'Synthetic guest');
+      assert.equal(message.receiptName, undefined);
+    }
     assert.equal(JSON.stringify(observed).includes(input[index].clientId), false);
     assert.equal(guest.readyState, WebSocket.OPEN);
     assert.equal(room.state, 'online');

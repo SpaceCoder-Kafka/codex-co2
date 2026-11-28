@@ -669,10 +669,17 @@ function renderMessage(item, parent) {
   const label = document.createElement('div'); label.className = 'message-author';
   if (item.role === 'user' && kind === 'unknown') label.className += ' message-author-unknown';
   const name = typeof author?.name === 'string' ? [...author.name].slice(0, 40).join('') : '';
-  if (item.role === 'user' && kind === 'unknown' && name !== '作者待确认') label.className += ' message-author-historical';
-  label.textContent = item.role === 'assistant' ? 'Codex'
-    : name && kind !== 'unknown' ? `${name} · ${kind === 'host' ? '分享者' : '协作者'}`
-    : name === '作者待确认' ? (desktopBridge ? 'Codex 未提供作者信息' : name) : '历史消息 · 作者未知';
+  const receiptName = desktopBridge && item.role === 'user' && kind === 'unknown'
+    && typeof item.receiptName === 'string' && item.receiptName.trim() && [...item.receiptName].length <= 40 ? item.receiptName : '';
+  if (receiptName) {
+    label.textContent = `${receiptName} · 提交过相同内容`;
+    label.title = 'Co² 已确认这位访客提交过相同内容。Codex 没有提供可核对的原始消息 ID。';
+  } else {
+    if (item.role === 'user' && kind === 'unknown' && name !== '作者待确认') label.className += ' message-author-historical';
+    label.textContent = item.role === 'assistant' ? 'Codex'
+      : name && kind !== 'unknown' ? `${name} · ${kind === 'host' ? '分享者' : '协作者'}`
+      : name === '作者待确认' ? (desktopBridge ? 'Codex 未提供作者信息' : name) : '历史消息 · 作者未知';
+  }
   const text = document.createElement('div'); text.className = 'message-text';
   if (item.role === 'user') userMessageBody(text, item);
   else if (window.renderMarkdown) {
