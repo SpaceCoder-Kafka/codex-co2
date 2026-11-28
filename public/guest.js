@@ -672,7 +672,7 @@ function renderMessage(item, parent) {
   if (item.role === 'user' && kind === 'unknown' && name !== '作者待确认') label.className += ' message-author-historical';
   label.textContent = item.role === 'assistant' ? 'Codex'
     : name && kind !== 'unknown' ? `${name} · ${kind === 'host' ? '分享者' : '协作者'}`
-    : name === '作者待确认' ? name : '历史消息 · 作者未知';
+    : name === '作者待确认' ? (desktopBridge ? 'Codex 未提供作者信息' : name) : '历史消息 · 作者未知';
   const text = document.createElement('div'); text.className = 'message-text';
   if (item.role === 'user') userMessageBody(text, item);
   else if (window.renderMarkdown) {
@@ -868,7 +868,7 @@ function renderProposals() {
     const status = document.createElement('span');
     status.className = 'proposal-status';
     status.dataset.status = proposal.status;
-    status.textContent = proposalLabels[proposal.status];
+    status.textContent = proposal.authorName ? `${proposal.authorName} · ${proposalLabels[proposal.status]}` : proposalLabels[proposal.status];
     const text = document.createElement('p');
     text.className = 'proposal-content';
     text.textContent = proposal.text;
@@ -1075,8 +1075,13 @@ function handleMessage(message) {
         }
         const proposal = proposals.get(payload.requestId);
         proposal.status = payload.status;
+        if (typeof payload.authorName === 'string' && payload.authorName.trim() && [...payload.authorName].length <= 40) {
+          proposal.authorName = payload.authorName;
+        }
         proposal.message = typeof payload.message === 'string' ? payload.message.slice(0, 500) : '';
-        proposalFeedback(proposal.message || proposalLabels[payload.status], ['failed', 'rejected', 'unknown'].includes(payload.status));
+        const receipt = payload.status === 'queued' && proposal.authorName
+          ? `${proposal.authorName} · ${proposalLabels.queued}` : proposalLabels[payload.status];
+        proposalFeedback(proposal.message || receipt, ['failed', 'rejected', 'unknown'].includes(payload.status));
         renderProposals();
       }
       break;

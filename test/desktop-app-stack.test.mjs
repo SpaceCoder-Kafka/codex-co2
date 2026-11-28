@@ -84,12 +84,13 @@ test('real bridge, adapter and scope compose through startup, selected read and 
       return { id: randomUUID(), clientUserMessageId: request.clientUserMessageId, wakePending: true }; } },
     launchBridge: async () => { plugin = await startDesktopBridge({ runtimeDir, sourceThreadId: source, nativeRequest }); }, pollIntervalMs: 10000 });
   assert.equal(reads, 0);
-  await attachment.selectThread(target);
-  const rpc = await attachment.rpcFactory();
+  const selection = await attachment.selectThread(target);
+  const rpc = selection.openScopedRpc();
   scoped = new ScopedThread({ rpc, threadId: target, ownerName: 'Synthetic host' });
   await scoped.start();
   assert.equal(scoped.snapshot.title, 'Synthetic imported title');
   assert.equal(scoped.snapshot.items[0].text, 'Synthetic response');
+  assert.equal(reads, 1, 'a short chat needs one native read from selection through initial polling snapshot');
   const requestId = randomUUID();
   assert.equal((await scoped.submitApproved('Synthetic input', requestId, { canDispatch: () => true })).kind, 'queued');
   await scoped.submitApproved('Synthetic input', requestId, { canDispatch: () => true });
@@ -171,7 +172,8 @@ test('an admitted guest opens a verified imported file and sends across transien
       status: input.length ? { type: 'active', activeFlags: [] } : { type: 'idle' } },
     page: { order: 'newest_first', nextCursor: null, hasMore: false },
     turns: [
-      ...input.map((text, i) => ({ id: 'sent-' + i, status: 'inProgress', items: [user('guest-' + i, text)] })),
+      ...input.map(({ text, clientId }, i) => ({ id: 'sent-' + i, status: 'inProgress',
+        items: [{ ...user('guest-' + i, text), ...(i === 1 ? { clientId } : {}) }] })).reverse(),
       { id: 'imported', status: 'completed', items: [user('imported-message', messages[0].text),
         user('plain-path', 'A path in text ' + path.join(workspace, 'attachments', savedNames[0][0]))] },
     ] };
@@ -181,7 +183,7 @@ test('an admitted guest opens a verified imported file and sends across transien
     queue: { submit: async request => {
       assert.equal(request.canDispatch(), true);
       nextRead = input.length ? 'timeout' : 'late';
-      input.push(request.input[0].text);
+      input.push({ text: request.input[0].text, clientId: request.clientUserMessageId });
       return { id: randomUUID(), clientUserMessageId: request.clientUserMessageId, wakePending: false };
     } },
     launchBridge: async () => { plugin = await startDesktopBridge({ runtimeDir, sourceThreadId: randomUUID(), nativeRequest }); }, pollIntervalMs: 35 });
@@ -206,15 +208,21 @@ test('an admitted guest opens a verified imported file and sends across transien
   send({ type: 'file-request', fileId: ref.id });
   const chunk = await until(() => frames.find(item => item?.type === 'file-chunk' && item.fileId === ref.id));
   assert.equal(Buffer.from(chunk.data, 'base64').toString(), fileBody);
-  for (const text of ['First synthetic guest message', 'Second synthetic guest message']) {
+  for (const [index, text] of ['First synthetic guest message', 'Second synthetic guest message'].entries()) {
     const requestId = randomUUID();
     send({ type: 'proposal', requestId, text });
-    await until(() => frames.some(item => item?.requestId === requestId && item.status === 'queued'));
-    await until(() => frames.some(item => item?.type === 'snapshot' && item.status === 'running' && item.items.some(item => item.text === text)));
+    const receipt = await until(() => frames.find(item => item?.requestId === requestId && item.status === 'queued'));
+    assert.equal(receipt.authorName, 'Synthetic guest');
+    const observed = await until(() => frames.find(item => item?.type === 'snapshot'
+      && item.status === 'running' && item.items.some(item => item.text === text)));
+    const message = observed.items.find(item => item.text === text);
+    assert.equal(message.author.kind, index === 0 ? 'unknown' : 'guest');
+    if (index === 1) assert.equal(message.author.name, 'Synthetic guest');
+    assert.equal(JSON.stringify(observed).includes(input[index].clientId), false);
     assert.equal(guest.readyState, WebSocket.OPEN);
     assert.equal(room.state, 'online');
   }
-  assert.deepEqual(input, ['First synthetic guest message', 'Second synthetic guest message']);
+  assert.deepEqual(input.map(({ text }) => text), ['First synthetic guest message', 'Second synthetic guest message']);
   assert.equal(lateReply, true);
   wrongThread = true;
   await until(() => room.closed);

@@ -209,6 +209,20 @@ test('canceled manager selection does not authorize a later read', async t => {
   await assert.rejects((await attachment.rpcFactory()).request('thread/read', { threadId: THREAD }), { code: 'DESKTOP_APP_SCOPE' });
 });
 
+test('startup reads a fresh snapshot after slow public setup and rejects an abandoned selection', async t => {
+  const { attachment, bridge } = await fixture(t, { pollIntervalMs: 20 });
+  let current = true;
+  const slowSelection = await attachment.selectThread(THREAD, { canContinue: () => current });
+  await delay(45);
+  bridge.handler = async id => page(id, [turn('new-turn', [user('new-item', 'After tunnel setup')])]);
+  const { thread } = await slowSelection.openScopedRpc().request('thread/read', { threadId: THREAD });
+  assert.equal(thread.turns[0].items[0].id, 'new-item');
+  assert.equal(bridge.reads.length, 2);
+  const abandoned = await attachment.selectThread(THREAD, { canContinue: () => current });
+  current = false;
+  assert.throws(() => abandoned.openScopedRpc(), { code: 'DESKTOP_APP_SCOPE' });
+});
+
 test('wrong scopes, repeated cursors and reused item IDs fail closed', async t => {
   for (const handler of [
     async () => page(OTHER),

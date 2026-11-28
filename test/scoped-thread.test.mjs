@@ -85,6 +85,24 @@ test('native queue acknowledgements do not invent turns or authors and never enq
   assert.equal(JSON.stringify(bridge.snapshot).includes(queueId), false);
 });
 
+test('polling names genuinely new Desktop messages and leaves newly returned older history unknown', async t => {
+  const rpc = new FakeRpc();
+  rpc.capabilities = { transport: 'desktop-app-tools', updates: 'polling' };
+  const scoped = new ScopedThread({ rpc, threadId: THREAD, ownerName: 'Synthetic host' });
+  t.after(() => scoped.close());
+  await scoped.start();
+  assert.deepEqual(rpc.calls.map(({ method }) => method), ['thread/read']);
+  const turn = id => ({ id, status: 'completed', items: [{ id: id + '-user', type: 'userMessage',
+    content: [{ type: 'text', text: 'Synthetic ' + id }] }] });
+  rpc.thread.turns.unshift(turn('older'));
+  rpc.thread.turns.push(turn('new'));
+  await scoped.refresh();
+  const author = id => scoped.snapshot.items.find(item => item.id === id).author;
+  assert.equal(author('older-user').kind, 'unknown');
+  assert.equal(author('user').kind, 'unknown');
+  assert.equal(author('new-user').name, 'Synthetic host');
+});
+
 test('late local admission rejection remains revoked rather than uncertain', async t => {
   const { rpc, bridge } = await fixture(t);
   rpc.capabilities = { submission: 'native-queue' };

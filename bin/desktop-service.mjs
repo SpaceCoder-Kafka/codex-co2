@@ -52,12 +52,22 @@ const cloudflaredVersion = 'cloudflared version 2026.10.1 ';
 const run = promisify(execFile);
 const windows = process.platform === 'win32';
 if (!windows && !binaryVersion(values.cloudflared).startsWith(cloudflaredVersion)) throw new Error('Expected bundled cloudflared 2026.10.1');
+let windowsTunnelCheck;
+function checkWindowsTunnel(signal) {
+  // The version check is local and can overlap with Desktop selection. Keep
+  // tunnel registration lazy and allow a fresh check if the first one failed.
+  return windowsTunnelCheck ??= run(values.cloudflared, ['--version'], {
+    windowsHide: true, timeout: 30000, maxBuffer: 16384, signal,
+  }).then(({ stdout }) => {
+    if (!stdout.startsWith(cloudflaredVersion)) throw new Error('内置公网隧道组件版本不匹配，请重新安装完整应用包。');
+  }, () => { throw new Error('无法启动内置公网隧道组件，请检查安装后重试。'); }).catch(error => {
+    windowsTunnelCheck = null;
+    throw error;
+  });
+}
 const checkedWindowsTunnel = async (url, options) => {
-  // A slow cold launch under Windows emulation must not block the local manager or LAN sharing.
-  const { stdout } = await run(options.binary, ['--version'], {
-    windowsHide: true, timeout: 30000, maxBuffer: 16384, signal: options.signal,
-  }).catch(() => { throw new Error('无法启动内置公网隧道组件，请检查安装后重试。'); });
-  if (!stdout.startsWith(cloudflaredVersion)) throw new Error('内置公网隧道组件版本不匹配，请重新安装完整应用包。');
+  options.signal?.throwIfAborted();
+  await checkWindowsTunnel(options.signal);
   return startTunnel(url, options);
 };
 const appPath = values['desktop-app'] ?? '/Applications/ChatGPT.app';
@@ -136,7 +146,11 @@ if (values.daemon) {
 } else {
 service = makeService();
 control = new AppControl({ input: process.stdin, output: process.stdout,
-  start: () => service.start(),
+  start: async () => {
+    const started = await service.start();
+    if (windows && !service.getNetwork().intranetOnly) void checkWindowsTunnel(service.abort.signal).catch(() => {});
+    return started;
+  },
   close: async () => { loginRpc?.close(); await service.close(); },
   command: type => command(service, type),
 });

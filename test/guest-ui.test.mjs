@@ -290,10 +290,10 @@ test('queued guest submissions remain queued across disconnect and are never rep
   const socket = page.join(); snapshot(socket, 1, [], 'running');
   e['proposal-text'].value = 'Synthetic queued input'; e['proposal-form'].trigger('submit');
   const proposal = socket.sent.find(m => m.type === 'proposal');
-  socket.receive({ type: 'data', payload: { type: 'proposal-status', requestId: proposal.requestId, status: 'queued' } });
+  socket.receive({ type: 'data', payload: { type: 'proposal-status', requestId: proposal.requestId, status: 'queued', authorName: '小林' } });
   assert.equal(e.proposals.children[0].children[0].dataset.status, 'queued');
-  assert.equal(e.proposals.children[0].children[0].textContent, '已排队，等待 Codex 执行');
-  assert.equal(e['proposal-feedback'].textContent, '已排队，等待 Codex 执行');
+  assert.equal(e.proposals.children[0].children[0].textContent, '小林 · 已排队，等待 Codex 执行');
+  assert.equal(e['proposal-feedback'].textContent, '小林 · 已排队，等待 Codex 执行');
   socket.close();
   assert.equal(e.proposals.children[0].children[0].dataset.status, 'queued');
   e['reconnect-button'].trigger('click');
@@ -844,15 +844,15 @@ test('hash navigation without a structurally valid invitation does not reload', 
 
 test('human authors display actual room names, roles and distinct bubble classes with honest legacy fallback', () => {
   const page = browser(); const socket = page.join();
-  snapshot(socket, 1, [
+  socket.receive({ type: 'data', payload: { type: 'snapshot', revision: 1, status: 'idle', desktopBridge: true, items: [
     { ...prompt, author: { id: 'a', name: '阿明', kind: 'host' } },
     { id: 'g', role: 'user', text: '建议', author: { id: 'b', name: '小林', kind: 'guest' } },
     { id: 'unknown', role: 'user', text: '未知' },
     { id: 'pending', role: 'user', text: '待归属', author: { id: 'unknown', name: '作者待确认', kind: 'unknown' } },
     reply('回复'),
-  ]);
+  ] } });
   const articles = page.elements.messages.children;
-  assert.deepEqual(articles.map(a => a.children[0].textContent), ['阿明 · 分享者', '小林 · 协作者', '历史消息 · 作者未知', '作者待确认', 'Codex']);
+  assert.deepEqual(articles.map(a => a.children[0].textContent), ['阿明 · 分享者', '小林 · 协作者', '历史消息 · 作者未知', 'Codex 未提供作者信息', 'Codex']);
   assert.match(articles[0].className, /message-host/);
   assert.match(articles[1].className, /message-guest/);
   assert.match(articles[2].children[0].className, /message-author-historical/);

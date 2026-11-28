@@ -208,6 +208,21 @@ test('a live input keeps its author when its display-only local turn becomes a n
   }
 });
 
+test('confirmed queue receipts recover the same-text authors by exact original input ID only', () => {
+  const f = fixture(), other = { ...guest, id: 'guest-2', name: '小吴' };
+  const first = f.authors.begin('first', '相同正文', guest, { clientUserMessageId: 'first-input' });
+  const second = f.authors.begin('second', '相同正文', other, { clientUserMessageId: 'second-input' });
+  f.authors.queued(first); f.authors.queued(second);
+  const fromDesktop = [
+    user('first-input', '相同正文'),
+    { ...user('native-first', '相同正文'), [NATIVE_INPUT_ID]: 'first-input' },
+    { ...user('native-second', '相同正文'), [NATIVE_INPUT_ID]: 'second-input' },
+  ];
+  const authors = new MessageAuthors('分享者', { evidence: JSON.parse(JSON.stringify(f.authors.checkpoint())) });
+  authors.observe(fromDesktop, new Map(fromDesktop.map(item => [item.id, 'native-turn'])));
+  assert.deepEqual(authors.decorate(fromDesktop).map(item => item.author.name), ['历史消息 · 作者未知', guest.name, other.name]);
+});
+
 test('an accepted exact native ID recovers a post-dispatch input previously marked historical', () => {
   const f = fixture(), record = f.authors.begin('request', '新输入', guest);
   f.add('client-input', '新输入', 'temporary-turn');
