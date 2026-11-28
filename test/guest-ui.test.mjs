@@ -854,7 +854,7 @@ test('human authors display actual room names, roles and distinct bubble classes
   ] } });
   const articles = page.elements.messages.children;
   assert.deepEqual(articles.map(a => a.children[0].textContent), ['阿明 · 分享者', '小林 · 协作者', '历史消息 · 作者未知',
-    'Codex 未提供作者信息', '小吴', 'Codex']);
+    'Codex 未提供作者信息', '小吴 · 协作者', 'Codex']);
   assert.match(articles[0].className, /message-host/);
   assert.match(articles[1].className, /message-guest/);
   assert.match(articles[2].children[0].className, /message-author-historical/);

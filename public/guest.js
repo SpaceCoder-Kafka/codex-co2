@@ -672,7 +672,7 @@ function renderMessage(item, parent) {
   const receiptName = desktopBridge && item.role === 'user' && kind === 'unknown'
     && typeof item.receiptName === 'string' && item.receiptName.trim() && [...item.receiptName].length <= 40 ? item.receiptName : '';
   if (receiptName) {
-    label.textContent = receiptName;
+    label.textContent = `${receiptName} · 协作者`;
     label.title = '显示名来自 Co² 提交回执。';
   } else {
     if (item.role === 'user' && kind === 'unknown' && name !== '作者待确认') label.className += ' message-author-historical';
