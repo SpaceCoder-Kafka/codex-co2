@@ -260,9 +260,9 @@ test('the plugin refuses a remote host or incompatible schema despite a matching
     ? { tools: [{ name: 'read_thread' }] }
     : { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(page) }] } });
   t.after(() => bridge.close());
-  await assert.rejects(manager.readPage('synthetic-a', {}), { code: 'desktop_read_failed' });
+  await assert.rejects(manager.readPage('synthetic-a', {}), { code: 'desktop_thread_mismatch' });
   page = { ...page, schemaVersion: 2, thread: { id: 'synthetic-a', hostId: 'local' } };
-  await assert.rejects(manager.readPage('synthetic-a', {}), { code: 'desktop_read_failed' });
+  await assert.rejects(manager.readPage('synthetic-a', {}), { code: 'desktop_thread_mismatch' });
 });
 
 test('connection waiting can be cancelled without leaving listeners', async t => {

@@ -6,13 +6,17 @@ import path from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { createThreadCatalog } from '../lib/thread-catalog.mjs';
+import { ensurePrivateDirectory, writePrivateFile } from '../lib/platform.mjs';
 
 async function fixture(t) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'co2-catalog-'));
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'co2-catalog-')));
+  const dir = path.join(root, '.coop');
+  await ensurePrivateDirectory(dir);
   const indexPath = path.join(dir, 'synthetic.sqlite');
+  await writePrivateFile(indexPath, '');
   const db = new DatabaseSync(indexPath);
   db.exec('CREATE TABLE threads(id TEXT PRIMARY KEY,title TEXT,updated_at INTEGER,cwd TEXT,archived INTEGER,preview TEXT,first_user_message TEXT,rollout_path TEXT)');
-  t.after(async () => { db.close(); await fs.rm(dir, { recursive: true, force: true }); });
+  t.after(async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); });
   const insert = db.prepare('INSERT INTO threads(id,title,updated_at,cwd,archived,preview,first_user_message,rollout_path) VALUES(?,?,?,?,?,?,?,?)');
   const add = (title, time, archived = 0, cwd = '/synthetic/project') => {
     const id = randomUUID();
@@ -36,12 +40,15 @@ test('catalog paginates all metadata, searches bound literal text, and never ret
   } while (cursor !== null);
   assert.equal(ids.size, 206); assert.ok(!ids.has(archived));
   assert.equal(await f.catalog.contains(archived), false); assert.equal(await f.catalog.contains(special), true);
+  assert.equal(await f.catalog.titleFor(archived), null);
+  assert.equal(await f.catalog.titleFor(special), "Literal ' OR 1=1 --");
   assert.deepEqual((await f.catalog.list({ search: "' OR 1=1 --" })).threads.map(t => t.id), [special]);
   assert.equal((await f.catalog.list({ search: 'missing' })).total, 0);
   assert.equal(await hash(), before);
   await assert.rejects(f.catalog.list({ cursor: -1 }), /无效/);
   f.db.exec('ALTER TABLE threads ADD COLUMN name TEXT');
   f.db.prepare('UPDATE threads SET name=? WHERE id=?').run('Renamed daily chat', special);
+  assert.equal(await f.catalog.titleFor(special), 'Renamed daily chat');
   assert.equal((await f.catalog.list({ search: 'Renamed daily' })).threads[0].name, 'Renamed daily chat');
 });
 
@@ -50,7 +57,9 @@ test('refresh sees committed WAL metadata; missing/incompatible/symlinked indexe
   const id = f.add('New daily chat', 1);
   assert.equal((await f.catalog.list()).threads[0].id, id);
   f.add('Newer chat', 2); assert.equal((await f.catalog.list()).total, 2);
-  const link = path.join(f.dir, 'alias.sqlite'); await fs.symlink(f.indexPath, link);
+  const alias = path.join(path.dirname(f.dir), 'alias');
+  await fs.symlink(f.dir, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const link = path.join(alias, path.basename(f.indexPath));
   await assert.rejects(createThreadCatalog({ indexPath: link }).list(), /只读/);
   await assert.rejects(createThreadCatalog({ indexPath: path.join(f.dir, 'missing.sqlite') }).list(), /只读/);
   f.db.exec('DROP TABLE threads'); await assert.rejects(f.catalog.list(), /只读/);

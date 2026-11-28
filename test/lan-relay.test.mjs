@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { EventEmitter, once } from 'node:events';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
 import { startRelay } from '../lib/relay.mjs';
 
@@ -19,7 +20,7 @@ async function fixture(t, options = {}) {
   const network = { peer: '192.168.20.11', local: lanAddress };
   const registrationSecret = secret();
   const relay = await startRelay({ lanAddress, registrationSecret, ...options,
-    publicDir: new URL('../public', import.meta.url).pathname,
+    publicDir: fileURLToPath(new URL('../public', import.meta.url)),
     createHttpServer(handler) {
       const server = http.createServer(handler);
       if (count++ === 1) {

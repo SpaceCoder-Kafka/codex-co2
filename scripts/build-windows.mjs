@@ -94,7 +94,7 @@ await fs.writeFile(path.join(licenses, 'cloudflared-LICENSE'), await download(`h
 run(python, [path.join(root, 'scripts/collect-cloudflared-notices.py'), cloudflared, path.join(cache, 'go-license-modules'), path.join(licenses, 'cloudflared-modules')]);
 
 for (const [name, bytes] of source.contents) {
-  if (!['lib', 'owner', 'public'].includes(name.split('/')[0])) continue;
+  if (!['lib', 'owner', 'public', 'plugins'].includes(name.split('/')[0])) continue;
   const target = path.join(service, name); await fs.mkdir(path.dirname(target), { recursive: true }); await fs.writeFile(target, bytes);
 }
 await fs.mkdir(path.join(service, 'bin'));

@@ -59,6 +59,7 @@
   "lib/guest-permissions.mjs",
   "lib/guest-uploads.mjs",
   "lib/host.mjs",
+  "lib/import-attachment-receipts.mjs",
   "lib/import-attachments.mjs",
   "lib/import-handoff.mjs",
   "lib/invite-recovery.mjs",

@@ -1,9 +1,11 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using CodexCo2;
 
 void Check(bool value) { if (!value) throw new Exception("Synthetic Windows policy test failed"); }
 var token = new string('A', 43);
-var fragment = "#room=synthetic-room&invite=" + token;
+var fragment = "#room=synthetic-room&invite=" + token + "&k=" + token;
 foreach (var host in new[] { "https://synthetic.example/", "http://10.1.2.3:8080/", "http://172.16.2.3:8080/", "http://192.168.1.2:8090/",
     "http://synthetic-mac.local:35001/", "http://a.local:8080/", "http://v4-c0a82814.synthetic-co2-35001.local:35001/" })
     Check(Policy.Invitation(host + fragment));
@@ -16,6 +18,9 @@ foreach (var raw in new[] {
     "http://%73ynthetic.local:8080/", "http://" + new string('x', 64) + ".local:8080/",
     "https://synthetic.example/path/", "https://synthetic.example/?unexpected=1", "file:///tmp/" }) Check(!Policy.Invitation(raw + fragment));
 Check(!Policy.Invitation("https://synthetic.example/" + fragment + "&invite=" + token));
+Check(!Policy.Invitation("https://synthetic.example/#room=synthetic-room&invite=" + token));
+Check(!Policy.Invitation("https://synthetic.example/" + fragment + "&k=" + token));
+Check(!Policy.Invitation("https://synthetic.example/" + fragment[..^43] + new string('B', 43)));
 Check(!Policy.Invitation("https://synthetic.example/" + fragment + "&scope="));
 Check(!Policy.Invitation("https://synthetic.example/" + fragment + "\n"));
 Check(!Policy.Invitation("https://synthetic.example/#room=synthetic-room&invite=" + new string('B', 43)));
@@ -28,4 +33,17 @@ foreach (var raw in new[] { "http://127.0.0.1/", "http://localhost:31001/", "htt
 var valid = JsonSerializer.SerializeToElement(new { requestId = "copy-1", url = "https://synthetic.example/" + fragment });
 Check(Policy.CopyRequest(valid, out var id, out _) && id == "copy-1");
 Check(!Policy.CopyRequest(JsonSerializer.SerializeToElement(new { requestId = "copy-1", url = "https://synthetic.example/" + fragment, extra = true }), out _, out _));
+var runtime = Path.GetFullPath("synthetic runtime");
+var marketplace = Path.Combine(runtime, "desktop-app-plugin", ".agents", "plugins", "marketplace.json");
+var runtimeId = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(runtime)))[..12].ToLowerInvariant();
+var idText = "12345678-1234-4234-8234-123456789abc";
+var detail = "codex://plugins/co2-desktop-bridge?marketplacePath=" + Uri.EscapeDataString(marketplace).Replace("%20", "+");
+var launch = $"codex://plugins/co2-desktop-bridge%40codex-co2-local-{runtimeId}/app/start_bridge?path=%2F%3Fnonce%3D{idText}";
+Check(Policy.DesktopBridgeLink(detail, runtime, out _));
+Check(Policy.DesktopBridgeLink(launch, runtime, out _));
+Check(Policy.DesktopBridgeLink("codex://threads/wake/" + idText, runtime, out _));
+foreach (var raw in new[] { detail + "&unexpected=1", detail.Replace("marketplace.json", "foreign.json"), launch.Replace(runtimeId, "ffffffffffff"),
+    launch.Replace("start_bridge", "other_tool"), launch + "#extra", "https://threads/wake/" + idText, "codex://threads/wake/../" + idText,
+    "codex://threads/wake/" + idText + "?unexpected=1" })
+    Check(!Policy.DesktopBridgeLink(raw, runtime, out _));
 Console.WriteLine("Windows native policy synthetic tests passed");

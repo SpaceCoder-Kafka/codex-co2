@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
-import { assertPrivateFile, assertProtectedPath, ensurePrivateDirectory, platformBridgePath,
+import { assertPrivateFile, assertProtectedPath, createPrivateDirectory, ensurePrivateDirectory, platformBridgePath,
   WINDOWS_DESKTOP_PIPE, connectWindowsDesktop, writePrivateFile } from '../lib/platform.mjs';
 import { desktopIpcPath } from '../lib/desktop-ipc.mjs';
 
@@ -18,6 +18,10 @@ test('private-file checks use synthetic regular files, enforce size and reject a
   const root = process.platform === 'win32' ? path.join(os.tmpdir(), 'co2-platform-' + randomUUID()) : await fs.mkdtemp(path.join(os.tmpdir(), 'co2-platform-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   await ensurePrivateDirectory(root);
+  const reserved = path.join(root, 'reserved');
+  await createPrivateDirectory(reserved);
+  await assertProtectedPath(reserved, { directory: true, privateAccess: true });
+  await assert.rejects(createPrivateDirectory(reserved));
   const file = path.join(root, 'synthetic.json');
   await writePrivateFile(file, '{}');
   await assert.rejects(writePrivateFile(file, 'replacement'), /EEXIST|creation failed/);

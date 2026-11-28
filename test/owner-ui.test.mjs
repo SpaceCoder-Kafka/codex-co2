@@ -864,7 +864,7 @@ test('automatic display name is editable, validated and never overwrites a manua
   page.window.setCo2SuggestedName('本机用户');
   assert.equal(e['owner-name'].value, '本机用户');
   assert.equal(e['profile-name'].textContent, '本机用户');
-  assert.ok(e['name-hint'].textContent.includes('macOS'));
+  assert.ok(e['name-hint'].textContent.includes('本机用户名'));
   e['owner-name'].value = '自定义名称'; e['owner-name'].oninput();
   page.window.setCo2SuggestedName('迟到的默认名称');
   assert.equal(e['owner-name'].value, '自定义名称');

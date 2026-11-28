@@ -97,3 +97,13 @@ Section "Uninstall"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
 SectionEnd
+
+Section -RetiredBrowserChunks
+  ; Delete only known generated assets that the new installer does not ship.
+  !if ! /FileExists "${APP_DIR}/resources/service/public/vendor/chunk-KUN32AGS.mjs"
+    Delete "$INSTDIR\resources\service\public\vendor\chunk-KUN32AGS.mjs"
+  !endif
+  !if ! /FileExists "${APP_DIR}/resources/service/public/vendor/chunk-NOV55IEU.mjs"
+    Delete "$INSTDIR\resources\service\public\vendor\chunk-NOV55IEU.mjs"
+  !endif
+SectionEnd

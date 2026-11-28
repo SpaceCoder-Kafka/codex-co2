@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 import { startOwner, secret } from '../lib/host.mjs';
 import { startRelay } from '../lib/relay.mjs';
@@ -36,7 +37,7 @@ async function fixture(t, options = {}) {
   const relay = await startRelay({ registrationSecret, recovery });
   let factories = 0;
   const owner = await startOwner({ relayUrl: relay.url, registrationSecret, recovery,
-    ownerDir: new URL('../owner', import.meta.url).pathname, connection: { state: 'local' },
+    ownerDir: fileURLToPath(new URL('../owner', import.meta.url)), connection: { state: 'local' },
     rpcFactory: async () => { factories++; return new Rpc(); }, ...options });
   t.after(async () => { await owner.close(); await relay.close(); recovery.close(); });
   const local = await peer(t, owner.baseUrl, '/owner');
@@ -96,6 +97,8 @@ test('expired invitation remains recoverable after card dismissal and approval a
   await until(() => guest.messages.some(m => m.payload?.type === 'snapshot'));
   assert.equal(guest.room.guests.get(guest.id).status, 'admitted');
   const other = await f.join(approved.inviteUrl, second.input.visitorToken);
+  // The relay reports pending before the host finishes its encrypted handshake.
+  await until(() => other.room.guests.has(other.id));
   assert.equal(other.room.guests.get(other.id).status, 'pending');
   assert.equal(other.messages.some(m => m.type === 'data'), false);
   f.local.send({ type: 'approve-recovery', requestId: first.input.requestId });

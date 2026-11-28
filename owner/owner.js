@@ -345,7 +345,7 @@ window.setCo2SuggestedName = name => {
   const trimmed = name.trim();
   if (!trimmed || [...trimmed].length > 40 || /[\u0000-\u001f\u007f-\u009f]/u.test(name)) return;
   $('#owner-name').value = trimmed; updateProfileName();
-  nameHint = '已使用 macOS 用户名称，可自由修改；用于新共享的消息署名。'; $('#name-hint').textContent = t(nameHint);
+  nameHint = '已使用本机用户名，可修改新共享的消息署名。'; $('#name-hint').textContent = t(nameHint);
 };
 $('#require-approval').onchange = () => {
   $('#policy-summary').textContent = t($('#require-approval').checked ? '新消息经你确认后交给 Agent' : '加入后，消息直接交给 Agent');

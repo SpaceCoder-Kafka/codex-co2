@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { RpcClient } from '../lib/rpc.mjs';
 import { resolveCli } from '../lib/runtime.mjs';
 import { importReceiverSnapshot } from '../lib/receiver-import.mjs';
+import { importAttachmentLookup } from '../lib/import-attachment-receipts.mjs';
 import { createContentMarkdown } from '../lib/markdown-parser.mjs';
 import { startResponsesFixture } from './fixtures/responses-server.mjs';
 import { GuestUploads, attachmentInput } from '../lib/guest-uploads.mjs';
@@ -356,7 +357,7 @@ test('recipient imports visible dialogue into a new durable thread with the offi
     assert.equal(imported.attachments.missing, 1);
     assert.deepEqual(downloads, [...refs.map(ref => ref.id), missing.id]);
     await fs.rm(source, { recursive: true });
-    assert.deepEqual(await fs.readdir(runtimeDir), ['imported-projects']);
+    assert.deepEqual((await fs.readdir(runtimeDir)).sort(), ['import-attachment-receipts', 'imported-projects']);
     const resumed = await reader.request('thread/resume', { threadId: imported.threadId });
     const { thread: copy } = await reader.request('thread/read', { threadId: imported.threadId, includeTurns: true });
     assert.equal(copy.id, resumed.thread.id);
@@ -380,6 +381,23 @@ test('recipient imports visible dialogue into a new durable thread with the offi
       assert.equal(path.dirname(target), path.join(resumed.cwd, 'attachments'));
       assert.deepEqual(await fs.readFile(target), originals.get(refs[i].name));
     }
+    const importAttachments = await importAttachmentLookup(runtimeDir, imported.threadId);
+    const scope = new ScopedThread({ rpc: reader, threadId: imported.threadId, importAttachments });
+    try {
+      const { items } = await scope.start();
+      const opening = items.find(item => item.role === 'user');
+      const csvRef = opening.files.find(file => file.name.endsWith('evidence.csv'));
+      assert.deepEqual((await scope.readFile(csvRef.id, { representation: 'original' })).bytes, originals.get(csv.name));
+      assert.equal((await scope.readFile(csvRef.id)).bytes.toString(), 'a,b');
+      assert.deepEqual((await scope.readImage(opening.images[0].id)).bytes, originals.get(photo.name));
+      const pdfRef = items.find(item => item.role === 'assistant').files[0];
+      assert.equal(pdfRef.label, 'PDF report');
+      assert.deepEqual((await scope.readFile(pdfRef.id, { representation: 'original' })).bytes, originals.get(pdf.name));
+      assert.deepEqual(importAttachments('assistant', first), []);
+      assert.deepEqual(importAttachments('user', first + '\nchanged'), []);
+      const differentThread = await importAttachmentLookup(runtimeDir, threadId);
+      assert.deepEqual(differentThread('user', first), []);
+    } finally { scope.close(); }
     assert.equal(fixture.requests.length, 1, 'the import and independent readback made no model call');
   });
 });

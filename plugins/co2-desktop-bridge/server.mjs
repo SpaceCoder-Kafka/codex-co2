@@ -5,10 +5,13 @@ import http from 'node:http';
 import net from 'node:net';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 
 const MAX_FRAME = 8 * 1024 * 1024;
 const MAX_SELECTED = 256;
 const RESOURCE_URI = 'ui://co2-desktop-bridge/status.html';
+const run = promisify(execFile);
 const failure = code => Object.assign(new Error(code), { code });
 const READ_SIZE_ERRORS = new Set([
   'Thread history exceeds the read size limit. Try fewer turns. A single oversized turn cannot be read by this tool.',
@@ -39,15 +42,33 @@ function startResult(error) {
 
 export async function readBridgeDescriptor(runtimeDir) {
   if (!path.isAbsolute(runtimeDir ?? '')) throw failure('invalid_runtime_directory');
+  const windows = process.platform === 'win32';
   const directory = await fs.lstat(runtimeDir);
-  if (!directory.isDirectory() || directory.isSymbolicLink() || (directory.mode & 0o077)
+  if (!directory.isDirectory() || directory.isSymbolicLink() || (!windows && (directory.mode & 0o077))
     || (process.getuid && directory.uid !== process.getuid())
     || await fs.realpath(runtimeDir) !== path.resolve(runtimeDir)) throw failure('unsafe_runtime_directory');
-  const handle = await fs.open(path.join(runtimeDir, 'desktop-app-bridge.json'), constants.O_RDONLY | constants.O_NOFOLLOW);
+  const descriptor = path.join(runtimeDir, 'desktop-app-bridge.json');
+  if (windows) {
+    // The plugin is self-contained. Use the packaged native helper to check
+    // ownership and DACLs, since Windows does not implement POSIX mode bits.
+    const executable = process.env.CO2_BRIDGE_PLATFORM;
+    if (!path.isAbsolute(executable ?? '') || !/\.exe$/i.test(executable)) throw failure('unsafe_bridge_descriptor');
+    await fs.lstat(descriptor);
+    const check = async (target, kind) => {
+      const { stdout } = await run(executable, ['--co2-platform', 'check-path', target, kind],
+        { timeout: 10000, maxBuffer: 16384, windowsHide: true, encoding: 'utf8' });
+      if (JSON.parse(stdout)?.ok !== true) throw failure('unsafe_bridge_descriptor');
+    };
+    try {
+      await check(runtimeDir, 'private-directory');
+      await check(descriptor, 'private-file');
+    } catch { throw failure('unsafe_bridge_descriptor'); }
+  }
+  const handle = await fs.open(descriptor, constants.O_RDONLY | constants.O_NOFOLLOW);
   let value;
   try {
     const info = await handle.stat();
-    if (!info.isFile() || info.size > 4096 || (info.mode & 0o077)
+    if (!info.isFile() || info.size > 4096 || (!windows && (info.mode & 0o077))
       || (process.getuid && info.uid !== process.getuid())) throw failure('unsafe_bridge_descriptor');
     value = JSON.parse(await handle.readFile('utf8'));
   } finally { await handle.close(); }

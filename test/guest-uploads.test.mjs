@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 import { GuestUploads, uploadMessage, attachmentInput, MAX_UPLOAD_BYTES, UPLOAD_CHUNK_BYTES } from '../lib/guest-uploads.mjs';
 import { protectedAttachmentPath } from '../lib/attachment-paths.mjs';
@@ -172,7 +173,7 @@ test('compatible shares enable Desktop uploads by default and only the local man
   const { runtime } = fixture(t), registrationSecret = secret();
   const relay = await startRelay({ registrationSecret });
   const owner = await startOwner({ relayUrl: relay.url, registrationSecret, runtimeDir: runtime,
-    rpcFactory: async () => new QueueRpc(), ownerDir: new URL('../owner', import.meta.url).pathname });
+    rpcFactory: async () => new QueueRpc(), ownerDir: fileURLToPath(new URL('../owner', import.meta.url)) });
   t.after(async () => { await owner.close(); await relay.close(); });
   const messages = [], socket = new WebSocket(owner.baseUrl.replace('http:', 'ws:') + '/owner', { origin: owner.baseUrl });
   t.after(() => socket.terminate()); socket.on('message', bytes => messages.push(JSON.parse(bytes)));

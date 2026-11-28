@@ -116,6 +116,8 @@ internal sealed class ManagerWindow : Form
 {
     private readonly WebView2 view = new() { Dock = DockStyle.Fill };
     private readonly Label status = new() { Dock = DockStyle.Bottom, Height = 25, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(14, 0, 0, 0) };
+    private readonly Label startup = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter,
+        BackColor = SystemColors.Window, ForeColor = SystemColors.WindowText, Padding = new Padding(24) };
     private readonly NotifyIcon tray;
     private readonly JobScope job = new();
     private readonly string resources = Path.Combine(AppContext.BaseDirectory, "resources");
@@ -148,7 +150,8 @@ internal sealed class ManagerWindow : Form
         catch { /* A missing preference is normal; never inspect Desktop settings. */ }
         Text = "Codex Co²"; Size = new Size(1200, 820); MinimumSize = new Size(900, 640); StartPosition = FormStartPosition.CenterScreen;
         Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath!) ?? SystemIcons.Application;
-        Controls.Add(view); Controls.Add(status);
+        Controls.Add(startup); Controls.Add(view); Controls.Add(status);
+        status.TextChanged += (_, _) => startup.Text = status.Text;
         var menu = new MenuStrip();
         var appMenu = new ToolStripMenuItem("Codex Co²");
         appMenu.DropDownItems.Add("About / 关于", null, async (_, _) => await Script("window.showCo2About?.()"));
@@ -159,7 +162,16 @@ internal sealed class ManagerWindow : Form
         menu.Items.Add(appMenu); MainMenuStrip = menu; Controls.Add(menu);
         var context = new ContextMenuStrip();
         context.Items.Add("Show manager / 显示管理窗口", null, (_, _) => ShowManager());
-        context.Items.Add("Connect current Codex / 连接当前 Codex", null, async (_, _) => { if (helper is null || helper.HasExited) StartHelper(); else await Send("connect-current"); });
+        context.Items.Add("Connect current Codex / 连接当前 Codex", null, async (_, _) =>
+        {
+            if (helper is null || helper.HasExited) StartHelper();
+            else if (startup.Visible && owner is not null)
+            {
+                status.Text = "正在加载本地管理页…";
+                view.CoreWebView2.Navigate(owner.AbsoluteUri);
+            }
+            else await Send("connect-current");
+        });
         context.Items.Add("Open Codex / 打开 Codex", null, (_, _) => OpenCodex());
         context.Items.Add("Stop all sharing / 停止全部共享", null, async (_, _) => await Send("revoke-all"));
         context.Items.Add(new ToolStripSeparator());
@@ -198,7 +210,20 @@ internal sealed class ManagerWindow : Form
                     e.Response = environment.CreateWebResourceResponse(new MemoryStream(), 403, "Blocked", "Content-Type: text/plain");
             };
             browser.WebMessageReceived += async (_, e) => await ReceiveWebMessage(e);
-            browser.NavigationCompleted += async (_, _) => await Script("window.setCo2SuggestedName?.(" + JsonSerializer.Serialize(Environment.UserName) + ")");
+            browser.NavigationCompleted += async (_, e) =>
+            {
+                if (owner is null) return;
+                if (!e.IsSuccess)
+                {
+                    status.Text = "无法加载本地管理页。请从通知区域重新连接。";
+                    startup.Show();
+                    return;
+                }
+                if (!Policy.SameOrigin(owner, view.Source?.AbsoluteUri)) return;
+                status.Text = "本地管理就绪 · " + rooms + " 条共享";
+                startup.Hide();
+                await Script("window.setCo2SuggestedName?.(" + JsonSerializer.Serialize(Environment.UserName) + ")");
+            };
             StartHelper();
         }
         catch (WebView2RuntimeNotFoundException)
@@ -214,6 +239,7 @@ internal sealed class ManagerWindow : Form
     {
         if (quitting || helper is { HasExited: false }) return;
         owner = null; rooms = 0; announced.Clear();
+        startup.Show();
         var binaries = Path.Combine(resources, "runtime");
         var service = Path.Combine(resources, "service");
         var start = Program.NodeHelper(resources, Path.Combine(service, "bin", "desktop-service.mjs"), "--resource-root", service,
@@ -227,7 +253,7 @@ internal sealed class ManagerWindow : Form
             process.StandardInput.Write("CO2_PARENT_READY\n"); process.StandardInput.Flush();
             process.ErrorDataReceived += (_, _) => { }; process.BeginErrorReadLine();
             _ = ReadHelperAsync(process);
-            status.Text = "正在连接已运行的官方 Codex…";
+            status.Text = "正在加载本地管理页…";
         }
         catch { helper = null; status.Text = "无法启动内置助手。请重新安装完整应用包。"; }
     }
@@ -262,7 +288,11 @@ internal sealed class ManagerWindow : Form
                 owner = null; announced.Clear();
                 try { if (!process.HasExited) process.Kill(true); } catch { }
                 helper = null;
-                if (!quitting) status.Text = "助手已停止，可从通知区域重新连接。";
+                if (!quitting)
+                {
+                    status.Text = "助手已停止，可从通知区域重新连接。";
+                    startup.Show();
+                }
             }
             process.Dispose();
         }
@@ -280,6 +310,9 @@ internal sealed class ManagerWindow : Form
                 if (message.TryGetProperty("kind", out var kind))
                 {
                     if (kind.GetString() == "desktop-open") OpenCodex();
+                    else if (kind.GetString() == "desktop-link" && message.TryGetProperty("uri", out var link)
+                        && link.ValueKind == JsonValueKind.String && Policy.DesktopBridgeLink(link.GetString(), runtime, out var desktopLink))
+                        OpenCodexUri(desktopLink!.AbsoluteUri);
                     else if (kind.GetString() == "desktop-thread" && message.TryGetProperty("threadId", out var thread)
                         && Guid.TryParseExact(thread.GetString(), "D", out var id)) OpenCodex(id);
                 }
@@ -295,7 +328,7 @@ internal sealed class ManagerWindow : Form
                 break;
             case "status":
                 rooms = message.TryGetProperty("rooms", out var count) && count.TryGetInt32(out var n) ? n : 0;
-                status.Text = "本地管理就绪 · " + rooms + " 条共享";
+                if (!startup.Visible) status.Text = "本地管理就绪 · " + rooms + " 条共享";
                 tray.Text = rooms > 0 ? "Codex Co² · " + rooms + " shares" : "Codex Co²";
                 if (message.TryGetProperty("attention", out var items) && items.ValueKind == JsonValueKind.Array)
                 {
@@ -377,9 +410,10 @@ internal sealed class ManagerWindow : Form
         if (link is not ("repository" or "releases")) return;
         Process.Start(new ProcessStartInfo(Policy.Repository + (link == "releases" ? "/releases" : "")) { UseShellExecute = true });
     }
-    private void OpenCodex(Guid? thread = null)
+    private void OpenCodex(Guid? thread = null) =>
+        OpenCodexUri(thread.HasValue ? "codex://threads/" + thread.Value.ToString("D") : "codex://");
+    private void OpenCodexUri(string uri)
     {
-        var uri = thread.HasValue ? "codex://threads/" + thread.Value.ToString("D") : "codex://";
         try { Process.Start(new ProcessStartInfo(uri) { UseShellExecute = true }); }
         catch { status.Text = "无法打开官方 Codex，请确认它已安装并正在运行。"; }
     }

@@ -19,6 +19,9 @@ internal static class PlatformBridge
     private const uint OwnerSecurity = 0x1, DaclSecurity = 0x4;
     private const uint ProtectedDaclSecurity = 0x80000000;
     private const uint ReadControl = 0x20000, TokenQuery = 0x8;
+    private const string AdministratorsSid = "S-1-5-32-544";
+    private const int GenericRead = unchecked((int)0x80000000);
+    private const int DesktopSandboxRead = (int)(FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize);
     // Identify-only SQOS is set at open time, before the server is verified.
     // A hostile process occupying the fixed name must not impersonate this
     // client (especially an elevated manager) during the authentication check.
@@ -36,11 +39,13 @@ internal static class PlatformBridge
             switch (args[1])
             {
                 case "desktop-ipc" when args.Length == 2:
-                    RunDesktopPipe(); return 0;
+                    return RunDesktopPipe() ? 0 : 2;
                 case "check-path" when args.Length == 4:
                     CheckPath(args[2], args[3]); WriteJson(new { ok = true }); return 0;
                 case "secure-directory" when args.Length == 3:
                     SecureDirectory(args[2]); WriteJson(new { ok = true }); return 0;
+                case "create-private-directory" when args.Length == 3:
+                    CreatePrivateDirectory(args[2]); WriteJson(new { ok = true }); return 0;
                 case "process-identity" when args.Length == 3:
                     if (!int.TryParse(args[2], out int pid) || pid <= 1) throw new ArgumentException("Invalid PID");
                     WriteJson(new { ok = true, identity = ProcessIdentity(pid) }); return 0;
@@ -86,34 +91,69 @@ internal static class PlatformBridge
         RejectReparsePoints(path);
         var attributes = File.GetAttributes(path);
         bool directory = (attributes & FileAttributes.Directory) != 0;
-        if (kind != "private-file" && kind != "private-directory") throw new ArgumentException("Invalid path check");
-        if ((kind == "private-directory") != directory) throw new InvalidOperationException("Unexpected path type");
+        bool expectedDirectory = kind switch
+        {
+            "private-file" or "desktop-index-file" => false,
+            "private-directory" or "desktop-index-directory" => true,
+            _ => throw new ArgumentException("Invalid path check")
+        };
+        if (expectedDirectory != directory) throw new InvalidOperationException("Unexpected path type");
+        bool desktopIndex = kind is "desktop-index-file" or "desktop-index-directory";
         uint error = GetNamedSecurityInfo(path, 1, OwnerSecurity | DaclSecurity,
             out _, out _, out _, out _, out var descriptor);
         if (error != 0) throw new Win32Exception((int)error);
-        try { CheckDescriptor(descriptor, CurrentSid); }
+        try { CheckDescriptor(descriptor, CurrentSid, desktopIndex); }
         finally { LocalFree(descriptor); }
     }
 
-    private static void CheckDescriptor(IntPtr descriptor, string owner)
+    private static void CheckDescriptor(IntPtr descriptor, string user, bool desktopIndex = false)
     {
         uint size = GetSecurityDescriptorLength(descriptor);
         if (size == 0 || size > 1024 * 1024) throw new InvalidOperationException("Invalid security descriptor");
         var bytes = new byte[size]; Marshal.Copy(descriptor, bytes, 0, bytes.Length);
-        var security = new RawSecurityDescriptor(bytes, 0);
-        if (security.Owner?.Value != owner || security.DiscretionaryAcl == null ||
+        CheckDescriptor(new RawSecurityDescriptor(bytes, 0), user, desktopIndex,
+            desktopIndex ? LocalCodexSandboxGroup() : null);
+    }
+
+    private static string? LocalCodexSandboxGroup()
+    {
+        try
+        {
+            return new NTAccount(Environment.MachineName, "CodexSandboxUsers")
+                .Translate(typeof(SecurityIdentifier)).Value;
+        }
+        catch (IdentityNotMappedException) { return null; }
+    }
+
+    private static void CheckDescriptor(RawSecurityDescriptor security, string user, bool desktopIndex, string? sandboxGroup = null)
+    {
+        // Desktop's SQLite index can be created with the local Administrators
+        // group as owner even when this user is the only non-system reader.
+        bool administratorOwnedIndex = desktopIndex && security.Owner?.Value == AdministratorsSid;
+        if ((security.Owner?.Value != user && !administratorOwnedIndex) || security.DiscretionaryAcl == null ||
             !security.ControlFlags.HasFlag(ControlFlags.DiscretionaryAclPresent))
             throw new InvalidOperationException("Local object is not privately owned");
         var allowed = new HashSet<string>(StringComparer.Ordinal)
-            { owner, "S-1-5-18", "S-1-5-32-544" };
+            { user, "S-1-5-18", AdministratorsSid };
+        bool userCanRead = false;
         foreach (GenericAce ace in security.DiscretionaryAcl)
         {
             if (ace is not QualifiedAce qualified) throw new InvalidOperationException("Unsupported local ACL");
             if (qualified.AceQualifier == AceQualifier.AccessDenied) continue;
-            if (qualified.AceQualifier != AceQualifier.AccessAllowed || qualified.IsCallback ||
-                (qualified.AccessMask != 0 && !allowed.Contains(qualified.SecurityIdentifier.Value)))
+            if (qualified.AceQualifier != AceQualifier.AccessAllowed || qualified.IsCallback)
                 throw new InvalidOperationException("Local object permits another user");
+            string sid = qualified.SecurityIdentifier.Value;
+            // The official Windows sandbox adds read/traverse rights to its
+            // local group. Accept that existing grant only for the index.
+            bool sandboxRead = desktopIndex && sid == sandboxGroup && (qualified.AccessMask & ~DesktopSandboxRead) == 0;
+            if (qualified.AccessMask != 0 && !allowed.Contains(sid) && !sandboxRead)
+                throw new InvalidOperationException("Local object permits another user");
+            if (sid == user && !ace.AceFlags.HasFlag(AceFlags.InheritOnly) &&
+                (qualified.AccessMask & (GenericRead | (int)FileSystemRights.ReadData)) != 0)
+                userCanRead = true;
         }
+        if (administratorOwnedIndex && !userCanRead)
+            throw new InvalidOperationException("Desktop index does not allow this Windows user to read it");
     }
 
     internal static void SecureDirectory(string path)
@@ -150,6 +190,19 @@ internal static class PlatformBridge
         string parent = Path.GetDirectoryName(path) ?? throw new ArgumentException("Cannot create drive root");
         if (!Directory.Exists(parent)) CreatePrivateDirectories(parent);
         RejectReparsePoints(path);
+        // A concurrent creator is checked without changing its owner.
+        if (!CreateOwnedDirectory(path)) CheckPath(path, "private-directory");
+    }
+
+    private static void CreatePrivateDirectory(string path)
+    {
+        RejectReparsePoints(path);
+        CheckPath(Path.GetDirectoryName(path) ?? throw new ArgumentException("Missing private directory"), "private-directory");
+        if (!CreateOwnedDirectory(path)) throw new IOException("Private directory already exists");
+    }
+
+    private static bool CreateOwnedDirectory(string path)
+    {
         // A null creation security descriptor inherits the elevated token's
         // default owner (often Administrators). Supply owner + protected ACL
         // atomically, before any runtime file can be written into the folder.
@@ -159,13 +212,10 @@ internal static class PlatformBridge
         try
         {
             var attributes = new SecurityAttributes { Length = Marshal.SizeOf<SecurityAttributes>(), Descriptor = pinned.AddrOfPinnedObject() };
-            if (!CreateDirectory(path, ref attributes))
-            {
-                int error = Marshal.GetLastWin32Error();
-                if (error != 183) throw new Win32Exception(error); // ERROR_ALREADY_EXISTS
-                // A concurrent creator is checked without changing its owner.
-                CheckPath(path, "private-directory");
-            }
+            if (CreateDirectory(path, ref attributes)) return true;
+            int error = Marshal.GetLastWin32Error();
+            if (error != 183) throw new Win32Exception(error); // ERROR_ALREADY_EXISTS
+            return false;
         }
         finally { pinned.Free(); }
     }
@@ -229,18 +279,24 @@ internal static class PlatformBridge
         }
     }
 
-    private static void RunDesktopPipe()
+    private static bool RunDesktopPipe()
     {
         // Open precisely the official endpoint established from the Desktop's
         // bundled platform code. No caller-selected pipe or alternate backend.
         SafePipeHandle? handle = null;
         long deadline = Environment.TickCount64 + 10000;
+        long missingDeadline = Environment.TickCount64 + 2000;
+        bool sawBusyPipe = false;
         while (Environment.TickCount64 < deadline)
         {
             handle = CreateFile(DesktopPipe, 0xC0000000 | ReadControl, 0, IntPtr.Zero, 3, PipeClientFlags, IntPtr.Zero);
             if (!handle.IsInvalid) break;
             int error = Marshal.GetLastWin32Error(); handle.Dispose(); handle = null;
             if (error != 231 && error != 2) throw new Win32Exception(error);
+            sawBusyPipe |= error == 231;
+            // Only a missing endpoint permits the independent Desktop plugin
+            // transport. A busy endpoint or rejected pipe identity never does.
+            if (!sawBusyPipe && error == 2 && Environment.TickCount64 >= missingDeadline) return false;
             Thread.Sleep(100);
         }
         if (handle == null || handle.IsInvalid) throw new InvalidOperationException("Official Desktop pipe unavailable");
@@ -258,6 +314,7 @@ internal static class PlatformBridge
             // Closing this client handle affects neither Desktop nor other
             // clients. Parent-stdin EOF ends the proxy and its attachment.
         }
+        return true;
     }
 
     private static void VerifyConnectedPipe(SafePipeHandle handle)
@@ -272,6 +329,32 @@ internal static class PlatformBridge
         finally { LocalFree(descriptor); }
     }
 
+    private static void CheckDesktopIndexSecurity()
+    {
+        const string user = "S-1-5-21-1-2-3-1001";
+        const string sandbox = "S-1-5-21-1-2-3-1003";
+        string userRead = $"(A;;FR;;;{user})";
+        string index = $"O:BAD:P{userRead}(A;;FA;;;SY)";
+        CheckDescriptor(new RawSecurityDescriptor(index), user, desktopIndex: true);
+        Reject(index, desktopIndex: false);
+        Reject("O:BAD:P(A;;FA;;;SY)", desktopIndex: true);
+        Reject(index + "(A;;FR;;;WD)", desktopIndex: true);
+        Reject($"O:BAD:P(A;OIIO;FR;;;{user})", desktopIndex: true);
+        Reject($"O:S-1-5-21-1-2-3-1002D:P{userRead}", desktopIndex: true);
+        string sandboxIndex = index + $"(A;OICI;0x{DesktopSandboxRead:X};;;{sandbox})";
+        CheckDescriptor(new RawSecurityDescriptor(sandboxIndex), user, desktopIndex: true, sandbox);
+        Reject(sandboxIndex, desktopIndex: false, sandbox);
+        Reject(sandboxIndex, desktopIndex: true);
+        Reject(index + $"(A;;FW;;;{sandbox})", desktopIndex: true, sandbox);
+
+        static void Reject(string sddl, bool desktopIndex, string? sandboxGroup = null)
+        {
+            try { CheckDescriptor(new RawSecurityDescriptor(sddl), user, desktopIndex, sandboxGroup); }
+            catch (InvalidOperationException) { return; }
+            throw new InvalidOperationException("Unsafe security descriptor accepted");
+        }
+    }
+
     // CI exercises the actual OS ACL/token/pipe code using disposable synthetic
     // objects only. This command never opens the official pipe or user index.
     private static void SecuritySelfTest()
@@ -282,6 +365,8 @@ internal static class PlatformBridge
             SecureDirectory(root);
             string file = Path.Combine(root, "synthetic.txt"); WritePrivateFile(file, System.Text.Encoding.UTF8.GetBytes("synthetic fixture"));
             CheckPath(file, "private-file");
+            CheckPath(file, "desktop-index-file");
+            CheckDesktopIndexSecurity();
             var broad = new RawSecurityDescriptor($"O:{CurrentSid}D:P(A;;FA;;;{CurrentSid})(A;;FR;;;WD)");
             var acl = new byte[broad.DiscretionaryAcl!.BinaryLength]; broad.DiscretionaryAcl.GetBinaryForm(acl, 0);
             var pinned = GCHandle.Alloc(acl, GCHandleType.Pinned);

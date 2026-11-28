@@ -145,12 +145,13 @@ async function relayFixture(t, source = seed()) {
   async function join(room, admit = true) {
     const ws = new WebSocket(relay.url.replace('http:', 'ws:') + '/guest', { origin: relay.url }), messages = [];
     const peer = { ws, messages, send: payload => ws.send(JSON.stringify(payload)) }; peers.push(peer);
-    sealedGuest(ws, { key: room.e2eeKey });
+    const encryption = sealedGuest(ws, { key: room.e2eeKey });
     ws.on('message', b => messages.push(JSON.parse(b))); ws.on('error', () => {}); await once(ws, 'open');
     peer.send({ type: 'join', roomId: room.roomId, inviteToken: room.inviteToken, name: 'Synthetic viewer' });
     const pending = await until(() => messages.find(m => m.type === 'pending')); peer.guestId = pending.guestId;
+    await until(() => encryption.session && room.guests.has(peer.guestId));
     if (admit) {
-      await until(() => room.guests.has(peer.guestId)); room.admit(peer.guestId, true);
+      room.admit(peer.guestId, true);
       await until(() => messages.find(m => m.type === 'admitted'));
       peer.snapshot = (await until(() => messages.find(m => m.payload?.type === 'snapshot'))).payload;
     }

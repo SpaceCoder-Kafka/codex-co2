@@ -306,10 +306,11 @@ test('real relay sends scoped previews, unknown attachments and original Office 
   t.after(() => room.close());
   const socket = async () => {
     const ws = new WebSocket(relay.url.replace('http:', 'ws:') + '/guest', { origin: relay.url }), messages = [];
-    sealedGuest(ws, { key: room.e2eeKey });
+    const peer = sealedGuest(ws, { key: room.e2eeKey });
     ws.on('message', b => messages.push(JSON.parse(b))); t.after(() => ws.terminate()); await once(ws, 'open');
     ws.send(JSON.stringify({ type: 'join', roomId: room.roomId, inviteToken: room.inviteToken, name: 'Synthetic guest' }));
-    await until(() => messages.some(m => m.type === 'pending')); return { ws, messages };
+    await until(() => peer.session && room.guests.has(messages.find(m => m.type === 'pending')?.guestId));
+    return { ws, messages };
   };
   const pending = await socket(); pending.ws.send(JSON.stringify({ type: 'file-request', fileId: 'a'.repeat(64) }));
   await until(() => pending.messages.some(m => m.type === 'not-admitted'));
