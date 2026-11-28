@@ -160,6 +160,8 @@ test('an admitted guest opens a verified imported file and sends across transien
   await saveImportAttachmentReceipt(runtimeDir, target, workspace, messages, savedNames);
   const user = (id, text) => ({ type: 'userMessage', id, content: [{ type: 'text', text }] });
   const input = [], faults = [];
+  const hostText = 'Owner message after guest input';
+  let hostSent = false;
   let nextRead, lateReply = false, wrongThread = false;
   const nativeRequest = async (method, params) => {
     if (method === 'tools/list') return { tools: [{ name: 'read_thread' }] };
@@ -172,6 +174,7 @@ test('an admitted guest opens a verified imported file and sends across transien
       status: input.length ? { type: 'active', activeFlags: [] } : { type: 'idle' } },
     page: { order: 'newest_first', nextCursor: null, hasMore: false },
     turns: [
+      ...(hostSent ? [{ id: 'owner-turn', status: 'completed', items: [user('owner-message', hostText)] }] : []),
       ...input.map(({ text, clientId }, i) => ({ id: 'sent-' + i, status: 'inProgress',
         items: [{ ...user('guest-' + i, text), ...(i === 1 ? { clientId } : {}) }] })).reverse(),
       { id: 'imported', status: 'completed', items: [user('imported-message', messages[0].text),
@@ -188,7 +191,7 @@ test('an admitted guest opens a verified imported file and sends across transien
     } },
     launchBridge: async () => { plugin = await startDesktopBridge({ runtimeDir, sourceThreadId: randomUUID(), nativeRequest }); }, pollIntervalMs: 35 });
   await attachment.selectThread(target);
-  room = await new SharedRoom({ runtimeDir, threadId: target, relayUrl: relay.url, registrationSecret,
+  room = await new SharedRoom({ runtimeDir, threadId: target, relayUrl: relay.url, registrationSecret, ownerName: 'Synthetic owner',
     rpcFactory: attachment.rpcFactory, onDiagnostic: event => {
       if (event.kind === 'desktop-read-failure') faults.push(event.code);
     } }).start();
@@ -226,6 +229,13 @@ test('an admitted guest opens a verified imported file and sends across transien
     assert.equal(guest.readyState, WebSocket.OPEN);
     assert.equal(room.state, 'online');
   }
+  // Use a regular native user item without clientId, as on Windows. The first
+  // guest's unresolved native ID must not block a different share-owner input.
+  hostSent = true;
+  const afterHostSent = await until(() => frames.find(frame =>
+    frame?.type === 'snapshot' && frame.items.some(item => item.text === hostText)));
+  assert.equal(afterHostSent.items.find(item => item.text === hostText).author?.name, 'Synthetic owner');
+  assert.equal(afterHostSent.items.find(item => item.text === hostText).author?.kind, 'host');
   assert.deepEqual(input.map(({ text }) => text), ['First synthetic guest message', 'Second synthetic guest message']);
   assert.equal(lateReply, true);
   wrongThread = true;
