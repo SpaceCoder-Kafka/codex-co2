@@ -292,8 +292,8 @@ test('queued guest submissions remain queued across disconnect and are never rep
   const proposal = socket.sent.find(m => m.type === 'proposal');
   socket.receive({ type: 'data', payload: { type: 'proposal-status', requestId: proposal.requestId, status: 'queued', authorName: '小林' } });
   assert.equal(e.proposals.children[0].children[0].dataset.status, 'queued');
-  assert.equal(e.proposals.children[0].children[0].textContent, '小林 · 已排队，等待 Codex 执行');
-  assert.equal(e['proposal-feedback'].textContent, '小林 · 已排队，等待 Codex 执行');
+  assert.equal(e.proposals.children[0].children[0].textContent, '小林 · 已提交到 Codex 队列');
+  assert.equal(e['proposal-feedback'].textContent, '小林 · 已提交到 Codex 队列');
   socket.close();
   assert.equal(e.proposals.children[0].children[0].dataset.status, 'queued');
   e['reconnect-button'].trigger('click');
@@ -1046,6 +1046,29 @@ test('local image download is an icon in the open preview and closing or revokin
   socket.receive({ type: 'revoked' });
   assert.equal(dialog.open, false); assert.equal(download.hidden, true); assert.equal(download.disabled, true);
   download.trigger('click'); assert.equal(page.urls.created.length, beforeClose);
+});
+
+test('downloading a shared image with a caption as its name keeps its file extension and bytes', async () => {
+  const page = browser({ markdown: true }), socket = page.join(), imageId = 'a'.repeat(64);
+  const name = 'Windows native source image';
+  const image = { id: imageId, name, index: 0 };
+  const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLttAAAAABJRU5ErkJggg==', 'base64');
+  const links = [], createElement = page.document.createElement;
+  page.document.createElement = tag => {
+    const element = createElement(tag);
+    if (tag === 'a') links.push(element);
+    return element;
+  };
+  snapshot(socket, 1, [{ ...reply('![' + name + '](/synthetic/source.png)'), images: [image] }]);
+  socket.receive({ type: 'data', payload: { type: 'image-chunk', imageId, mime: 'image/png', total: 1, index: 0, data: bytes.toString('base64') } });
+  nodesByClass(page.elements.messages, 'message-image')[0].children[0].trigger('click');
+  const dialog = nodesByClass(page.document.body, 'image-dialog')[0];
+  assert.equal(nodesByClass(dialog, 'image-dialog-title')[0].textContent, name);
+  nodesByClass(dialog, 'image-dialog-download')[0].trigger('click');
+  assert.equal(links.at(-1).download, name + '.png');
+  const { blob } = page.urls.created.at(-1);
+  assert.equal(blob.type, 'image/png');
+  assert.deepEqual(Buffer.from(await blob.arrayBuffer()), bytes);
 });
 
 test('remote assistant images load without host fetches or referrers, retry failures and reject unsafe URL metadata', () => {

@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
 import { nativeFileParts, fileInputParts, fileRefs, assistantFileRefs, fileKind, readFilePreview, MAX_TEXT_BYTES, MAX_VIDEO_BYTES } from '../lib/thread-files.mjs';
 import { projectDesktopThread } from '../lib/desktop-ipc.mjs';
-import { imageMessageText } from '../lib/thread-images.mjs';
+import { assistantImageRefs, imageMessageText, readImage, structuredImageIndices } from '../lib/thread-images.mjs';
 import { ScopedThread } from '../lib/scoped-thread.mjs';
 import { startRelay } from '../lib/relay.mjs';
 import { SharedRoom, secret } from '../lib/host.mjs';
@@ -23,6 +23,38 @@ async function fixture(t) {
   return { dir, put, ref };
 }
 const until = async fn => { for (let i = 0; i < 300; i++) { if (fn()) return; await delay(10); } throw Error('File scenario timed out'); };
+
+test('Windows Desktop long-path file attachments preserve preview and original download', { skip: process.platform !== 'win32' }, async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'co2-windows-files-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'sample.csv'), bytes = Buffer.from('id,label\r\n1,sample\r\n');
+  await fs.writeFile(file, bytes);
+  const aliases = [file.replaceAll('\\', '/'), path.toNamespacedPath(file)].map(fsPath => ({ fsPath }));
+  const parts = nativeFileParts(aliases);
+  assert.deepEqual(parts, [{ type: 'localFile', path: file }]);
+  const [ref] = fileRefs('message', nativeFileParts([aliases[1]]), 'test-key');
+  assert.deepEqual((await readFilePreview(ref)).bytes, bytes);
+  assert.deepEqual((await readFilePreview(ref, { representation: 'original' })).bytes, bytes);
+  const rejected = ['\\\\?\\UNC\\example\\share\\sample.csv', '\\\\?\\C:\\Temp\\NUL.csv', file + ':stream.csv'];
+  assert.deepEqual(nativeFileParts(rejected.map(fsPath => ({ fsPath }))), []);
+});
+
+test('Windows assistant links and structured images support native Markdown backslashes', { skip: process.platform !== 'win32' }, async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'co2-windows-markdown-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'data table.csv'), bytes = Buffer.from('id,label\r\n1,sample\r\n');
+  const photo = path.join(dir, 'small photo.png');
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLttAAAAABJRU5ErkJggg==', 'base64');
+  await Promise.all([fs.writeFile(file, bytes), fs.writeFile(photo, png)]);
+  const [ref] = assistantFileRefs('reply', '[Table](<' + file + '>)', 'test-key');
+  assert.deepEqual((await readFilePreview(ref, { representation: 'original' })).bytes, bytes);
+  const imageMarkdown = '![Picture](<' + photo + '>)';
+  const images = assistantImageRefs('reply', imageMarkdown + '\n\n[Original](<' + photo + '>)', 'test-key');
+  assert.equal(images.length, 2);
+  for (const image of images) assert.deepEqual((await readImage(image)).bytes, png);
+  assert.deepEqual(structuredImageIndices(imageMarkdown, [{ type: 'localImage', path: photo }]), [0]);
+  assert.deepEqual(structuredImageIndices(imageMarkdown, []), []);
+});
 
 test('text previews normalize UTF-8 and BOM UTF-16, preserve empty files and treat markup as plain text', async t => {
   const { put, ref } = await fixture(t), text = '# 合成\n<script>not executed</script>\n{"ok":true}\n';

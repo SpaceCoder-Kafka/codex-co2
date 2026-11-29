@@ -82,7 +82,7 @@ if (process.platform === 'win32') {
     if (output('resources/runtime/node.exe', ['--version']) !== `v${WINDOWS.nodeVersion}`) throw new Error('Wrong Node version');
     if (!output('resources/runtime/cloudflared.exe', ['--version']).startsWith(`cloudflared version ${WINDOWS.cloudflaredVersion} `)) throw new Error('Wrong cloudflared version');
     const security = JSON.parse(output('CodexCo2.exe', ['--co2-platform', 'security-self-test']));
-    if (!['ok', 'privateAcl', 'broadAclRejected', 'connectedServerUserVerified', 'binaryPipeRoundtrip'].every(key => security[key] === true)) throw new Error('Windows native security self-test failed');
+    if (!['ok', 'privateAcl', 'broadAclRejected', 'connectedServerUserVerified', 'binaryPipeRoundtrip', 'staleLeaseRecovery'].every(key => security[key] === true)) throw new Error('Windows native security self-test failed');
     nativeChecks = true;
   } finally { await fs.rm(home, { recursive: true, force: true }); }
 }

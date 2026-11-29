@@ -162,7 +162,7 @@ test('a pending worker activation is cancelled by disconnect and delivery failur
   await settle(); assert.equal(f.workerMessages.length, 0);
   const failed = fixture({ mobile: true, workerFailure: true });
   failed.controller.observe('running'); failed.controller.observe('idle'); await settle();
-  assert.match(failed.byId('notification-status').textContent, /系统通知未能发送/);
+  assert.match(failed.byId('notification-status').textContent, /系统通知未能发送.*系统是否允许当前浏览器发送通知/);
   assert.equal(failed.byId('task-toast').hidden, false);
   assert.equal(failed.byId('task-toast-action').textContent, '通知设置');
   failed.byId('task-toast-action').click(); assert.equal(failed.state.settings, 1);
@@ -250,7 +250,7 @@ test('explicit test notifications work in the foreground and do not fabricate ta
   await f.byId('notification-test').click();
   assert.equal(f.workerMessages.length, 1);
   assert.equal(f.workerMessages[0].test, true);
-  assert.match(f.byId('notification-status').textContent, /测试通知已交给浏览器/);
+  assert.match(f.byId('notification-status').textContent, /测试通知已交给浏览器.*系统是否允许当前浏览器发送通知/);
   f.controller.observe('idle'); await settle();
   assert.equal(f.workerMessages.length, 1);
   f.state.allowed = false; await f.byId('notification-test').click();

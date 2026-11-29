@@ -113,6 +113,17 @@ test('legacy hosts supply text without attachment permission and an asset redire
   assert.equal(paths.includes('/external'), false);
 });
 
+test('sealed import links accept the Windows Shell slash and reject other paths', () => {
+  const key = e2ee.newKey(), origin = 'http://192.168.64.1:4096', ticket = 'a'.repeat(64);
+  const query = new URLSearchParams({ origin, ticket, key });
+  for (const pathname of ['', '/']) {
+    assert.deepEqual(parseImportLink(`codex-co2://import${pathname}?${query}`), { origin, ticket, key });
+  }
+  for (const pathname of ['//', '/nested', '/%2f', '/.']) {
+    assert.throws(() => parseImportLink(`codex-co2://import${pathname}?${query}`), /无效/);
+  }
+});
+
 test('sealed import links carry one valid key and sealed originals must arrive complete and in order', () => {
   const key = e2ee.newKey(), origin = 'https://collaboration.example', ticket = 'a'.repeat(64);
   assert.deepEqual(parseImportLink('codex-co2://import?' + new URLSearchParams({ origin, ticket, key })), { origin, ticket, key });

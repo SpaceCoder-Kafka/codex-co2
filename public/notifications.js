@@ -1,6 +1,5 @@
 // Task notifications observe this admitted page only; explicit tests are generic.
-// No conversation text, invitation
-// or recovery credential is copied into browser notification storage.
+// No conversation text, invitation or recovery credential is copied into browser notification storage.
 window.createTaskNotifications = ({ canReceive, onView, onSettings = () => {} }) => {
   const byId = id => document.getElementById(id);
   const button = byId('notification-toggle');
@@ -9,6 +8,7 @@ window.createTaskNotifications = ({ canReceive, onView, onSettings = () => {} })
   const toast = byId('task-toast');
   const toastText = byId('task-toast-text');
   const toastAction = byId('task-toast-action');
+  const testDelivered = '测试通知已交给浏览器。若未看到，请检查系统是否允许当前浏览器发送通知，以及是否开启勿扰模式。';
   const preferenceKey = 'co2.task-notifications';
   const hex = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
   const pageToken = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
@@ -113,7 +113,7 @@ window.createTaskNotifications = ({ canReceive, onView, onSettings = () => {} })
   }
   function failedDelivery(generation, test = false) {
     if (generation !== epoch || !enabled() || (!test && !canReceive())) return;
-    deliveryError = '系统通知未能发送，请检查此网站的通知权限及系统中的 Chrome 通知设置。';
+    deliveryError = '系统通知未能发送。请检查此网站的通知权限，以及系统是否允许当前浏览器发送通知。';
     refresh(); showToast('error');
   }
   async function deliver(generation, test = false) {
@@ -140,7 +140,7 @@ window.createTaskNotifications = ({ canReceive, onView, onSettings = () => {} })
           catch (error) { window.clearTimeout(timeout); channel.port1.close(); reject(error); }
         });
         if (!enabled() || (!test && !canReceive()) || generation !== epoch) clearSystemNotification();
-        else { deliveryError = test ? '测试通知已交给浏览器。若未看到，请检查系统中的 Chrome 通知设置和专注模式。' : ''; refresh(); }
+        else { deliveryError = test ? testDelivered : ''; refresh(); }
         return;
       } catch { /* A browser without worker notifications can still use its page notification API. */ }
     }
@@ -161,7 +161,7 @@ window.createTaskNotifications = ({ canReceive, onView, onSettings = () => {} })
       };
       notification.onshow = () => {
         if (generation !== epoch || !enabled() || (!test && !canReceive())) return;
-        deliveryError = test ? '测试通知已交给浏览器。若未看到，请检查系统中的 Chrome 通知设置和专注模式。' : ''; refresh();
+        deliveryError = test ? testDelivered : ''; refresh();
       };
       notification.onerror = () => failedDelivery(generation, test);
     } catch {

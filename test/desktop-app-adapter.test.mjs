@@ -108,6 +108,26 @@ test('clients bind one previously selected thread even when the manager shares s
   await assert.rejects(a.request('thread/read', { threadId: THREAD }, { model: 'another' }), { code: 'DESKTOP_APP_OPTIONS' });
 });
 
+test('Desktop app tools report only the selected thread’s native approval state to the owner', async t => {
+  const { bridge, attachment } = await fixture(t);
+  let status = { type: 'active', activeFlags: ['waitingOnApproval'] };
+  bridge.handler = async id => {
+    const response = page(id);
+    response.thread.status = status;
+    return response;
+  };
+  await attachment.selectThread(THREAD);
+  const rpc = await attachment.rpcFactory(), notifications = [];
+  rpc.on('notification', event => notifications.push(event));
+  await rpc.request('thread/read', { threadId: THREAD });
+  await rpc.request('thread/read', { threadId: THREAD });
+  status = { type: 'active', activeFlags: ['waitingOnUserInput'] };
+  await rpc.request('thread/read', { threadId: THREAD });
+  assert.deepEqual(notifications.filter(event => event.method === 'thread/approval/changed'), [true, false].map(pending => ({
+    method: 'thread/approval/changed', params: { threadId: THREAD, pending },
+  })));
+});
+
 test('native queued acknowledgement is immediate and never fabricates a turn or input readback', async t => {
   const { attachment, calls } = await fixture(t);
   await attachment.selectThread(THREAD);

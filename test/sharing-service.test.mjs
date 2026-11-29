@@ -82,6 +82,28 @@ test('failed public startup is retryable and does not prevent the local manageme
   assert.equal(await f.ownerOptions.ensureRelay(), 'https://synthetic.example'); assert.equal(f.counts.tunnel, 2);
 });
 
+test('a fresh Quick Tunnel waits before its first DNS probe and closes when cancelled during that wait', async t => {
+  const f = await fixture(t);
+  f.service.options.quickTunnelDnsGraceMs = 10000;
+  let registered, probes = 0;
+  const ready = new Promise(resolve => { registered = resolve; });
+  const startTunnel = f.service.dependencies.startTunnel;
+  f.service.dependencies.startTunnel = async (...args) => {
+    const tunnel = await startTunnel(...args);
+    registered();
+    return tunnel;
+  };
+  f.service.dependencies.checkHealth = async () => { probes++; return { ok: true }; };
+  await f.service.start();
+  const start = f.ownerOptions.ensureRelay();
+  const rejected = assert.rejects(start, { name: 'AbortError' });
+  await ready;
+  await f.service.close();
+  await rejected;
+  assert.equal(probes, 0);
+  assert.equal(f.calls.filter(call => call === 'tunnel-close').length, 1);
+});
+
 test('an explicitly selected existing home preserves its socket; default app homes use a short socket', async t => {
   const root = await fs.mkdtemp('/tmp/co2-paths-'); t.after(() => fs.rm(root, { recursive: true, force: true }));
   const p = paths(root); await prepare(p); await writeJson(p.stateFile, { codexHome: p.codexHome, socketPath: p.socketPath });
@@ -215,14 +237,14 @@ test('Desktop lifecycle events notify every manager without resuming rooms or se
   }
 });
 
-test('named tunnel validates before starting resources and forwards only explicit fixed-origin options', async t => {
+test('named tunnel validates before starting resources and checks its configured hostname without a DNS grace period', { timeout: 6000 }, async t => {
   const f = await fixture(t);
   f.service.options.tunnelTokenFile = '/synthetic/token';
   await assert.rejects(f.service.start(), /requires --origin/);
   assert.deepEqual(f.calls, []);
   await assert.rejects(fs.stat(path.join(f.root, '.coop')), { code: 'ENOENT' });
   const g = await fixture(t);
-  Object.assign(g.service.options, { tunnelTokenFile: '/synthetic/token', origin: 'https://synthetic.example' });
+  Object.assign(g.service.options, { tunnelTokenFile: '/synthetic/token', origin: 'https://synthetic.example', quickTunnelDnsGraceMs: 10000 });
   let tunnelOptions;
   const startTunnel = g.service.dependencies.startTunnel;
   g.service.dependencies.startTunnel = async (url, options) => { tunnelOptions = options; return startTunnel(url, options); };

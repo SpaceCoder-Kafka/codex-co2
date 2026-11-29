@@ -52,7 +52,9 @@ internal static class Program
 
     private static int ReceiveImport(string link)
     {
-        if (!link.StartsWith("codex-co2://import?", StringComparison.Ordinal) || link.Length > 4096) return 1;
+        // Windows Shell adds a slash to a host-only URI before passing it to the registered handler.
+        if (link.Length > 2048 || !(link.StartsWith("codex-co2://import?", StringComparison.Ordinal)
+            || link.StartsWith("codex-co2://import/?", StringComparison.Ordinal))) return 1;
         var runtime = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Codex Co2", ".coop");
         var resources = Path.Combine(AppContext.BaseDirectory, "resources");
         Dictionary<string, string> Request(string action)
@@ -116,8 +118,12 @@ internal sealed class ManagerWindow : Form
 {
     private readonly WebView2 view = new() { Dock = DockStyle.Fill };
     private readonly Label status = new() { Dock = DockStyle.Bottom, Height = 25, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(14, 0, 0, 0) };
-    private readonly Label startup = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter,
-        BackColor = SystemColors.Window, ForeColor = SystemColors.WindowText, Padding = new Padding(24) };
+    private readonly TableLayoutPanel startup = new() { Dock = DockStyle.Fill, BackColor = SystemColors.Window,
+        ColumnCount = 1, RowCount = 4, Padding = new Padding(24) };
+    private readonly Label startupMessage = new() { AutoSize = true, Anchor = AnchorStyles.None,
+        TextAlign = ContentAlignment.MiddleCenter, MaximumSize = new Size(660, 0), ForeColor = SystemColors.WindowText };
+    private readonly Button startupRetry = new() { Text = "重试连接", AutoSize = true, Anchor = AnchorStyles.None,
+        Margin = new Padding(0, 12, 0, 0), Visible = false };
     private readonly NotifyIcon tray;
     private readonly JobScope job = new();
     private readonly string resources = Path.Combine(AppContext.BaseDirectory, "resources");
@@ -150,8 +156,15 @@ internal sealed class ManagerWindow : Form
         catch { /* A missing preference is normal; never inspect Desktop settings. */ }
         Text = "Codex Co²"; Size = new Size(1200, 820); MinimumSize = new Size(900, 640); StartPosition = FormStartPosition.CenterScreen;
         Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath!) ?? SystemIcons.Application;
+        startup.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        startup.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        startup.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        startup.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        startup.Controls.Add(startupMessage, 0, 1);
+        startup.Controls.Add(startupRetry, 0, 2);
+        startupRetry.Click += async (_, _) => await ReconnectAsync();
         Controls.Add(startup); Controls.Add(view); Controls.Add(status);
-        status.TextChanged += (_, _) => startup.Text = status.Text;
+        status.TextChanged += (_, _) => startupMessage.Text = status.Text;
         var menu = new MenuStrip();
         var appMenu = new ToolStripMenuItem("Codex Co²");
         appMenu.DropDownItems.Add("About / 关于", null, async (_, _) => await Script("window.showCo2About?.()"));
@@ -162,16 +175,7 @@ internal sealed class ManagerWindow : Form
         menu.Items.Add(appMenu); MainMenuStrip = menu; Controls.Add(menu);
         var context = new ContextMenuStrip();
         context.Items.Add("Show manager / 显示管理窗口", null, (_, _) => ShowManager());
-        context.Items.Add("Connect current Codex / 连接当前 Codex", null, async (_, _) =>
-        {
-            if (helper is null || helper.HasExited) StartHelper();
-            else if (startup.Visible && owner is not null)
-            {
-                status.Text = "正在加载本地管理页…";
-                view.CoreWebView2.Navigate(owner.AbsoluteUri);
-            }
-            else await Send("connect-current");
-        });
+        context.Items.Add("Connect current Codex / 连接当前 Codex", null, async (_, _) => await ReconnectAsync());
         context.Items.Add("Open Codex / 打开 Codex", null, (_, _) => OpenCodex());
         context.Items.Add("Stop all sharing / 停止全部共享", null, async (_, _) => await Send("revoke-all"));
         context.Items.Add(new ToolStripSeparator());
@@ -215,8 +219,7 @@ internal sealed class ManagerWindow : Form
                 if (owner is null) return;
                 if (!e.IsSuccess)
                 {
-                    status.Text = "无法加载本地管理页。请从通知区域重新连接。";
-                    startup.Show();
+                    ShowStartupFailure("无法加载本地管理页。");
                     return;
                 }
                 if (!Policy.SameOrigin(owner, view.Source?.AbsoluteUri)) return;
@@ -235,11 +238,32 @@ internal sealed class ManagerWindow : Form
         catch { status.Text = "无法初始化管理窗口。请重新安装完整应用包。"; }
     }
 
+    private void ShowStartupFailure(string message)
+    {
+        status.Text = message;
+        startup.Show();
+        startupRetry.Show();
+    }
+
+    private async Task ReconnectAsync()
+    {
+        if (quitting || view.CoreWebView2 is null) return;
+        startupRetry.Hide();
+        if (helper is null || helper.HasExited) StartHelper();
+        else if (startup.Visible && owner is not null)
+        {
+            status.Text = "正在加载本地管理页…";
+            view.CoreWebView2.Navigate(owner.AbsoluteUri);
+        }
+        else await Send("connect-current");
+    }
+
     private void StartHelper()
     {
         if (quitting || helper is { HasExited: false }) return;
         owner = null; rooms = 0; announced.Clear();
         startup.Show();
+        startupRetry.Hide();
         var binaries = Path.Combine(resources, "runtime");
         var service = Path.Combine(resources, "service");
         var start = Program.NodeHelper(resources, Path.Combine(service, "bin", "desktop-service.mjs"), "--resource-root", service,
@@ -255,11 +279,12 @@ internal sealed class ManagerWindow : Form
             _ = ReadHelperAsync(process);
             status.Text = "正在加载本地管理页…";
         }
-        catch { helper = null; status.Text = "无法启动内置助手。请重新安装完整应用包。"; }
+        catch { helper = null; ShowStartupFailure("无法启动内置助手。"); }
     }
 
     private async Task ReadHelperAsync(Process process)
     {
+        string? startupError = null;
         try
         {
             var pending = new StringBuilder(); var chunk = new char[4096];
@@ -276,11 +301,15 @@ internal sealed class ManagerWindow : Form
                 {
                     var line = pending.ToString(0, end); pending.Remove(0, end + 1);
                     using var doc = JsonDocument.Parse(line);
-                    await ReceiveHelper(doc.RootElement);
+                    var message = doc.RootElement;
+                    if (owner is null && message.TryGetProperty("type", out var type) && type.GetString() == "error"
+                        && message.TryGetProperty("message", out var detail) && detail.ValueKind == JsonValueKind.String)
+                        startupError = detail.GetString();
+                    await ReceiveHelper(message);
                 }
             }
         }
-        catch { if (!quitting) status.Text = "助手连接已停止。请从通知区域重新连接。"; }
+        catch { }
         finally
         {
             if (helper == process)
@@ -290,8 +319,7 @@ internal sealed class ManagerWindow : Form
                 helper = null;
                 if (!quitting)
                 {
-                    status.Text = "助手已停止，可从通知区域重新连接。";
-                    startup.Show();
+                    ShowStartupFailure(startupError ?? "助手已停止。");
                 }
             }
             process.Dispose();

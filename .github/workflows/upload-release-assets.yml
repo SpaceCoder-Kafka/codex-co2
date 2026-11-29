@@ -48,7 +48,7 @@ jobs:
         run: |
           set -euo pipefail
           gh run download "$CO2_RUN_ID" --name windows-x64-unsigned --dir windows
-          gh release download "$CO2_RELEASE_TAG" --pattern '*-universal.dmg.source.json' --dir macos
+          gh release download "$CO2_RELEASE_TAG" --pattern '*-arm64.dmg.source.json' --pattern '*-x86_64.dmg.source.json' --dir macos
       - name: Verify exact asset names, checksums and common public source
         shell: bash
         run: |
@@ -57,14 +57,21 @@ jobs:
           from pathlib import Path
           import hashlib, json, os
           run = json.load(open('run.json'))
-          mac = list(Path('macos').glob('*-universal.dmg.source.json'))
-          assert len(mac) == 1
-          baseline = json.loads(mac[0].read_text())
+          mac = {
+              arch: list(Path('macos').glob(f'*-{arch}.dmg.source.json'))
+              for arch in ('arm64', 'x86_64')
+          }
+          assert all(len(items) == 1 for items in mac.values())
+          apple_silicon, intel = mac['arm64'][0], mac['x86_64'][0]
+          baseline = json.loads(apple_silicon.read_text())
           assert baseline['sourceCommit'] == run['head_sha']
           assert len(baseline['sourceSHA256']) == 64 and baseline['files']
           version = os.environ['CO2_RELEASE_TAG'][1:]
-          stem = mac[0].name.removesuffix('-universal.dmg.source.json')
+          stem = apple_silicon.name.removesuffix('-arm64.dmg.source.json')
           assert stem.startswith('Codex-Co2-' + version + '-build')
+          assert intel.name == stem + '-x86_64.dmg.source.json'
+          intel_source = json.loads(intel.read_text())
+          assert all(intel_source[key] == baseline[key] for key in ('sourceCommit', 'sourceSHA256', 'files'))
           names = [stem + '-windows-x64-setup.exe', stem + '-windows-x64-portable.zip']
           expected = {'RELEASE_NOTES.md'} | {name + suffix for name in names for suffix in ['', '.sha256', '.source.json']}
           assert {p.name for p in Path('windows').iterdir()} == expected

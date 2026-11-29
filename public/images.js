@@ -124,10 +124,16 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
   function downloadOriginal(state) {
     if (!canRead() || !canDownload(state)) return;
     let data = state.bytes;
-    if (state.kind === 'image' && state.url?.startsWith('data:')) data = Uint8Array.from(atob(state.url.split(',')[1]), c => c.charCodeAt(0));
+    let mime = 'application/octet-stream', name = state.name.replace(/[\/\\\u0000-\u001f\u007f]/g, '_');
+    if (state.kind === 'image' && state.url?.startsWith('data:')) {
+      data = Uint8Array.from(atob(state.url.split(',')[1]), c => c.charCodeAt(0));
+      mime = state.mime;
+      const extensions = { 'image/png': ['.png'], 'image/jpeg': ['.jpg', '.jpeg'], 'image/webp': ['.webp'] }[mime];
+      if (!extensions.some(extension => name.toLowerCase().endsWith(extension))) name += extensions[0];
+    }
     if (!data) return;
-    const url = URL.createObjectURL(new Blob([data], { type: 'application/octet-stream' }));
-    const link = document.createElement('a'); link.href = url; link.download = state.name.replace(/[\/\\\u0000-\u001f\u007f]/g, '_');
+    const url = URL.createObjectURL(new Blob([data], { type: mime }));
+    const link = document.createElement('a'); link.href = url; link.download = name;
     document.body.append(link); link.click(); link.remove(); window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
   function openImage(state) {

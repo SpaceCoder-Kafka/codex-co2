@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
 import { imageInputParts, imageRefs, assistantImageRefs, structuredImageIndices, readImage, imageMessageText, MAX_IMAGE_BYTES } from '../lib/thread-images.mjs';
+import { localAttachmentPath, protectedAttachmentPath, sameAttachmentPath } from '../lib/attachment-paths.mjs';
 import { ScopedThread } from '../lib/scoped-thread.mjs';
 import { projectDesktopThread } from '../lib/desktop-ipc.mjs';
 import { SharedRoom, secret } from '../lib/host.mjs';
@@ -57,6 +58,41 @@ test('observed Desktop wrapper places path on the filename heading line, includi
   const mismatch = envelope([inlineEntry('/different/clipboard.png')], '问题正文');
   assert.equal(imageMessageText({ role: 'user', text: mismatch, images }), mismatch);
 });
+
+test('Windows attachment path aliases match only ordinary local drive paths', () => {
+  const source = '\\\\?\\C:\\synthetic\\Temp\\photo.jpg';
+  const ordinary = 'C:\\synthetic\\Temp\\photo.jpg';
+  assert.equal(localAttachmentPath(source, 'win32'), ordinary);
+  assert.equal(localAttachmentPath('C:/synthetic/Temp/photo.jpg', 'win32'), ordinary);
+  assert.equal(sameAttachmentPath(source, 'c:/synthetic/Temp/photo.jpg', 'win32'), true);
+  assert.equal(sameAttachmentPath(source, 'C:/synthetic/Other/photo.jpg', 'win32'), false);
+  for (const file of ['\\\\?\\UNC\\server\\share\\photo.jpg', '\\\\server\\share\\photo.jpg',
+    '\\\\.\\C:\\picture.jpg', '\\\\?\\GLOBALROOT\\Device\\photo.jpg', 'C:photo.jpg',
+    'C:\\Temp\\photo.jpg:stream.png', 'C:\\Temp\\NUL.jpg', 'C:\\Temp\\COM¹.png', 'C:\\Temp\\NUL .png', 'C:\\Temp.\\photo.jpg',
+    '\\\\?\\C:\\Temp\\..\\photo.jpg']) {
+    assert.equal(localAttachmentPath(file, 'win32'), null, file);
+  }
+  const protectedFile = localAttachmentPath('\\\\?\\C:\\synthetic\\.codex\\photo.jpg', 'win32');
+  assert.equal(protectedAttachmentPath(protectedFile, { platform: 'win32', home: 'C:\\synthetic' }), true);
+});
+
+test('Windows Desktop drive-path image is readable while the wrapper only presents the request',
+  { skip: process.platform !== 'win32' }, async t => {
+    const { file } = await files(t);
+    const displayedPath = file.replaceAll('\\', '/');
+    const raw = envelope(['## example.png: ' + displayedPath + '\nImage attachment: true'], '合成图片问题');
+    const rpc = new Rpc([{ type: 'text', text: raw }, { type: 'localImage', path: path.toNamespacedPath(file) }]);
+    const thread = new ScopedThread({ rpc, threadId: 'selected' }); t.after(() => thread.close()); await thread.start();
+    const [item] = thread.snapshot.items;
+    assert.equal(item.text, '合成图片问题');
+    assert.equal(item.images.length, 1);
+    assert.deepEqual((await thread.readImage(item.images[0].id)).bytes, png);
+    assert.ok(!JSON.stringify(item).includes(displayedPath));
+
+    rpc.thread.turns[0].items[0].content = [{ type: 'text', text: raw }, { type: 'image' }];
+    const unbound = new ScopedThread({ rpc, threadId: 'selected' }); t.after(() => unbound.close()); await unbound.start();
+    assert.equal(unbound.snapshot.items[0].images, undefined, 'redacted image does not grant access to a text path');
+  });
 
 test('unmatched attachments, ordinary text, incomplete wrappers and assistant messages remain readable', () => {
   const file = '/synthetic/example.png', images = imageRefs('item', [{ type: 'localImage', path: file }], 'key');

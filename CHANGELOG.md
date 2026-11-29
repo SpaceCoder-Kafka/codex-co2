@@ -1,15 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.6.3
+
+[中文版 →](https://github.com/SpaceCoder-Kafka/codex-co2/blob/main/docs/release-notes/v0.6.3-zh.md)
 
 - **End-to-end encrypt shared conversation content.** Each share now has a key that travels only in the invitation link after `#`. The helper on the host's computer and each guest browser run their own handshake and seal snapshots, messages, attachments, activity details and display names with ChaCha20-Poly1305. The relay, the TLS terminator (including Cloudflare Quick Tunnel) and anyone on an intranet HTTP network see ciphertext plus connection metadata: room IDs, timing, frame sizes and guest counts.
 - **Know the remaining boundary.** The relay or tunnel still serves the guest page. A party that rewrites that page can read the key. Anyone who holds the full invitation link also holds the key, although the host must still admit them.
 - **Breaking: links and relays from earlier versions.** Invitation links without `k=` no longer open; ask for a new invitation. An independently deployed relay must be updated, or sharing stops instead of falling back to plaintext. To import from an encrypted share, the recipient's Co² must be updated too.
 - **Recovered invitations stay sealed.** When the host approves an invitation recovery request, the new key is encrypted to a key pair held only by the requesting browser.
 
-## 0.6.3
-
-Update the public app version to 0.6.3 (build 43).
+- **Share from Codex Desktop on Windows.** The Co² bridge connects to a running Desktop. Guests on Windows and macOS can join LAN and public shares in their browsers, send messages, and open or download shared images and files.
+- **Keep track of who sent a message.** Shared chats show the host's display name and identify messages matched to a collaborator's confirmed submission. Retries of the same submission do not add another message or an extra label.
+- **Improve reliability on Windows.** Co² reuses available bridge data while preparing invitations, waits for fresh public tunnel names to propagate, and handles Windows attachment paths, helper startup, and unattended installer upgrades.
 
 ## 0.6.2
 

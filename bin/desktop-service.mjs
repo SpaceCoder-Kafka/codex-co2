@@ -77,6 +77,10 @@ const makeService = ({ persistentLan = false } = {}) => new SharingService({ mod
   ...(values.daemon ? { deferDesktop: true, recoverStaleLease: true, persistentLan } : {}),
   ...(windows ? {
     deferDesktop: true,
+    recoverStaleLease: true,
+    // A fresh Quick Tunnel name can briefly return NXDOMAIN. On Windows
+    // the resolver can retain that first negative response for over a minute.
+    quickTunnelDnsGraceMs: 4000,
     // Native navigation belongs to the main manager, outside the helper's kill-on-close job.
     openDesktopUrl: async uri => { service.emit('resource', { kind: 'desktop-link', uri }); },
     openThread: async threadId => {

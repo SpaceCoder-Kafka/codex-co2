@@ -4,7 +4,25 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { protectedAttachmentPath, resolveAttachmentPath } from '../lib/attachment-paths.mjs';
+import { markdownAttachmentPath, protectedAttachmentPath, resolveAttachmentPath } from '../lib/attachment-paths.mjs';
+import { createContentMarkdown } from '../lib/markdown-parser.mjs';
+
+test('Markdown attachment paths decode native Windows separators without opening other namespaces', () => {
+  const parser = createContentMarkdown();
+  const localPath = 'C:\\QA\\Report image.png';
+  const [, image] = parser.parse('![Report](<' + localPath + '>)', {});
+  assert.equal(markdownAttachmentPath(image.children[0].attrGet('src'), 'win32'), localPath);
+  assert.equal(markdownAttachmentPath('C:/QA/Report%20image.png', 'win32'), 'C:/QA/Report image.png');
+  assert.equal(markdownAttachmentPath('%5C%5C%3F%5CC:%5CQA%5CReport%20image.png', 'win32'), localPath);
+  for (const url of ['C:%5CQA%5CNUL.png', 'C:%5CQA%5Cpicture.png%3Astream.png', 'C:%5CQA%5Cx%00.png',
+    '%5C%5C%3F%5CUNC%5Cserver%5Cpicture.png', 'file:///C:/QA/picture.png', 'https://example.invalid/x.png',
+    'C:%5CQA%5Cpicture%gg.png', 'C:picture.png', '%43:%5CQA%5Cpicture.png']) {
+    assert.equal(markdownAttachmentPath(url, 'win32'), null, url);
+  }
+  assert.equal(markdownAttachmentPath('/work/Report%20image.png', 'darwin'), '/work/Report image.png');
+  assert.equal(markdownAttachmentPath('/%2Fserver/picture.png', 'darwin'), null);
+  assert.equal(markdownAttachmentPath('C:%5CQA%5Cpicture.png', 'darwin'), null);
+});
 
 test('Windows attachment boundaries reject case aliases, private state and non-local filesystem namespaces', () => {
   const options = { platform: 'win32', home: 'C:\\Synthetic\\Person' };

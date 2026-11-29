@@ -176,7 +176,7 @@ test('Desktop limitations and queued proposals are translated without claiming c
         : uploads === false ? '当前连接仅支持文字消息。' : '';
       assert.equal(e['desktop-boundary'].textContent, messages[language][boundary].replace('{input}', messages[language][input] ?? '').trimStart());
       assert.equal(e['reconnect-desktop'].textContent, messages[language]['重新连接 Codex']);
-      assert.ok(page.nodes().some(n => n.dataset.state === 'queued' && n.textContent === messages[language]['已排队，等待 Codex 执行']));
+      assert.ok(page.nodes().some(n => n.dataset.state === 'queued' && n.textContent === messages[language]['已提交到 Codex 队列']));
       assert.equal(page.nodes().some(n => n.textContent === messages[language]['提交结果不确定。请在 Codex 确认是否已执行；不会自动重试。']), false);
     }
   }
@@ -376,6 +376,24 @@ test('intranet validity displays the fixed deadline or permanent state independe
     r.expiresAt += 3600000; page.receive(lanState({ rooms: [r] }));
     assert.ok(page.nodes().some(n => n.textContent === expected), 'lease renewal must not move the invitation deadline');
   }
+});
+
+test('a foreground-only invitation explains restart behavior before sharing and next to the invite', () => {
+  const page = lifetimePage({ nativeLanguage: 'en' }), e = page.elements;
+  const warning = messages.en['共享助手重启后，请重新分享并发送新邀请。'];
+  const state = lanState();
+  state.network.restartRecoverySupported = false;
+  page.receive(state);
+  e.share.onclick();
+  assert.equal(e['invite-lifetime-label-permanent'].textContent, 'No fixed expiry');
+  assert.ok(e['invite-lifetime-hint'].textContent.endsWith(warning));
+  chooseLifetime(page, 'permanent');
+  assert.equal(e['invite-permanent-tooltip'].textContent, warning);
+  assert.ok(e['invite-lifetime-hint'].textContent.endsWith(warning));
+  e['invite-lifetime-confirm'].onclick();
+  assert.equal(page.sent.at(-1).inviteLifetime, 'permanent');
+  page.receive({ ...state, rooms: [{ ...room(), intranetOnly: true, inviteLifetime: 'permanent', inviteExpiresAt: null }] });
+  assert.ok(page.nodes().some(node => node.textContent === warning));
 });
 
 test('intranet lifetime dialog and fixed or permanent validity translate without losing the selected value', () => {
@@ -656,9 +674,10 @@ test('intranet repair uses intranet labels, preserves its address during languag
   assert.equal(e['rebuild-relay'].textContent, '更新内网入口…');
   e['check-connection'].onclick(); assert.equal(e.notice.textContent, '正在检查内网连接…');
   page.receive({ ...state, connection: { state: 'local' } }); page.receive({ type: 'connection-result' });
-  assert.equal(e.notice.textContent, '检查完成，内网入口连接正常');
+  assert.equal(e.notice.textContent, '本机内网入口可用。请用同网设备打开邀请，确认访客可以访问。');
   e.language.value = 'en'; e.language.onchange();
   assert.equal(e['network-current'].textContent, 'Current: intranet access only');
+  assert.equal(e.notice.textContent, 'The intranet entry point responds on this computer. Open the invitation from another device on the same network to verify guest access.');
   assert.equal(e['lan-address'].value, '192.168.40.20');
   assert.equal(e['rebuild-relay'].textContent, 'Update intranet entry point…');
   page.receive(state); const before = page.sent.filter(m => m.type === 'rebuild-relay').length;
@@ -857,6 +876,38 @@ test('project groups use full paths, preserve collapse on pagination and share t
   page.receive({ type: 'threads', threads: [{ id: 'root', name: 'Root', cwd: '/' }, { id: 'none', name: 'No project' }] });
   assert.equal(e.threads.children.length, 2);
   assert.ok(e.threads.children[0].firstElementChild['aria-label'].startsWith('根目录'));
+});
+
+test('Windows drive and network project paths group equivalent spellings and show their folder names', () => {
+  const page = browser(), e = page.elements;
+  const drive = String.raw`C:\work\app`;
+  const network = String.raw`\\server\share\app`;
+  page.receive({ type: 'threads', threads: [
+    { id: 'drive-extended', name: 'Extended drive', cwd: String.raw`\\?\C:\work\app` },
+    { id: 'drive', name: 'Drive', cwd: 'C:/work/app/' },
+    { id: 'unc-extended', name: 'Extended network', cwd: String.raw`\\?\UNC\server\share\app` },
+    { id: 'unc', name: 'Network', cwd: network + '\\' },
+    { id: 'unix', name: 'POSIX', cwd: String.raw`/work/folder\with-backslash` },
+    { id: 'drive-root', name: 'Drive root', cwd: 'D:/' },
+  ] });
+  const [driveGroup, networkGroup, posixGroup, rootGroup] = e.threads.children;
+  assert.equal(e.threads.children.length, 4);
+  for (const [group, full] of [[driveGroup, drive], [networkGroup, network]]) {
+    const heading = group.children[0];
+    const identity = heading.children[1];
+    assert.equal(identity.children[0].textContent, 'app');
+    assert.equal(identity.children[1].textContent, full);
+    assert.equal(group.children[1].children.length, 2);
+    const pick = group.children[1].children[0].firstElementChild;
+    const rowPath = pick.children[1].children[1];
+    assert.equal(rowPath.textContent, 'app');
+    assert.equal(rowPath.title, full);
+    pick.onclick();
+    assert.equal(e['selected-project'].textContent, full);
+    assert.equal(e['selected-project'].title, full);
+  }
+  assert.equal(posixGroup.children[0].children[1].children[0].textContent, String.raw`folder\with-backslash`);
+  assert.equal(rootGroup.children[0].children[1].children[1].textContent, 'D:\\');
 });
 
 test('automatic display name is editable, validated and never overwrites a manual edit', () => {

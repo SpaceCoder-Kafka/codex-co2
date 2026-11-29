@@ -16,7 +16,7 @@ const notice = (text, tone = 'ready', values = {}) => { noticeState = { text, to
 const send = data => { if (ws.readyState === WebSocket.OPEN) { if (data.type === 'threads') threadRequests++; ws.send(JSON.stringify(data)); } };
 const el = (tag, text, cls) => { const node = document.createElement(tag); if (text != null) node.textContent = text; if (cls) node.className = cls; return node; };
 const button = (text, fn, cls) => { const b = el('button', t(text), cls); b.onclick = fn; return b; };
-const labels = { online: '共享中', offline: '连接中断', connecting: '正在连接', revoked: '已停止', pending: '待确认', admitted: '已加入', denied: '已拒绝', processing: '提交中', queued: '已排队，等待 Codex 执行', accepted: '已交给 Agent', rejected: '未采纳', failed: '未发送', unknown: '结果待核实' };
+const labels = { online: '共享中', offline: '连接中断', connecting: '正在连接', revoked: '已停止', pending: '待确认', admitted: '已加入', denied: '已拒绝', processing: '提交中', queued: '已提交到 Codex 队列', accepted: '已交给 Agent', rejected: '未采纳', failed: '未发送', unknown: '结果待核实' };
 const desktopErrors = new Map([['desktop_bridge_connect_timeout', 'Codex 尚未连接桥接。请在插件管理中检查 Co² 的安装和启用状态，再回 Co² 点「重新连接 Codex」。']]);
 const badge = state => { const b = el('span', t(labels[state] || state), 'badge'); b.dataset.state = state; return b; };
 let threads = [], selectedThreadId = '', nextCursor = null, search = '', busyThreadId = '', menuThreadId = '', searchTimer;
@@ -367,11 +367,19 @@ function selectThread(id) {
   updateSelection();
   updateShare();
 }
+const windowsProjectPath = /^(?:[a-z]:[\\/]|\\\\)/i;
+function displayProjectPath(cwd) {
+  if (!cwd) return '';
+  if (!windowsProjectPath.test(cwd)) return cwd;
+  const local = cwd.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\(?=[a-z]:[\\/])/i, '').replaceAll('/', '\\');
+  return /^[a-z]:\\+$/i.test(local) ? local.slice(0, 3) : local.replace(/\\+$/, '');
+}
 function updateSelection() {
   const thread = threads.find(t => t.id === selectedThreadId);
+  const project = displayProjectPath(thread?.cwd);
   $('#selected-title').textContent = thread?.name || t('选择一条会话');
-  $('#selected-project').textContent = thread?.cwd || t(thread ? 'Codex 会话' : '从左侧选择你想一起推进的工作。');
-  $('#selected-project').setAttribute('title', thread?.cwd || '');
+  $('#selected-project').textContent = project || t(thread ? 'Codex 会话' : '从左侧选择你想一起推进的工作。');
+  $('#selected-project').setAttribute('title', project);
 }
 function openMenu(event, id) {
   event.preventDefault(); selectThread(id); menuThreadId = id;
@@ -383,14 +391,16 @@ function openMenu(event, id) {
 function renderThreads() {
   const projects = new Map();
   for (const thread of threads) {
-    const key = thread.cwd ? thread.cwd.replace(/\/+$/, '') || '/' : '';
+    const project = displayProjectPath(thread.cwd);
+    const key = project ? project.replace(/\/+$/, '') || '/' : '';
     if (!projects.has(key)) projects.set(key, []);
     projects.get(key).push(thread);
   }
   renderedThreadRows = [];
   const groups = [...projects].map(([cwd, projectThreads], index) => {
     const container = el('div', null, 'project-group'); container.setAttribute('role', 'listitem');
-    const projectName = cwd.split('/').filter(Boolean).at(-1) || t(cwd ? '根目录' : '未归属项目');
+    const folderName = cwd.split(windowsProjectPath.test(cwd) ? '\\' : '/').filter(Boolean).at(-1);
+    const projectName = folderName || t(cwd ? '根目录' : '未归属项目');
     const rows = el('div', null, 'project-threads'); rows.id = `project-threads-${index}`; rows.setAttribute('role', 'list');
     rows.setAttribute('aria-label', t('{project} 的会话', { project: projectName }));
     rows.hidden = (search ? searchCollapsedProjects : collapsedProjects).has(cwd);
@@ -413,8 +423,7 @@ function renderThreads() {
       const pick = button('', () => selectThread(thread.id), 'thread-pick');
       const mark = el('span', '>_', 'thread-mark'); mark.setAttribute('aria-hidden', 'true');
       const info = el('span', null, 'thread-info'); info.append(el('strong', thread.name));
-      const project = thread.cwd?.split('/').filter(Boolean).at(-1) || 'Codex';
-      const path = el('span', project, 'thread-path'); path.setAttribute('title', thread.cwd || 'Codex'); info.append(path);
+      const path = el('span', folderName || 'Codex', 'thread-path'); path.setAttribute('title', displayProjectPath(thread.cwd) || 'Codex'); info.append(path);
       pick.append(mark, info);
       if (thread.updatedAt) {
         const date = el('span', new Date(thread.updatedAt).toLocaleDateString(i18n.language, { month: 'short', day: 'numeric' }), 'thread-date');
@@ -439,10 +448,18 @@ function renderThreads() {
 }
 const inviteLifetimeValues = ['1h', '1d', '7d', 'permanent'];
 const selectedInviteLifetime = () => inviteLifetimeValues.find(value => $(`#invite-lifetime-${value}`).checked);
+const restartInviteHint = '共享助手重启后，请重新分享并发送新邀请。';
 function renderInviteLifetimeHint() {
-  $('#invite-lifetime-hint').textContent = t(selectedInviteLifetime() === 'permanent'
+  const currentServiceOnly = lastState?.network?.restartRecoverySupported === false;
+  const permanent = selectedInviteLifetime() === 'permanent';
+  $('#invite-lifetime-label-permanent').textContent = t(currentServiceOnly ? '不设期限' : '永久');
+  $('#invite-permanent-tooltip').textContent = t(currentServiceOnly
+    ? restartInviteHint
+    : '永久邀请没有固定截止时间。访客身份有独立的有效期。停止共享会撤销邀请。');
+  $('#invite-lifetime-hint').textContent = t(permanent && !currentServiceOnly
     ? '不设固定到期时间；停止共享会撤销邀请。重启恢复取决于后台运行设置及原地址是否可用。'
-    : '到期后自动结束共享，已加入的访客也会断开。');
+    : permanent ? '停止共享会撤销邀请。' : '到期后自动结束共享，已加入的访客也会断开。')
+    + (currentServiceOnly ? ' ' + t(restartInviteHint) : '');
 }
 function cancelInviteLifetime() {
   const pending = pendingInviteLifetime;
@@ -794,7 +811,7 @@ ws.onmessage = event => {
   if (m.type === 'connection-result') {
     connectionAction = ''; if (lastState) renderRooms(lastState);
     if (m.rebuilt) notice(intranetMode() ? '内网入口已更新，请重新分享并发送新邀请' : '入口已重建，请从分享历史重新分享并发送新邀请');
-    else if (['online', 'local'].includes(lastState?.connection?.state)) notice(intranetMode() ? '检查完成，内网入口连接正常' : '检查完成，公网入口连接正常');
+    else if (['online', 'local'].includes(lastState?.connection?.state)) notice(intranetMode() ? '本机内网入口可用。请用同网设备打开邀请，确认访客可以访问。' : '检查完成，公网入口连接正常');
     else notice(intranetMode() ? '检查完成，内网入口仍不可用，请检查网络或更新入口。' : '检查完成，公网入口仍不可用，请检查网络或重建入口。', 'error');
     return;
   }
@@ -966,7 +983,8 @@ function renderRooms(m) {
         invite.append(el('p', room.inviteExpiresAt === null
           ? t('不设固定到期时间 · 包含本会话中已展示的文本记录')
           : t('有效至 {time} · 到期后自动结束共享', { time: new Date(room.inviteExpiresAt).toLocaleString(i18n.language) }), 'muted'));
-        if (room.inviteExpiresAt === null) invite.append(el('p', t('不设固定到期时间；停止共享会撤销邀请。重启恢复取决于后台运行设置及原地址是否可用。'), 'muted'));
+        if (m.network?.restartRecoverySupported === false) invite.append(el('p', t(restartInviteHint), 'muted'));
+        else if (room.inviteExpiresAt === null) invite.append(el('p', t('不设固定到期时间；停止共享会撤销邀请。重启恢复取决于后台运行设置及原地址是否可用。'), 'muted'));
         if (alternateInvite) invite.append(alternateInvite);
       } else {
         invite.append(el('p', t('有效至 {time} · 包含本会话中已展示的文本记录', { time: new Date(room.expiresAt).toLocaleTimeString(i18n.language) }), 'muted'));

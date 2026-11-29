@@ -3,7 +3,9 @@ using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Win32.SafeHandles;
 
@@ -16,6 +18,8 @@ namespace CodexCo2;
 internal static class PlatformBridge
 {
     private const string DesktopPipe = @"\\.\pipe\codex-ipc";
+    private const string DesktopPackageFamily = "OpenAI.Codex_2p2nqsd0c76g0";
+    private const int InsufficientBuffer = 122;
     private const uint OwnerSecurity = 0x1, DaclSecurity = 0x4;
     private const uint ProtectedDaclSecurity = 0x80000000;
     private const uint ReadControl = 0x20000, TokenQuery = 0x8;
@@ -40,6 +44,8 @@ internal static class PlatformBridge
             {
                 case "desktop-ipc" when args.Length == 2:
                     return RunDesktopPipe() ? 0 : 2;
+                case "desktop-package" when args.Length == 3 && args[2] is "installed" or "running":
+                    FindDesktopPackage(requireRunning: args[2] == "running"); return 0;
                 case "check-path" when args.Length == 4:
                     CheckPath(args[2], args[3]); WriteJson(new { ok = true }); return 0;
                 case "secure-directory" when args.Length == 3:
@@ -49,6 +55,8 @@ internal static class PlatformBridge
                 case "process-identity" when args.Length == 3:
                     if (!int.TryParse(args[2], out int pid) || pid <= 1) throw new ArgumentException("Invalid PID");
                     WriteJson(new { ok = true, identity = ProcessIdentity(pid) }); return 0;
+                case "retire-stale-lease" when args.Length == 3:
+                    RetireStaleLease(args[2]); WriteJson(new { ok = true }); return 0;
                 case "security-self-test" when args.Length == 2:
                     SecuritySelfTest(); return 0;
                 case "write-private-file" when args.Length == 3:
@@ -66,6 +74,90 @@ internal static class PlatformBridge
     }
 
     private static void WriteJson(object value) => Console.Out.WriteLine(JsonSerializer.Serialize(value));
+
+    private static void FindDesktopPackage(bool requireRunning)
+    {
+        var packages = DesktopPackagePaths();
+        if (packages.Count == 0)
+        {
+            WriteJson(new { ok = true, status = "missing" });
+            return;
+        }
+        if (requireRunning || packages.Count > 1)
+        {
+            var running = packages.Where(HasRunningDesktop).ToArray();
+            if (running.Length != 1)
+            {
+                WriteJson(new { ok = true, status = running.Length == 0 && requireRunning ? "not-running" : "ambiguous" });
+                return;
+            }
+            packages = running;
+        }
+        WriteJson(new { ok = true, status = "found", root = packages[0] });
+    }
+
+    private static IReadOnlyList<string> DesktopPackagePaths()
+    {
+        uint count = 0, length = 0;
+        int result = GetPackagesByPackageFamily(DesktopPackageFamily, ref count, null, ref length, IntPtr.Zero);
+        if (result == 0 && count == 0) return Array.Empty<string>();
+        if (result != InsufficientBuffer || count is 0 or > 128 || length is 0 or > 32768)
+            throw new InvalidOperationException("Unable to enumerate official Desktop packages");
+        var names = new IntPtr[count];
+        IntPtr buffer = Marshal.AllocHGlobal(checked((int)length * sizeof(char)));
+        try
+        {
+            result = GetPackagesByPackageFamily(DesktopPackageFamily, ref count, names, ref length, buffer);
+            if (result != 0) throw new Win32Exception(result);
+            var roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < count; i++)
+            {
+                var fullName = Marshal.PtrToStringUni(names[i]);
+                if (string.IsNullOrEmpty(fullName)) continue;
+                var packagePath = new StringBuilder(32768);
+                uint capacity = (uint)packagePath.Capacity;
+                if (GetPackagePathByFullName(fullName, ref capacity, packagePath) != 0) continue;
+                string root = packagePath.ToString();
+                if (Path.IsPathFullyQualified(root) &&
+                    (File.Exists(Path.Combine(root, "app", "resources", "codex.exe")) ||
+                     File.Exists(Path.Combine(root, "resources", "codex.exe")))) roots.Add(root);
+            }
+            return roots.ToArray();
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private static bool HasRunningDesktop(string root)
+    {
+        using var current = Process.GetCurrentProcess();
+        int session = current.SessionId;
+        string user = CurrentSid;
+        foreach (string name in new[] { "Codex", "ChatGPT" })
+        {
+            var candidates = Process.GetProcessesByName(name);
+            try
+            {
+                foreach (var candidate in candidates)
+                {
+                    try
+                    {
+                        if (candidate.SessionId != session) continue;
+                        using var process = OpenProcess(0x1000, false, (uint)candidate.Id);
+                        if (process.IsInvalid) continue;
+                        string image = ProcessImagePath(process);
+                        string executable = name + ".exe";
+                        if ((string.Equals(image, Path.Combine(root, "app", executable), StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(image, Path.Combine(root, executable), StringComparison.OrdinalIgnoreCase)) &&
+                            ProcessSid(process) == user) return true;
+                    }
+                    catch (Win32Exception) { }
+                    catch (InvalidOperationException) { }
+                }
+            }
+            finally { foreach (var candidate in candidates) candidate.Dispose(); }
+        }
+        return false;
+    }
 
     private static void RejectReparsePoints(string input)
     {
@@ -106,13 +198,13 @@ internal static class PlatformBridge
         finally { LocalFree(descriptor); }
     }
 
-    private static void CheckDescriptor(IntPtr descriptor, string user, bool desktopIndex = false)
+    private static void CheckDescriptor(IntPtr descriptor, string user, bool desktopIndex = false, bool allowAdministratorOwner = false)
     {
         uint size = GetSecurityDescriptorLength(descriptor);
         if (size == 0 || size > 1024 * 1024) throw new InvalidOperationException("Invalid security descriptor");
         var bytes = new byte[size]; Marshal.Copy(descriptor, bytes, 0, bytes.Length);
         CheckDescriptor(new RawSecurityDescriptor(bytes, 0), user, desktopIndex,
-            desktopIndex ? LocalCodexSandboxGroup() : null);
+            desktopIndex ? LocalCodexSandboxGroup() : null, allowAdministratorOwner);
     }
 
     private static string? LocalCodexSandboxGroup()
@@ -125,12 +217,13 @@ internal static class PlatformBridge
         catch (IdentityNotMappedException) { return null; }
     }
 
-    private static void CheckDescriptor(RawSecurityDescriptor security, string user, bool desktopIndex, string? sandboxGroup = null)
+    private static void CheckDescriptor(RawSecurityDescriptor security, string user, bool desktopIndex,
+        string? sandboxGroup = null, bool allowAdministratorOwner = false)
     {
         // Desktop's SQLite index can be created with the local Administrators
         // group as owner even when this user is the only non-system reader.
-        bool administratorOwnedIndex = desktopIndex && security.Owner?.Value == AdministratorsSid;
-        if ((security.Owner?.Value != user && !administratorOwnedIndex) || security.DiscretionaryAcl == null ||
+        bool administratorOwned = (desktopIndex || allowAdministratorOwner) && security.Owner?.Value == AdministratorsSid;
+        if ((security.Owner?.Value != user && !administratorOwned) || security.DiscretionaryAcl == null ||
             !security.ControlFlags.HasFlag(ControlFlags.DiscretionaryAclPresent))
             throw new InvalidOperationException("Local object is not privately owned");
         var allowed = new HashSet<string>(StringComparer.Ordinal)
@@ -152,8 +245,8 @@ internal static class PlatformBridge
                 (qualified.AccessMask & (GenericRead | (int)FileSystemRights.ReadData)) != 0)
                 userCanRead = true;
         }
-        if (administratorOwnedIndex && !userCanRead)
-            throw new InvalidOperationException("Desktop index does not allow this Windows user to read it");
+        if (administratorOwned && !userCanRead)
+            throw new InvalidOperationException("Local object does not allow this Windows user to read it");
     }
 
     internal static void SecureDirectory(string path)
@@ -224,11 +317,83 @@ internal static class PlatformBridge
     {
         using var process = OpenProcess(0x1000, false, (uint)pid);
         if (process.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+        return ProcessIdentity(pid, process);
+    }
+
+    private static string ProcessIdentity(int pid, SafeProcessHandle process)
+    {
         if (ProcessSid(process) != CurrentSid) throw new InvalidOperationException("Different process user");
         if (!GetProcessTimes(process, out var created, out _, out _, out _)) throw new Win32Exception(Marshal.GetLastWin32Error());
-        var name = new System.Text.StringBuilder(32768); uint length = (uint)name.Capacity;
+        return $"{pid}:{created}:{ProcessImagePath(process)}";
+    }
+
+    private static string ProcessImagePath(SafeProcessHandle process)
+    {
+        var name = new StringBuilder(32768); uint length = (uint)name.Capacity;
         if (!QueryFullProcessImageName(process, 0, name, ref length)) throw new Win32Exception(Marshal.GetLastWin32Error());
-        return $"{pid}:{created}:{name}";
+        return name.ToString();
+    }
+
+    private static void RetireStaleLease(string file)
+    {
+        if (Path.GetFileName(file) is not ("lifecycle.lock" or "sharing.lock" or "relay.lock" or "background.lock"))
+            throw new ArgumentException("Unexpected service lease");
+        string directory = Path.GetDirectoryName(file) ?? throw new ArgumentException("Missing runtime directory");
+        if (Path.GetFileName(directory) != ".coop") throw new ArgumentException("Unexpected runtime directory");
+        CheckPath(directory, "private-directory");
+        RejectReparsePoints(file);
+        // A running Node owner keeps its writable handle open. Open the old
+        // file with no sharing and delete by that exact handle, eliminating a
+        // pathname check/unlink race against a replacement or another starter.
+        const uint delete = 0x10000, openExisting = 3, openReparsePoint = 0x00200000;
+        using var handle = OpenExistingFile(file, 0x80000000u | ReadControl | delete, 0, IntPtr.Zero, openExisting, openReparsePoint, IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            int error = Marshal.GetLastWin32Error();
+            if (error == 2) return; // The graceful owner may have removed the file.
+            throw new Win32Exception(error);
+        }
+        if (!GetFileInformationByHandle(handle, out var info)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        if ((info.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0
+            || info.Links != 1 || info.SizeHigh != 0 || info.SizeLow is < 1 or > 16384)
+            throw new InvalidOperationException("Unsafe lease file");
+        uint aclError = GetSecurityInfo(handle.DangerousGetHandle(), 1, OwnerSecurity | DaclSecurity,
+            out _, out _, out _, out _, out var descriptor);
+        if (aclError != 0) throw new Win32Exception((int)aclError);
+        // Elevated Node's default owner can be Administrators. The directory
+        // and this handle still require the current user's private ACL.
+        try { CheckDescriptor(descriptor, CurrentSid, allowAdministratorOwner: true); }
+        finally { LocalFree(descriptor); }
+        using var stream = new FileStream(handle, FileAccess.Read);
+        var bytes = new byte[info.SizeLow];
+        stream.ReadExactly(bytes);
+        using var document = JsonDocument.Parse(bytes);
+        var value = document.RootElement;
+        string? fingerprint = null;
+        if (value.ValueKind == JsonValueKind.Object)
+        {
+            if (value.TryGetProperty("fingerprint", out var digest) && digest.ValueKind == JsonValueKind.String)
+                fingerprint = digest.GetString();
+            if (!value.TryGetProperty("pid", out var pidValue)) throw new InvalidOperationException("Unknown lease");
+            value = pidValue;
+        }
+        if (value.ValueKind != JsonValueKind.Number || !value.TryGetInt32(out int pid) || pid <= 1
+            || !CanRetireLease(pid, fingerprint)) throw new InvalidOperationException("Live or unidentified lease");
+        byte remove = 1;
+        if (!SetFileInformationByHandle(handle, 4, ref remove, 1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+
+    private static bool CanRetireLease(int pid, string? fingerprint)
+    {
+        const uint synchronize = 0x00100000, queryLimitedInformation = 0x1000;
+        using var process = OpenProcess(synchronize | queryLimitedInformation, false, (uint)pid);
+        if (process.IsInvalid) return Marshal.GetLastWin32Error() == 87; // No process with this PID.
+        const uint signaled = 0, stillRunning = 258;
+        uint state = WaitForSingleObject(process, 0);
+        if (state == signaled) return true;
+        if (state != stillRunning || fingerprint?.Length != 64 || !fingerprint.All(Uri.IsHexDigit)) return false;
+        var current = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(ProcessIdentity(pid, process))));
+        return !string.Equals(current, fingerprint, StringComparison.OrdinalIgnoreCase);
     }
 
     private static byte[] ReadPrivateInput()
@@ -355,6 +520,41 @@ internal static class PlatformBridge
         }
     }
 
+    private static void CheckStaleLeaseRecovery(string root)
+    {
+        string directory = Path.Combine(root, ".coop"), lease = Path.Combine(directory, "sharing.lock");
+        SecureDirectory(directory);
+        using var exited = Process.Start(new ProcessStartInfo(Environment.ProcessPath!) {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
+            ArgumentList = { "--co2-platform", "process-identity", Environment.ProcessId.ToString() }
+        }) ?? throw new InvalidOperationException("Cannot launch synthetic process");
+        if (!exited.WaitForExit(5000) || exited.ExitCode != 0) throw new InvalidOperationException("Synthetic process did not exit");
+        var dead = JsonSerializer.SerializeToUtf8Bytes(new { pid = exited.Id });
+        WritePrivateFile(lease, dead);
+        using (var held = File.Open(lease, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            RejectRetirement(lease);
+        RetireStaleLease(lease);
+        if (File.Exists(lease)) throw new InvalidOperationException("Stale lease survived recovery");
+        RetireStaleLease(lease); // The old owner can remove the file first.
+
+        var current = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(ProcessIdentity(Environment.ProcessId))));
+        WritePrivateFile(lease, JsonSerializer.SerializeToUtf8Bytes(new { pid = Environment.ProcessId, fingerprint = current }));
+        RejectRetirement(lease);
+        File.Delete(lease);
+        WritePrivateFile(lease, Encoding.UTF8.GetBytes("{}"));
+        RejectRetirement(lease);
+
+        static void RejectRetirement(string path)
+        {
+            try { RetireStaleLease(path); }
+            catch (Exception error) when (error is Win32Exception or InvalidOperationException)
+            {
+                if (File.Exists(path)) return;
+            }
+            throw new InvalidOperationException("An active or unrecognized lease was retired");
+        }
+    }
+
     // CI exercises the actual OS ACL/token/pipe code using disposable synthetic
     // objects only. This command never opens the official pipe or user index.
     private static void SecuritySelfTest()
@@ -367,6 +567,7 @@ internal static class PlatformBridge
             CheckPath(file, "private-file");
             CheckPath(file, "desktop-index-file");
             CheckDesktopIndexSecurity();
+            CheckStaleLeaseRecovery(root);
             var broad = new RawSecurityDescriptor($"O:{CurrentSid}D:P(A;;FA;;;{CurrentSid})(A;;FR;;;WD)");
             var acl = new byte[broad.DiscretionaryAcl!.BinaryLength]; broad.DiscretionaryAcl.GetBinaryForm(acl, 0);
             var pinned = GCHandle.Alloc(acl, GCHandleType.Pinned);
@@ -412,7 +613,7 @@ internal static class PlatformBridge
             var received = new byte[frame.Length]; server.ReadExactly(received);
             if (!received.SequenceEqual(frame)) throw new InvalidOperationException("Pipe payload changed");
             WriteJson(new { ok = true, privateAcl = true, broadAclRejected = true,
-                connectedServerUserVerified = true, binaryPipeRoundtrip = true });
+                connectedServerUserVerified = true, binaryPipeRoundtrip = true, staleLeaseRecovery = true });
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
     }
@@ -431,6 +632,19 @@ internal static class PlatformBridge
     private static extern SafePipeHandle CreateFile(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "CreateFileW")]
     private static extern SafeFileHandle CreatePrivateFile(string name, uint access, uint share, ref SecurityAttributes security, uint creation, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "CreateFileW")]
+    private static extern SafeFileHandle OpenExistingFile(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileHandleInformation
+    {
+        internal FileAttributes Attributes;
+        internal System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Modified;
+        internal uint VolumeSerial, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileHandleInformation information);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass, ref byte data, uint length);
     [StructLayout(LayoutKind.Sequential)]
     private struct SecurityAttributes { internal int Length; internal IntPtr Descriptor; internal int InheritHandle; }
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "CreateDirectoryW")]
@@ -441,6 +655,12 @@ internal static class PlatformBridge
     private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint pid);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetPackagesByPackageFamily(string family, ref uint count, [Out] IntPtr[]? names, ref uint length, IntPtr buffer);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetPackagePathByFullName(string name, ref uint length, StringBuilder path);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(SafeProcessHandle process, uint milliseconds);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetProcessTimes(SafeProcessHandle process, out long created, out long exited, out long kernel, out long user);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "QueryFullProcessImageNameW")]
