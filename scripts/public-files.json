@@ -26,6 +26,8 @@
   "bin/desktop-service.mjs",
   "bin/receiver-import.mjs",
   "bin/share.mjs",
+  "docs/guide.en.md",
+  "docs/guide.md",
   "docs/release-notes/v0.1.0-zh.md",
   "docs/release-notes/v0.2.0-zh.md",
   "docs/release-notes/v0.3.0-zh.md",
