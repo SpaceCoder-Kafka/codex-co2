@@ -131,6 +131,14 @@ internal sealed class ManagerWindow : Form
     private readonly string webSession;
     private readonly Dictionary<string, string> announced = new();
     private readonly JsonElement manifest;
+    private readonly WindowsUpdates updates;
+    private readonly System.Windows.Forms.Timer updateTimer = new() { Interval = 60 * 60 * 1000 };
+    private DateTimeOffset? savedLastChecked;
+    private bool starDismissed;
+    private bool stoppingForUpdate;
+    private bool updateStoppedService;
+    private bool serviceStoppedConfirmed;
+    private TaskCompletionSource<bool>? updateShutdown;
     private Process? helper;
     private Uri? owner;
     private Uri? manager;
@@ -152,10 +160,24 @@ internal sealed class ManagerWindow : Form
         try
         {
             using var doc = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(runtime, "windows-settings.json")));
-            var saved = doc.RootElement.GetProperty("language").GetString();
+            var saved = doc.RootElement.TryGetProperty("language", out var preference) ? preference.GetString() : null;
             if (saved is "zh-CN" or "zh-TW" or "en") language = saved;
+            if (doc.RootElement.TryGetProperty("lastChecked", out var checkedAt) && checkedAt.ValueKind == JsonValueKind.String
+                && checkedAt.TryGetDateTimeOffset(out var date)) savedLastChecked = date;
+            starDismissed = doc.RootElement.TryGetProperty("starDismissed", out var dismissed) && dismissed.ValueKind == JsonValueKind.True;
         }
         catch { /* A missing preference is normal; never inspect Desktop settings. */ }
+        updates = new WindowsUpdates(UpdateConfigured(), InstalledForCurrentUser(), savedLastChecked,
+            CreateUpdateDirectory, RunUpdateWorker, PrepareUpdateInstallation, LaunchUpdateInstaller);
+        updates.Changed = () =>
+        {
+            if (updates.Phase is "idle" or "error" or "upToDate") stoppingForUpdate = false;
+            if ((updates.Phase is "idle" or "error") && updateStoppedService && helper is null)
+                ShowStartupFailure("更新未完成，请重试连接本地助手。");
+            if (savedLastChecked != updates.LastChecked) SaveSettings();
+            _ = PublishUpdates();
+        };
+        updateTimer.Tick += async (_, _) => await updates.CheckAsync();
         Text = "Codex Co²"; Size = new Size(1200, 820); MinimumSize = new Size(900, 640); StartPosition = FormStartPosition.CenterScreen;
         Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath!) ?? SystemIcons.Application;
         startup.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
@@ -169,9 +191,9 @@ internal sealed class ManagerWindow : Form
         status.TextChanged += (_, _) => startupMessage.Text = status.Text;
         var menu = new MenuStrip();
         var appMenu = new ToolStripMenuItem("Codex Co²");
-        appMenu.DropDownItems.Add("About / 关于", null, async (_, _) => await Script("window.showCo2About?.()"));
+        appMenu.DropDownItems.Add("About / 关于", null, async (_, _) => await ShowAboutAsync());
         appMenu.DropDownItems.Add("Settings / 设置", null, async (_, _) => await Script("window.showCo2Settings?.()"));
-        appMenu.DropDownItems.Add("Download updates / 下载更新", null, (_, _) => OpenProject("releases"));
+        appMenu.DropDownItems.Add("Check for updates / 检查更新", null, async (_, _) => await CheckUpdatesAsync());
         appMenu.DropDownItems.Add(new ToolStripSeparator());
         appMenu.DropDownItems.Add("Quit / 退出", null, async (_, _) => await QuitAsync());
         menu.Items.Add(appMenu); MainMenuStrip = menu; Controls.Add(menu);
@@ -187,7 +209,7 @@ internal sealed class ManagerWindow : Form
         tray.BalloonTipClicked += async (_, _) => { ShowManager(); if (notificationAttention is not null) await Script("window.openCo2Attention?.(" + JsonSerializer.Serialize(notificationAttention) + ")"); };
         FormClosing += (_, e) => { if (!quitting && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
         FormClosed += (_, _) => Cleanup();
-        Shown += async (_, _) => await InitializeAsync();
+        Shown += async (_, _) => { updateTimer.Start(); _ = updates.CheckAsync(); await InitializeAsync(); };
         status.Text = "正在启动本地管理…";
     }
 
@@ -228,6 +250,7 @@ internal sealed class ManagerWindow : Form
                 status.Text = "本地管理就绪 · " + rooms + " 条共享";
                 startup.Hide();
                 await Script("window.setCo2SuggestedName?.(" + JsonSerializer.Serialize(Environment.UserName) + ")");
+                await PublishUpdates();
             };
             StartHelper();
         }
@@ -249,7 +272,7 @@ internal sealed class ManagerWindow : Form
 
     private async Task ReconnectAsync()
     {
-        if (quitting || view.CoreWebView2 is null) return;
+        if (quitting || stoppingForUpdate || view.CoreWebView2 is null) return;
         startupRetry.Hide();
         if (helper is null || helper.HasExited) StartHelper();
         else if (startup.Visible && owner is not null)
@@ -262,7 +285,9 @@ internal sealed class ManagerWindow : Form
 
     private void StartHelper()
     {
-        if (quitting || helper is { HasExited: false }) return;
+        if (quitting || stoppingForUpdate || helper is { HasExited: false }) return;
+        updateStoppedService = false;
+        serviceStoppedConfirmed = false;
         owner = null; rooms = 0; announced.Clear();
         startup.Show();
         startupRetry.Hide();
@@ -319,13 +344,25 @@ internal sealed class ManagerWindow : Form
         {
             if (helper == process)
             {
+                var graceful = false;
+                if (serviceStoppedConfirmed)
+                {
+                    try
+                    {
+                        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                        await process.WaitForExitAsync(timeout.Token);
+                        graceful = process.ExitCode == 0;
+                    }
+                    catch { }
+                }
                 await FinishDiagnostics(false);
                 owner = null; announced.Clear();
                 try { if (!process.HasExited) process.Kill(true); } catch { }
                 helper = null;
-                if (!quitting)
+                updateShutdown?.TrySetResult(graceful);
+                if (!quitting && !stoppingForUpdate)
                 {
-                    ShowStartupFailure(startupError ?? "助手已停止。");
+                    ShowStartupFailure(updateStoppedService ? "更新未完成，请重试连接本地助手。" : startupError ?? "助手已停止。");
                 }
             }
             process.Dispose();
@@ -356,6 +393,9 @@ internal sealed class ManagerWindow : Form
         }
         switch (type.GetString())
         {
+            case "stopped":
+                serviceStoppedConfirmed = true;
+                break;
             case "resource":
                 // Opening Desktop is brokered by this parent, outside the
                 // helper's kill-on-close job. Only fixed native URI shapes
@@ -407,7 +447,147 @@ internal sealed class ManagerWindow : Form
         }
     }
 
-    private object AppInfo() => new { name = "Codex Co²", version = manifest.GetProperty("version").GetString(), build = manifest.GetProperty("build").GetString(), channel = manifest.GetProperty("channel").GetString(), canUpdate = false, starDismissed = false };
+    private object AppInfo() => new { name = "Codex Co²", version = manifest.GetProperty("version").GetString(), build = manifest.GetProperty("build").GetString(), channel = manifest.GetProperty("channel").GetString(), canUpdate = updates.CanInstall, canCheckUpdates = updates.Configured, starDismissed };
+    private bool UpdateConfigured()
+    {
+        try
+        {
+            var configuration = manifest.GetProperty("updater");
+            return configuration.GetProperty("automatic").ValueKind == JsonValueKind.False
+                && configuration.GetProperty("interval").GetInt32() == 86400
+                && configuration.GetProperty("feedURL").GetString() is { } feed
+                && Uri.TryCreate(feed, UriKind.Absolute, out var url) && url.Scheme == "https"
+                && url.UserInfo.Length == 0 && url.Fragment.Length == 0
+                && Convert.FromBase64String(configuration.GetProperty("publicKey").GetString() ?? "").Length == 32;
+        }
+        catch { return false; }
+    }
+    private static bool InstalledForCurrentUser()
+    {
+        try
+        {
+            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexCo2");
+            var expected = Path.Combine(AppContext.BaseDirectory, "Uninstall.exe");
+            return File.Exists(expected) && string.Equals(key?.GetValue("UninstallString") as string,
+                "\"" + expected + "\"", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+    private string CreateUpdateDirectory()
+    {
+        var directory = Path.Combine(runtime, "updates", Guid.NewGuid().ToString("N"));
+        PlatformBridge.SecureDirectory(directory); return directory;
+    }
+    private void SaveSettings()
+    {
+        var temporary = Path.Combine(runtime, "windows-settings-" + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            PlatformBridge.WritePrivateFile(temporary, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { language, starDismissed, lastChecked = updates.LastChecked })));
+            File.Move(temporary, Path.Combine(runtime, "windows-settings.json"), true);
+            savedLastChecked = updates.LastChecked;
+        }
+        catch { /* Updating remains available when a preference cannot be saved. */ }
+        finally { try { File.Delete(temporary); } catch { } }
+    }
+    private Task PublishUpdates() => Script("{const info=" + JsonSerializer.Serialize(AppInfo())
+        + ",state=" + JsonSerializer.Serialize(updates.State)
+        + ";window.co2AppInfo=info;window.co2UpdateState=state;window.receiveCo2AppInfo?.(info);window.receiveCo2UpdateState?.(state);}");
+    private async Task ShowAboutAsync()
+    {
+        ShowManager();
+        if (view.CoreWebView2 is not null && Policy.SameOrigin(manager, view.Source?.AbsoluteUri))
+        { startup.Hide(); await Script("window.showCo2About?.()"); await updates.CheckAsync(); }
+        else MessageBox.Show($"Codex Co² {manifest.GetProperty("version").GetString()} (Build {manifest.GetProperty("build").GetString()})\n\n{updates.NativeMessage}", "Codex Co²");
+    }
+    private async Task CheckUpdatesAsync()
+    {
+        await updates.CheckAsync(true);
+        if (view.CoreWebView2 is not null && Policy.SameOrigin(manager, view.Source?.AbsoluteUri)) { await ShowAboutAsync(); return; }
+        if (updates.HasCandidate && updates.CanInstall)
+        {
+            if (MessageBox.Show(updates.NativeMessage + "\n立即更新并重新打开 Co²？", "Codex Co²", MessageBoxButtons.YesNo) == DialogResult.Yes)
+                await updates.InstallAsync();
+        }
+        else MessageBox.Show(updates.NativeMessage, "Codex Co²");
+    }
+    private async Task<UpdateResult> RunUpdateWorker(string action, string directory, Action<string, double?> state, CancellationToken cancellation)
+    {
+        var start = Program.NodeHelper(resources, Path.Combine(resources, "service", "bin", "windows-updater.mjs"), action, directory);
+        using var workerJob = new JobScope();
+        using var process = Process.Start(start) ?? throw new IOException("Could not start update worker");
+        workerJob.Assign(process);
+        process.StandardInput.Close();
+        process.ErrorDataReceived += (_, _) => { }; process.BeginErrorReadLine();
+        using var cancelled = cancellation.Register(() => { try { if (!process.HasExited) process.Kill(true); } catch { } });
+        UpdateResult? result = null;
+        var records = 0;
+        while (await process.StandardOutput.ReadLineAsync(cancellation) is { } line)
+        {
+            if (line.Length > 8192 || ++records > 100000) throw new IOException("Invalid update response size");
+            using var document = JsonDocument.Parse(line); var value = document.RootElement;
+            switch (value.GetProperty("type").GetString())
+            {
+                case "state":
+                    var phase = value.GetProperty("phase").GetString();
+                    if (phase is not ("checking" or "downloading" or "extracting")) throw new IOException("Invalid update phase");
+                    double? progress = value.TryGetProperty("progress", out var fraction) && fraction.TryGetDouble(out var n) && double.IsFinite(n) && n >= 0 && n <= 1 ? n : null;
+                    state(phase, progress); break;
+                case "result":
+                    if (result is not null) throw new IOException("Duplicate update result");
+                    var raw = value.GetProperty("candidate"); UpdateCandidate? candidate = null;
+                    if (raw.ValueKind != JsonValueKind.Null)
+                    {
+                        var version = raw.GetProperty("version").GetString()!;
+                        var build = raw.GetProperty("build").GetString()!;
+                        var channel = raw.GetProperty("channel").GetString()!;
+                        if (version.Length > 64 || build.Length > 20 || channel.Length > 32 || version.Any(char.IsControl) || build.Any(char.IsControl) || channel.Any(char.IsControl)) throw new IOException("Invalid update candidate");
+                        candidate = new UpdateCandidate(version, build, channel);
+                    }
+                    result = new UpdateResult(candidate, value.TryGetProperty("fileName", out var file) ? file.GetString() : null,
+                        value.TryGetProperty("sha256", out var hash) ? hash.GetString() : null);
+                    break;
+                case "error" when value.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.String
+                    && code.GetString() == "WINDOWS_UPDATE_UNSUPPORTED":
+                    throw new UnsupportedUpdateException();
+                default: throw new IOException("Update worker failed");
+            }
+        }
+        await process.WaitForExitAsync(cancellation);
+        if (process.ExitCode != 0 || result is null) throw new IOException("Update worker failed");
+        return result;
+    }
+    private async Task<bool> PrepareUpdateInstallation(CancellationToken cancellation)
+    {
+        if (quitting) return false;
+        if (rooms > 0 && MessageBox.Show("更新会暂时停止共享。开启共享恢复记录时，已获准的访客可用原浏览器和有效内网链接返回。公网临时链接需要重新分享。\n\n结束共享并更新？", "Codex Co²", MessageBoxButtons.OKCancel) != DialogResult.OK)
+            throw new OperationCanceledException(cancellation);
+        cancellation.ThrowIfCancellationRequested();
+        updateStoppedService = true;
+        stoppingForUpdate = true;
+        var process = helper;
+        if (process is null) return true;
+        updateShutdown = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            await Send("shutdown");
+            var success = await updateShutdown.Task.WaitAsync(TimeSpan.FromSeconds(12), cancellation);
+            if (!success) stoppingForUpdate = false;
+            return success;
+        }
+        catch { stoppingForUpdate = false; throw; }
+        finally { updateShutdown = null; }
+    }
+    private void LaunchUpdateInstaller(string file)
+    {
+        if (quitting) throw new IOException("Application is exiting");
+        // NSIS requires /D last and unquoted, even for paths with spaces.
+        // This child is deliberately outside the service's kill-on-close job.
+        var start = new ProcessStartInfo(file) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(file)!,
+            Arguments = "/S /CO2UPDATE /D=" + Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory) };
+        using var installer = Process.Start(start) ?? throw new IOException("Could not start update installer");
+        quitting = true; Close();
+    }
     private async Task InstallBridge()
     {
         var origin = manager!.GetLeftPart(UriPartial.Authority);
@@ -415,7 +595,7 @@ internal sealed class ManagerWindow : Form
             + "const post=(channel,body)=>window.chrome.webview.postMessage({channel,body}); "
             + "window.webkit={messageHandlers:{copyInvite:{postMessage:body=>post('copyInvite',body)},languagePreference:{postMessage:body=>post('languagePreference',body)},appUpdates:{postMessage:body=>post('appUpdates',body)},diagnosticLogs:{postMessage:body=>post('diagnosticLogs',body)}}}; "
             + "window.co2Language=" + JsonSerializer.Serialize(language) + ";window.co2AppInfo=" + JsonSerializer.Serialize(AppInfo()) + ";"
-            + "window.co2UpdateState={phase:'idle',message:'Windows 预览版请从 GitHub Releases 下载更新。'}; })();";
+            + "window.co2UpdateState=" + JsonSerializer.Serialize(updates.State) + "; })();";
         await view.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(script);
     }
     private async Task ReceiveWebMessage(CoreWebView2WebMessageReceivedEventArgs e)
@@ -447,18 +627,19 @@ internal sealed class ManagerWindow : Form
             else if (channel.GetString() == "languagePreference" && body.ValueKind == JsonValueKind.String && body.GetString() is "zh-CN" or "zh-TW" or "en")
             {
                 language = body.GetString()!;
-                var temporary = Path.Combine(runtime, "windows-settings-" + Guid.NewGuid().ToString("N") + ".tmp");
-                try
-                {
-                    PlatformBridge.WritePrivateFile(temporary, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { language })));
-                    File.Move(temporary, Path.Combine(runtime, "windows-settings.json"), true);
-                }
-                finally { try { File.Delete(temporary); } catch { } }
+                SaveSettings();
             }
-            else if (channel.GetString() == "appUpdates" && body.ValueKind == JsonValueKind.Object && body.TryGetProperty("action", out var action))
+            else if (channel.GetString() == "appUpdates" && Policy.UpdateAction(body) is { } action)
             {
-                if (action.GetString() == "info") await Script("window.receiveCo2AppInfo?.(" + JsonSerializer.Serialize(AppInfo()) + ")");
-                else if (action.GetString() == "openLink" && body.TryGetProperty("link", out var target)) OpenProject(target.GetString());
+                switch (action)
+                {
+                    case "info": await PublishUpdates(); await updates.CheckAsync(); break;
+                    case "check": await updates.CheckAsync(true); break;
+                    case "install": await updates.InstallAsync(); break;
+                    case "cancel": updates.Cancel(); break;
+                    case "dismissStar": starDismissed = true; SaveSettings(); await PublishUpdates(); break;
+                    case "openLink": OpenProject(body.GetProperty("link").GetString()); break;
+                }
             }
         }
         catch { /* Untrusted/malformed bridge payloads have no native effect. */ }
@@ -501,6 +682,8 @@ internal sealed class ManagerWindow : Form
     private async Task QuitAsync()
     {
         if (quitting) return;
+        if (updates.InstallationAuthorized) return;
+        if (updates.Busy) { updates.Cancel(); status.Text = "更新正在取消，请稍后再次退出。"; return; }
         if (rooms > 0 && MessageBox.Show("退出将结束当前共享，原邀请不会自动恢复。继续退出？", "Codex Co²", MessageBoxButtons.OKCancel) != DialogResult.OK) return;
         quitting = true;
         var process = helper;
@@ -514,6 +697,7 @@ internal sealed class ManagerWindow : Form
     private void Cleanup()
     {
         quitting = true; owner = null;
+        updateTimer.Stop(); updateTimer.Dispose(); updates.Cancel();
         try { helper?.StandardInput.Close(); } catch { }
         job.Dispose(); tray.Visible = false; tray.Dispose(); view.Dispose();
         try { Directory.Delete(webSession, true); } catch { /* Private session cache remains under ignored .coop only. */ }

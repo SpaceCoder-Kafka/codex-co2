@@ -332,5 +332,10 @@
   "test/codex-provider.test.mjs",
   "lib/host-loopback.mjs",
   "scripts/host-capabilities.mjs",
-  "docs/host-capabilities.md"
+  "docs/host-capabilities.md",
+  "bin/windows-updater.mjs",
+  "lib/windows-updates.mjs",
+  "scripts/prepare-windows-update.mjs",
+  "test/windows-updates.test.mjs",
+  "windows/Updates.cs"
 ]

@@ -5,12 +5,16 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { WINDOWS, fileInventory, peArchitecture, sha256, windowsAssetName } from '../scripts/windows-distribution.mjs';
+import { WINDOWS_UPDATE_FEED } from '../lib/windows-updates.mjs';
+import { WINDOWS, fileInventory, peArchitecture, sha256, windowsAssetName, verifyWindowsInstallerPayload } from '../scripts/windows-distribution.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dotnet = process.env.CO2_BUILD_DOTNET ?? 'dotnet';
 let dotnetAvailable = false;
 try { dotnetAvailable = execFileSync(dotnet, ['--version'], { stdio: 'pipe', encoding: 'utf8' }).trim() === WINDOWS.dotnetSDK; } catch { }
+const sevenZip = process.env.CO2_BUILD_7Z ?? (process.platform === 'darwin' ? '7zz' : '7z');
+let sevenZipAvailable = false;
+try { execFileSync(sevenZip, ['i'], { stdio: 'pipe', timeout: 10000 }); sevenZipAvailable = true; } catch { }
 const nsis = process.env.CO2_BUILD_NSIS ?? 'makensis';
 let nsisAvailable = false;
 try { nsisAvailable = /\bv?3\.13(?:\b|\.)/.test(execFileSync(nsis, ['-VERSION'], { stdio: 'pipe', encoding: 'utf8' })); } catch { }
@@ -55,7 +59,7 @@ test('Windows static bundle checks accept listed preview outputs but reject tamp
   const pe = Buffer.alloc(128); pe.write('MZ'); pe.writeUInt32LE(64, 60); pe.write('PE\0\0', 64); pe.writeUInt16LE(0x8664, 68);
   for (const name of ['CodexCo2.exe', 'resources/runtime/node.exe', 'resources/runtime/cloudflared.exe', 'WebView2Loader.dll']) await put(name, pe);
   const sourceFiles = {};
-  for (const name of ['lib/web-assets.mjs', 'public/images.js', 'public/rich-render.html']) {
+  for (const name of ['lib/web-assets.mjs', 'public/images.js', 'public/rich-render.html', 'lib/windows-updates.mjs', 'bin/windows-updater.mjs']) {
     const bytes = 'synthetic source: ' + name; await put('resources/service/' + name, bytes); sourceFiles[name] = sha256(bytes);
   }
   const assets = {}, assetFiles = {};
@@ -77,8 +81,8 @@ test('Windows static bundle checks accept listed preview outputs but reject tamp
     for (const notice of entry.notices) await put(`resources/Licenses/${name}/${notice}`, 'synthetic NuGet notice');
   }
   await put('resources/Licenses/cloudflared-modules/index.json', JSON.stringify({ modules: ['synthetic module'], files: { 'Go-LICENSE': sha256('synthetic notice') } }));
-  const manifest = { platform: 'win32', architecture: 'x64', minimumWindowsBuild: WINDOWS.minimumBuild, runtimeMode: 'desktop-attach', signed: false,
-    updater: { automatic: false }, webView2: { runtimeBundled: false, sdk: WINDOWS.webView2SDK },
+  const manifest = { build: '18', channel: 'preview', platform: 'win32', architecture: 'x64', minimumWindowsBuild: WINDOWS.minimumBuild, runtimeMode: 'desktop-attach', signed: false,
+    updater: { automatic: false, feedURL: WINDOWS_UPDATE_FEED, publicKey: Buffer.alloc(32, 1).toString('base64'), interval: 86400 }, webView2: { runtimeBundled: false, sdk: WINDOWS.webView2SDK },
     versions: { node: WINDOWS.nodeVersion, cloudflared: WINDOWS.cloudflaredVersion, dotnet: WINDOWS.dotnetRuntime },
     dependencies: { nodeArchiveSHA256: 'b'.repeat(64), cloudflaredSHA256: WINDOWS.cloudflaredSHA256, nuget: nugetMetadata },
     source: { files: sourceFiles, sha256: sha256(JSON.stringify(sourceFiles)) } };
@@ -104,7 +108,7 @@ test('Windows static bundle checks accept listed preview outputs but reject tamp
 test('production Windows native bridge policies execute with synthetic URLs and message payloads', { skip: !dotnetAvailable, timeout: 120000 }, async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'co2-synthetic-windows-policy-'));
   try {
-    const env = { ...process.env, DOTNET_CLI_HOME: path.join(dir, 'dotnet-home'), DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false',
+    const env = { ...process.env, ...(process.platform === 'win32' ? {} : { TMPDIR: await fs.realpath(os.tmpdir()) }), DOTNET_CLI_HOME: path.join(dir, 'dotnet-home'), DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false',
       DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1', DOTNET_CLI_TELEMETRY_OPTOUT: '1', DOTNET_NOLOGO: '1' };
     execFileSync(dotnet, ['build', path.join(root, 'windows/PolicyTests/PolicyTests.csproj'), '--configuration', 'Release', '--output', path.join(dir, 'out'),
       `-p:BaseIntermediateOutputPath=${path.join(dir, 'obj')}${path.sep}`], { env, encoding: 'utf8', timeout: 90000, stdio: 'pipe' });
@@ -125,4 +129,25 @@ test('Windows installer compiler accepts a synthetic payload and exact uninstall
     // NSIS uses a 32-bit bootstrap which explicitly gates to a 64-bit OS.
     assert.equal(peArchitecture(await fs.readFile(out)), 'x86');
   } finally { await fs.rm(dir, { recursive: true, force: true }); }
+});
+
+
+test('real NSIS installer extraction matches the exact reviewed application payload', { skip: !nsisAvailable || !sevenZipAvailable, timeout: 30000 }, async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'co2-synthetic-nsis-extraction-'));
+  try {
+    const app = path.join(directory, 'app with spaces'); await fs.mkdir(path.join(app, 'resources/service'), { recursive: true });
+    await fs.writeFile(path.join(app, 'CodexCo2.exe'), 'Synthetic binary; never executed.');
+    await fs.writeFile(path.join(app, 'resources/manifest.json'), JSON.stringify({ synthetic: true }));
+    await fs.writeFile(path.join(app, 'resources/service/example.mjs'), '// Synthetic source.');
+    const uninstall = path.join(directory, 'uninstall.nsh'); await fs.writeFile(uninstall, 'Delete "$INSTDIR\\CodexCo2.exe"\n');
+    const installer = path.join(directory, 'synthetic-setup.exe'), define = process.platform === 'win32' ? '/D' : '-D';
+    execFileSync(nsis, [process.platform === 'win32' ? '/WX' : '-WX', `${define}APP_DIR=${app}`, `${define}OUTPUT_FILE=${installer}`,
+      `${define}APP_VERSION=0.7.0`, `${define}APP_BUILD=53`, `${define}UNINSTALL_LIST=${uninstall}`, path.join(root, 'windows/installer.nsi')], { stdio: 'pipe', timeout: 25000 });
+    const options = { app, installer, stagingRoot: path.join(directory, 'staging'), sevenZip };
+    await verifyWindowsInstallerPayload(options);
+    // An adjacent directory with the same manifest and changed binary must
+    // fail even though the original installer itself is entirely well formed.
+    await fs.writeFile(path.join(app, 'CodexCo2.exe'), 'A different synthetic binary.');
+    await assert.rejects(verifyWindowsInstallerPayload(options), /payload differs/);
+  } finally { await fs.rm(directory, { recursive: true, force: true }); }
 });

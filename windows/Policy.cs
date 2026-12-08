@@ -17,6 +17,16 @@ internal static class Policy
         "issues" => Repository + "/issues/new?template=bug_report.yml",
         _ => null,
     };
+    public static string? UpdateAction(JsonElement body)
+    {
+        if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("action", out var action)
+            || action.ValueKind != JsonValueKind.String) return null;
+        var value = action.GetString();
+        if (value == "openLink") return body.EnumerateObject().Count() == 2
+            && body.TryGetProperty("link", out var link) && link.ValueKind == JsonValueKind.String
+            && ProjectLink(link.GetString()) is not null ? value : null;
+        return body.EnumerateObject().Count() == 1 && value is "info" or "check" or "install" or "cancel" or "dismissStar" ? value : null;
+    }
     public static bool DiagnosticsRequest(JsonElement body, out int requestId)
     {
         requestId = 0;

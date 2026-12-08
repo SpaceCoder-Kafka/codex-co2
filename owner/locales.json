@@ -600,7 +600,10 @@
     "Codex 未返回完整的会话历史，请在 Codex 中打开后重试，或收集诊断日志反馈。": "Codex 未返回完整的会话历史，请在 Codex 中打开后重试，或收集诊断日志反馈。",
     "Codex 读取这条会话失败，请收集诊断日志反馈。": "Codex 读取这条会话失败，请收集诊断日志反馈。",
     "Codex 的读取接口未返回完整历史，请收集诊断日志反馈。": "Codex 的读取接口未返回完整历史，请收集诊断日志反馈。",
-    "当前仅显示部分历史记录。": "当前仅显示部分历史记录。"
+    "当前仅显示部分历史记录。": "当前仅显示部分历史记录。",
+    "下载 {version}": "下载 {version}",
+    "便携版可检查更新；安装新版本请前往 GitHub 下载。": "便携版可检查更新；安装新版本请前往 GitHub 下载。",
+    "最新版本要求更新的 Windows，请前往 GitHub 查看。": "最新版本要求更新的 Windows，请前往 GitHub 查看。"
   },
   "zh-TW": {
     "正在检查 Codex 的 co2-agent 插件…": "正在檢查 Codex 的 co2-agent 外掛…",
@@ -1203,7 +1206,10 @@
     "Codex 未返回完整的会话历史，请在 Codex 中打开后重试，或收集诊断日志反馈。": "Codex 未傳回完整的對話歷史，請在 Codex 中開啟後重試，或收集診斷日誌回報。",
     "Codex 读取这条会话失败，请收集诊断日志反馈。": "Codex 讀取這條對話失敗，請收集診斷日誌回報。",
     "Codex 的读取接口未返回完整历史，请收集诊断日志反馈。": "Codex 的讀取介面未傳回完整歷史，請收集診斷日誌回報。",
-    "当前仅显示部分历史记录。": "目前僅顯示部分歷史記錄。"
+    "当前仅显示部分历史记录。": "目前僅顯示部分歷史記錄。",
+    "下载 {version}": "下載 {version}",
+    "便携版可检查更新；安装新版本请前往 GitHub 下载。": "可攜版可檢查更新；安裝新版本請前往 GitHub 下載。",
+    "最新版本要求更新的 Windows，请前往 GitHub 查看。": "最新版本需要更新的 Windows，請前往 GitHub 查看。"
   },
   "en": {
     "正在检查 Codex 的 co2-agent 插件…": "Checking the co2-agent plugin for Codex…",
@@ -1806,6 +1812,9 @@
     "Codex 未返回完整的会话历史，请在 Codex 中打开后重试，或收集诊断日志反馈。": "Codex did not return the full chat history. Open it in Codex and retry, or collect diagnostic logs to report this.",
     "Codex 读取这条会话失败，请收集诊断日志反馈。": "Codex could not read this chat. Collect diagnostic logs to report this.",
     "Codex 的读取接口未返回完整历史，请收集诊断日志反馈。": "The Codex read interface did not return full history. Collect diagnostic logs to report this.",
-    "当前仅显示部分历史记录。": "Only part of the chat history is currently shown."
+    "当前仅显示部分历史记录。": "Only part of the chat history is currently shown.",
+    "下载 {version}": "Download {version}",
+    "便携版可检查更新；安装新版本请前往 GitHub 下载。": "Portable builds can check for updates. Download the new version from GitHub to install it.",
+    "最新版本要求更新的 Windows，请前往 GitHub 查看。": "The latest version requires a newer Windows release. See GitHub for details."
   }
 }

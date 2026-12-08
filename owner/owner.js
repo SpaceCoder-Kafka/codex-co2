@@ -188,6 +188,7 @@ function selectTab(name, focus = false) {
   $('#page-title').textContent = t(tabCopy[name][0]);
   $('#page-description').textContent = t(tabCopy[name][1]);
   syncTipRotation();
+  if (name === 'about') updateAction('info');
   if (focus) $(`#tab-${name}`).focus();
 }
 for (const [index, tab] of tabs.entries()) {
@@ -271,7 +272,7 @@ $('#collect-diagnostics').onclick = $('#diagnostics-retry').onclick = collectDia
 $('#diagnostics-issue').onclick = () => openProjectLink('issues');
 $('#diagnostics-close').onclick = () => $('#diagnostics-dialog').close();
 function renderAbout() {
-  const native = Boolean(nativeUpdates), supported = native && appInfo?.canUpdate === true;
+  const native = Boolean(nativeUpdates), supported = native && (appInfo?.canCheckUpdates ?? appInfo?.canUpdate) === true;
   const phase = updateState.phase;
   const available = ['available', 'ready'].includes(phase);
   const busy = ['checking', 'downloading', 'extracting', 'installing'].includes(phase);
@@ -285,7 +286,7 @@ function renderAbout() {
   $('#check-update').dataset.update = String(available);
   $('#check-update').setAttribute('aria-busy', String(busy));
   $('#check-update-icon').setAttribute('href', available ? '#icon-download' : '#icon-refresh');
-  $('#check-update-label').textContent = available ? t('更新到 {version}', { version: target }) : t(phase === 'checking' ? '正在检查…' : ['downloading', 'extracting', 'installing'].includes(phase) ? '正在更新…' : '检查更新');
+  $('#check-update-label').textContent = available ? t(appInfo?.canUpdate === true ? '更新到 {version}' : '下载 {version}', { version: target }) : t(phase === 'checking' ? '正在检查…' : ['downloading', 'extracting', 'installing'].includes(phase) ? '正在更新…' : '检查更新');
   $('#cancel-update').hidden = !native || !['checking', 'downloading', 'extracting', 'ready'].includes(phase);
   $('#cancel-update').disabled = false;
   $('#check-again').hidden = !supported || !available;
@@ -316,12 +317,13 @@ window.receiveCo2UpdateState = state => {
   updateState = state; renderAbout();
 };
 function checkUpdates() {
-  if (!nativeUpdates || appInfo?.canUpdate !== true || ['checking', 'downloading', 'extracting', 'installing'].includes(updateState.phase)) return;
+  if (!nativeUpdates || (appInfo?.canCheckUpdates ?? appInfo?.canUpdate) !== true || ['checking', 'downloading', 'extracting', 'installing'].includes(updateState.phase)) return;
   updateState = { phase: 'checking', lastChecked: updateState.lastChecked }; renderAbout(); updateAction('check');
 }
 $('#check-update').onclick = () => {
   if ($('#check-update').disabled) return;
   if (['available', 'ready'].includes(updateState.phase)) {
+    if (appInfo?.canUpdate !== true) { openProjectLink('releases'); return; }
     updateState = { ...updateState, phase: 'downloading', message: undefined }; renderAbout(); updateAction('install');
   } else checkUpdates();
 };

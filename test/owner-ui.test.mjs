@@ -1847,6 +1847,22 @@ test('native About keeps installed and available versions separate and prevents 
   assert.deepEqual(page.sent.map(m => m.type), ['auth', 'threads']);
 });
 
+test('opening native About refreshes update information; portable builds can check and download without installing', () => {
+  const page = browser({ nativeUpdater: true, appInfo: { version: '0.7.0', build: '52', channel: 'stable', canCheckUpdates: true, canUpdate: false } }), e = page.elements;
+  e['tab-about'].onclick();
+  assert.deepEqual(page.updates.at(-1), { action: 'info' });
+  assert.equal(e['check-update'].disabled, false);
+  e['check-update'].onclick();
+  assert.deepEqual(page.updates.at(-1), { action: 'check' });
+  page.window.receiveCo2UpdateState({ phase: 'available', version: '0.8.0', build: '53' });
+  assert.equal(e['check-update-label'].textContent, '下载 v0.8.0 · Build 53');
+  e['check-update'].onclick();
+  assert.deepEqual(page.updates.at(-1), { action: 'openLink', link: 'releases' });
+  assert.equal(page.updates.some(m => m.action === 'install'), false);
+  page.window.showCo2About();
+  assert.deepEqual(page.updates.at(-1), { action: 'info' });
+});
+
 test('native updater stays usable after helper disconnect and redraws state in all interface languages', () => {
   const page = browser({ nativeUpdater: true, appInfo: { version: '0.3.3', build: '13', channel: 'preview', canUpdate: true } }), e = page.elements;
   page.socket.close();

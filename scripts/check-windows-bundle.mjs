@@ -5,6 +5,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { publicSource, verifyBundledClaudePlugin } from './public-source.mjs';
 import { readWebAssets } from '../lib/web-assets.mjs';
+import { windowsUpdateConfiguration } from '../lib/windows-updates.mjs';
 import { WINDOWS, fileInventory, peArchitecture, sha256 } from './windows-distribution.mjs';
 import { assertProductionDependencies } from './production-dependencies.mjs';
 
@@ -21,6 +22,8 @@ if (manifest.platform !== 'win32' || manifest.architecture !== 'x64' || manifest
     || manifest.webView2?.runtimeBundled !== false || manifest.webView2?.sdk !== WINDOWS.webView2SDK
     || manifest.versions?.node !== WINDOWS.nodeVersion || manifest.versions?.cloudflared !== WINDOWS.cloudflaredVersion
     || manifest.versions?.dotnet !== WINDOWS.dotnetRuntime) throw new Error('Unexpected Windows distribution metadata');
+windowsUpdateConfiguration(manifest, { testing: manifest.distributable === false });
+if (manifest.distributable === false && manifest.updater.testing !== true || manifest.distributable !== false && manifest.updater.testing === true) throw new Error('Windows update testing/distribution mismatch');
 if (!manifest.source?.files || sha256(JSON.stringify(manifest.source.files)) !== manifest.source.sha256) throw new Error('Invalid source inventory');
 if (!/^[a-f0-9]{64}$/.test(manifest.dependencies?.nodeArchiveSHA256 ?? '') || manifest.dependencies?.cloudflaredSHA256 !== WINDOWS.cloudflaredSHA256) throw new Error('Missing official dependency checksums');
 const files = await fileInventory(app); delete files['resources/manifest.json'];
@@ -61,6 +64,9 @@ if (Object.hasOwn(manifest.source.files, 'lib/web-assets.mjs')) {
     generatedWebFiles.add('resources/service/public/' + url.slice(1));
   }
   generatedWebFiles.add('resources/service/public/vendor/asset-manifest.json');
+}
+for (const name of ['bin/windows-updater.mjs', 'lib/windows-updates.mjs']) {
+  if (!manifest.source.files[name] || files['resources/service/' + name] !== manifest.source.files[name]) throw new Error('Missing or changed Windows update worker: ' + name);
 }
 const bridgeSource = 'plugins/co2-desktop-bridge/server.mjs';
 verifyBundledClaudePlugin(manifest.source.files, files, 'resources/service/');

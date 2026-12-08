@@ -2,6 +2,7 @@ Unicode true
 !include "MUI2.nsh"
 !include "WinVer.nsh"
 !include "x64.nsh"
+!include "FileFunc.nsh"
 !ifndef APP_DIR
   !error "APP_DIR is required"
 !endif
@@ -14,7 +15,18 @@ Unicode true
 !ifndef UNINSTALL_LIST
   !error "UNINSTALL_LIST is required"
 !endif
+!ifndef APP_BUILD
+  !define APP_BUILD 0
+!endif
 Name "Codex Co²"
+VIProductVersion "${APP_VERSION}.${APP_BUILD}"
+VIAddVersionKey /LANG=1033 "ProductName" "Codex Co²"
+VIAddVersionKey /LANG=1033 "ProductVersion" "${APP_VERSION}.${APP_BUILD}"
+VIAddVersionKey /LANG=1033 "FileVersion" "${APP_VERSION}.${APP_BUILD}"
+VIAddVersionKey /LANG=1033 "FileDescription" "Codex Co² Installer"
+VIAddVersionKey /LANG=1033 "LegalCopyright" "Codex Co² contributors"
+Var UpdateMode
+Var UpdateMutex
 OutFile "${OUTPUT_FILE}"
 InstallDir "$LOCALAPPDATA\Programs\Codex Co2"
 RequestExecutionLevel user
@@ -49,18 +61,70 @@ Function .onInit
     MessageBox MB_ICONSTOP "Codex Co² requires Windows 10 version 1809 (build 17763) or later." /SD IDOK
     Abort
   version_ok:
-  System::Call 'kernel32::OpenMutexW(i 0x100000, i 0, w "Local\CodexCo2.Manager") p .r0'
-  ${If} $0 != 0
-    System::Call 'kernel32::CloseHandle(p r0)'
+  StrCpy $UpdateMode 0
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/CO2UPDATE" $1
+  ${IfNot} ${Errors}
+    StrCpy $UpdateMode 1
+  ${EndIf}
+  StrCpy $2 60
+  wait_manager:
+    ; Keep the same mutex throughout replacement so a second launcher cannot
+    ; start while resources are only partly written.
+    System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\CodexCo2.Manager") p .r0 ?e'
+    Pop $1
+    ${If} $0 == 0
+      Goto update_blocked
+    ${EndIf}
+    ${If} $1 == 183
+      System::Call 'kernel32::CloseHandle(p r0)'
+      ${If} $UpdateMode != 1
+        Goto update_blocked
+      ${EndIf}
+      IntOp $2 $2 - 1
+      StrCmp $2 0 update_blocked
+      Sleep 500
+      Goto wait_manager
+    ${EndIf}
+    StrCpy $UpdateMutex $0
+  ${If} $UpdateMode == 1
+    StrCpy $2 60
+    wait_launcher:
+      IfFileExists "$INSTDIR\CodexCo2.exe" 0 launcher_ready
+      System::Call 'kernel32::CreateFileW(w "$INSTDIR\CodexCo2.exe", i 0xC0000000, i 0, p 0, i 3, i 0, p 0) p .r0'
+      ${If} $0 == -1
+        IntOp $2 $2 - 1
+        StrCmp $2 0 update_blocked
+        Sleep 500
+        Goto wait_launcher
+      ${EndIf}
+      System::Call 'kernel32::CloseHandle(p r0)'
+    launcher_ready:
+  ${EndIf}
+  Return
+  update_blocked:
     MessageBox MB_ICONSTOP "Quit Codex Co² from the notification area before installing an update." /SD IDOK
+    SetErrorLevel 3
     Abort
+FunctionEnd
+Function .onInstSuccess
+  ${If} $UpdateMode == 1
+    System::Call 'kernel32::CloseHandle(p $UpdateMutex)'
+    StrCpy $UpdateMutex 0
+    ExecShell "open" "$INSTDIR\CodexCo2.exe"
   ${EndIf}
 FunctionEnd
 Section "Codex Co²"
   SetShellVarContext current
   SetRegView 64
   SetOutPath "$INSTDIR"
+  ClearErrors
   File /r "${APP_DIR}\*"
+  ${If} ${Errors}
+    SetErrorLevel 3
+    Abort
+  ${EndIf}
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "Software\Classes\codex-co2" "" "URL:Codex Co²"
   WriteRegStr HKCU "Software\Classes\codex-co2" "URL Protocol" ""

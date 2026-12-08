@@ -1,6 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { WINDOWS_UPDATE_FEED, WINDOWS_UPDATE_INTERVAL, validWindowsUpdateKey, windowsUpdateConfiguration } from '../lib/windows-updates.mjs';
 
 export const WINDOWS = Object.freeze({ architecture: 'x64', runtime: 'win-x64', minimumBuild: 17763,
   nodeVersion: '22.23.3', cloudflaredVersion: '2026.10.1',
@@ -37,4 +39,40 @@ export async function fileInventory(directory, prefix = '') {
     else throw new Error(`Unexpected Windows distribution entry: ${relative}`);
   }
   return inventory;
+}
+
+export async function windowsReleaseConfiguration(root, env = process.env) {
+  const release = JSON.parse(await fs.readFile(path.join(root, 'macos/release.json'), 'utf8'));
+  const { version } = JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8'));
+  windowsAssetName({ ...release, version });
+  if (!Number.isSafeInteger(Number(release.build)) || release.repository !== 'SpaceCoder-Kafka/codex-co2') throw new Error('Invalid Windows release metadata');
+  const testing = env.CO2_BUILD_UPDATE_TESTING === '1';
+  const publicKey = env.CO2_UPDATE_PUBLIC_KEY ?? release.publicKey;
+  if (!validWindowsUpdateKey(publicKey)) throw new Error('Windows releases require a valid update signing public key');
+  const updater = { automatic: false, feedURL: env.CO2_UPDATE_FEED_URL ?? WINDOWS_UPDATE_FEED, publicKey, interval: WINDOWS_UPDATE_INTERVAL,
+    ...(testing ? { testing: true } : {}) };
+  windowsUpdateConfiguration({ ...release, version, platform: 'win32', architecture: 'x64', updater, distributable: !testing }, { testing });
+  return { ...release, version, testing, updater };
+}
+
+// Sidecars alone cannot show what an NSIS installer actually contains. Extract
+// without running it and compare the entire payload against the verified app.
+export async function verifyWindowsInstallerPayload({ app, installer, stagingRoot,
+  sevenZip = process.env.CO2_BUILD_7Z ?? (process.platform === 'darwin' ? '7zz' : '7z'), extract }) {
+  await fs.mkdir(stagingRoot, { recursive: true, mode: 0o700 });
+  const directory = await fs.mkdtemp(path.join(stagingRoot, 'installer-payload-'));
+  try {
+    if (extract) await extract(installer, directory);
+    else {
+      try { execFileSync(sevenZip, ['x', '-y', '-o' + directory, installer], { encoding: 'utf8', stdio: 'pipe', timeout: 180000 }); }
+      catch (error) { throw new Error('Cannot verify NSIS payload. Install 7-Zip or set CO2_BUILD_7Z to a compatible executable.', { cause: error }); }
+    }
+    const expected = await fileInventory(app), actual = await fileInventory(directory);
+    // NSIS's extraction format also exposes its installer plugins and generated
+    // uninstaller. They are not files copied from APP_DIR by the installer.
+    for (const name of Object.keys(actual)) {
+      if (name.startsWith('$PLUGINSDIR/') || /^(?:\[NSIS\]\.nsi|uninstall\.exe)$/i.test(name)) delete actual[name];
+    }
+    if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error('NSIS installer payload differs from the verified Windows bundle');
+  } finally { await fs.rm(directory, { recursive: true, force: true }); }
 }

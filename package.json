@@ -27,6 +27,7 @@
     "check:windows": "node scripts/check-windows-bundle.mjs",
     "updates:key": "node scripts/setup-update-key.mjs",
     "updates:prepare": "node scripts/prepare-update.mjs",
+    "updates:prepare:windows": "node scripts/prepare-windows-update.mjs",
     "test:integration:required": "node scripts/test-integration.mjs",
     "check:public": "node scripts/public-source.mjs",
     "export:public": "node scripts/export-public.mjs",

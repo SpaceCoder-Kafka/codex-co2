@@ -10,7 +10,7 @@ import { releaseNotes } from './release-notes.mjs';
 import { buildWeb } from './build-web.mjs';
 import { npmNotices } from './third-party-notices.mjs';
 import { copyProductionDependencies } from './production-dependencies.mjs';
-import { WINDOWS, fileInventory, peArchitecture, sha256, windowsAssetName } from './windows-distribution.mjs';
+import { WINDOWS, fileInventory, peArchitecture, sha256, windowsAssetName, windowsReleaseConfiguration } from './windows-distribution.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dist = path.resolve(process.env.CO2_BUILD_DIST ?? path.join(root, 'dist/windows'));
@@ -31,8 +31,7 @@ if (text(dotnet, ['--version']) !== WINDOWS.dotnetSDK) throw new Error(`Use the 
 if (!/\bv?3\.13(?:\b|\.)/.test(text(nsis, ['-VERSION']))) throw new Error('Use pinned NSIS 3.13');
 if (!path.isAbsolute(process.env.npm_execpath ?? '')) throw new Error('Build through npm run build:windows so the npm CLI is explicit');
 const source = await publicSource(root);
-const release = { ...JSON.parse(await fs.readFile(path.join(root, 'macos/release.json'), 'utf8')),
-  version: JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8')).version };
+const release = await windowsReleaseConfiguration(root);
 const origin = buildOrigin(root, release.version);
 console.log(describeBuildOrigin(origin));
 const installer = path.join(dist, windowsAssetName(release));
@@ -58,7 +57,7 @@ async function download(url, destination, expected) {
 // Build only locked source and dependencies. No installed application's files,
 // user authentication, Desktop history or arbitrary local node_modules enter.
 const tests = (await fs.readdir(path.join(root, 'test'))).filter(name => process.platform === 'win32'
-  ? ['app-control.test.mjs', 'windows-packaging.test.mjs'].includes(name) : name.endsWith('.test.mjs')).sort();
+  ? ['app-control.test.mjs', 'windows-packaging.test.mjs', 'windows-updates.test.mjs'].includes(name) : name.endsWith('.test.mjs')).sort();
 run(process.execPath, ['--test', ...tests.map(name => path.join(root, 'test', name))]);
 // Never trust a persistent extracted NuGet directory: its DLLs/notices could be
 // edited independently of the locked .nupkg. Force signed package download and
@@ -100,7 +99,7 @@ await copyServiceSources(source.contents, service);
 await writeClaudePluginZip(source, resources, dist);
 const latestClaudePlugin = await writeLatestClaudeMarketplace(source, root);
 await fs.mkdir(path.join(service, 'bin'));
-for (const file of ['desktop-service.mjs', 'receiver-import.mjs'])
+for (const file of ['desktop-service.mjs', 'receiver-import.mjs', 'windows-updater.mjs'])
   await fs.copyFile(path.join(root, 'bin', file), path.join(service, 'bin', file));
 await fs.copyFile(path.join(root, 'package.json'), path.join(service, 'package.json'));
 await fs.copyFile(path.join(root, 'macos/AppIcon.png'), path.join(service, 'owner/app-icon.png'));
@@ -133,10 +132,10 @@ for (const [id, version] of [['microsoft.web.webview2', WINDOWS.webView2SDK], ['
 }
 for (const file of ['CodexCo2.exe', 'resources/runtime/node.exe', 'resources/runtime/cloudflared.exe', 'WebView2Loader.dll'])
   if (peArchitecture(await fs.readFile(path.join(app, file))) !== 'x64') throw new Error(`Expected x64 native executable: ${file}`);
-await fs.writeFile(path.join(app, 'RELEASE.txt'), `Codex Co² ${release.version} (Build ${release.build}) — Windows x64 ${release.channel}.\nWindows 10 version 1809 (build 17763) or newer. Unsigned experimental package.\nRequires Microsoft Edge WebView2 Runtime and an already running compatible official Codex Desktop.\nNo Codex backend, credentials or conversations are included. Windows native acceptance remains pending.\nUpdates: download a new installer from ${'https://github.com/SpaceCoder-Kafka/codex-co2/releases'}; exit Co² before installing.\n`);
-await fs.writeFile(path.join(resources, 'manifest.json'), JSON.stringify({ formatVersion: 2, productionDependencies, name: 'Codex Co²', version: release.version, build: release.build, channel: release.channel, buildOrigin: origin,
+await fs.writeFile(path.join(app, 'RELEASE.txt'), `Codex Co² ${release.version} (Build ${release.build}) — Windows x64 ${release.channel}.\nWindows 10 version 1809 (build 17763) or newer. Unsigned experimental package.\nRequires Microsoft Edge WebView2 Runtime and an already running compatible official Codex Desktop.\nNo Codex backend, credentials or conversations are included. Windows native acceptance remains pending.\nUpdates: About checks for signed updates automatically; choose Update and reopen to install.\n`);
+await fs.writeFile(path.join(resources, 'manifest.json'), JSON.stringify({ formatVersion: 2, distributable: !release.testing, productionDependencies, name: 'Codex Co²', version: release.version, build: release.build, channel: release.channel, buildOrigin: origin,
   platform: 'win32', architecture: 'x64', minimumWindowsBuild: WINDOWS.minimumBuild, signed: false, runtimeMode: 'desktop-attach',
-  updater: { automatic: false }, webView2: { sdk: WINDOWS.webView2SDK, runtimeBundled: false },
+  updater: release.updater, webView2: { sdk: WINDOWS.webView2SDK, runtimeBundled: false },
   versions: { node: WINDOWS.nodeVersion, cloudflared: WINDOWS.cloudflaredVersion, dotnet: WINDOWS.dotnetRuntime },
   dependencies: { nodeArchiveSHA256: nodeSHA256, cloudflaredSHA256, nuget },
   source: { sha256: source.sha256, files: source.files }, files: await fileInventory(app) }, null, 2) + '\n');
@@ -149,7 +148,7 @@ const directories = new Set();
 for (const file of installedFiles) { let dir = path.posix.dirname(file); while (dir !== '.') { directories.add(dir); dir = path.posix.dirname(dir); } }
 await fs.writeFile(uninstallList, installedFiles.map(name => `Delete "$INSTDIR\\${nsisPath(name)}"`).join('\n') + '\n'
   + [...directories].sort((a, b) => b.length - a.length).map(name => `RMDir "$INSTDIR\\${nsisPath(name)}"`).join('\n') + '\n');
-run(nsis, [process.platform === 'win32' ? '/WX' : '-WX', `${nsisDefine}APP_DIR=${app}`, `${nsisDefine}OUTPUT_FILE=${installer}`, `${nsisDefine}APP_VERSION=${release.version}`,
+run(nsis, [process.platform === 'win32' ? '/WX' : '-WX', `${nsisDefine}APP_DIR=${app}`, `${nsisDefine}OUTPUT_FILE=${installer}`, `${nsisDefine}APP_VERSION=${release.version}`, `${nsisDefine}APP_BUILD=${release.build}`,
   `${nsisDefine}UNINSTALL_LIST=${uninstallList}`, path.join(root, 'windows/installer.nsi')]);
 run(python, ['-c', 'from pathlib import Path; import sys,zipfile; root=Path(sys.argv[1]); z=zipfile.ZipFile(sys.argv[2],"w",zipfile.ZIP_DEFLATED); [z.write(p,str(Path(root.name)/p.relative_to(root))) for p in sorted(root.rglob("*")) if p.is_file()]; z.close()', app, portable]);
 if ((await publicSource(root)).sha256 !== source.sha256) throw new Error('Source changed during build; do not distribute these outputs');

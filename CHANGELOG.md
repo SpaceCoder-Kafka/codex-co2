@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Update Windows from About.** Installed Windows builds check for new versions automatically, show download progress and install a verified update with one click. Co² asks before ending active shares and reopens after installation. Portable builds can check versions and open the download page.
+
 ## 0.7.0
 
 [中文版 →](https://github.com/SpaceCoder-Kafka/codex-co2/blob/main/docs/release-notes/v0.7.0-zh.md)
