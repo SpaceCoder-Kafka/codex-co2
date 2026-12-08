@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { DesktopIpc, DesktopRpcClient, attachDesktop, applyDesktopPatches, projectDesktopThread } from '../lib/desktop-ipc.mjs';
+import { attachDesktopCompatible } from '../lib/desktop-connect.mjs';
 import { ScopedThread } from '../lib/scoped-thread.mjs';
 import { SharedRoom } from '../lib/host.mjs';
 import { startRelay } from '../lib/relay.mjs';
@@ -125,6 +126,17 @@ test('attaches existing and newly selected threads through IPC without owning th
   assert.ok(f.requests.every(r => ['initialize', 'thread-owner-discovery', 'thread-stream-following-changed'].includes(r.method)));
 });
 
+test('a direct Desktop connection and reconnect serve the catalog independently of plugin installation', async t => {
+  const f = await fixture(t);
+  const runtime = await attachDesktopCompatible({ endpoint: f.endpoint,
+    execute: () => assert.fail('The host connection does not install guest plugins'),
+    openUrl: () => assert.fail('A direct connection does not open plugin detail pages') });
+  t.after(() => runtime.close());
+  assert.deepEqual(await runtime.listThreads(), []);
+  await runtime.reconnect();
+  assert.deepEqual(await runtime.listThreads(), []);
+});
+
 test('router discovery and forwarded response get separate budgets; no-owner is not misreported as a local timeout', async t => {
   const f = await fixture(t); f.noOwner = true; f.discoveryDelayMs = 60;
   const ipc = await DesktopIpc.connect(f.endpoint, { timeoutMs: 30, routingTimeoutMs: 80, responseGraceMs: 20 });
@@ -154,11 +166,11 @@ test('sharing keeps loaded threads in place and loads a missing owner once throu
   const f = await fixture(t); let opened = 0;
   const runtime = await attachDesktop({ endpoint: f.endpoint, openThread: async id => { opened++; assert.equal(id, OTHER); } });
   t.after(() => runtime.close());
-  await runtime.selectThread(THREAD, { activate: true });
+  await runtime.selectThread(THREAD, { activate: false, loadIfNeeded: true });
   assert.equal(opened, 0);
   assert.equal(f.requests.filter(r => r.method === 'thread-owner-discovery').length, 1);
   f.noOwnerCount = 2; // native loading has not completed at the first read-only recheck
-  await runtime.selectThread(OTHER, { activate: true });
+  await runtime.selectThread(OTHER, { activate: false, loadIfNeeded: true });
   assert.equal(opened, 1);
   assert.equal(f.requests.filter(r => r.method === 'thread-owner-discovery').length, 4);
   assert.deepEqual((await runtime.listThreads()).map(t => t.id), [THREAD, OTHER]);
@@ -277,13 +289,13 @@ test('missing-owner fallback is bounded and never opens on read-only selection o
   f.noOwner = true;
   await assert.rejects(runtime.selectThread(THREAD), error => error.code === 'DESKTOP_NO_OWNER');
   assert.equal(opened, 0);
-  await assert.rejects(runtime.selectThread(THREAD, { activate: true }), /已在 Codex 打开此会话/);
+  await assert.rejects(runtime.selectThread(THREAD, { activate: false, loadIfNeeded: true }), /已在 Codex 打开此会话/);
   assert.equal(opened, 1);
   assert.equal(f.requests.filter(r => r.method === 'thread-owner-discovery').length, 4);
   f.noOwner = false;
   for (const failure of ['request-timeout', 'unsupported-version']) {
     f.discoveryError = failure;
-    await assert.rejects(runtime.selectThread(THREAD, { activate: true }));
+    await assert.rejects(runtime.selectThread(THREAD, { activate: false, loadIfNeeded: true }));
   }
   assert.equal(opened, 1);
   assert.deepEqual(await runtime.listThreads(), []);
@@ -295,16 +307,16 @@ test('cancellation, catalog removal and URL-open failure stop automatic loading 
     catalog: { contains: async () => { checks++; if (checks === 2) current = false; return true; } },
     openThread: async () => { opened++; } });
   t.after(() => runtime.close());
-  await assert.rejects(runtime.selectThread(THREAD, { activate: true, canContinue: () => current }), /取消/);
+  await assert.rejects(runtime.selectThread(THREAD, { loadIfNeeded: true, canContinue: () => current }), /取消/);
   assert.equal(opened, 0);
   let contains = 0;
   const removed = await attachDesktop({ endpoint: f.endpoint, catalog: { contains: async () => ++contains === 1 }, openThread: async () => { opened++; } });
   t.after(() => removed.close());
-  await assert.rejects(removed.selectThread(THREAD, { activate: true }), /归档/);
+  await assert.rejects(removed.selectThread(THREAD, { loadIfNeeded: true }), /归档/);
   assert.equal(opened, 0);
   const failed = await attachDesktop({ endpoint: f.endpoint, openThread: async () => { opened++; throw new Error('synthetic launch failure'); } });
   t.after(() => failed.close());
-  await assert.rejects(failed.selectThread(THREAD, { activate: true }), /synthetic launch failure/);
+  await assert.rejects(failed.selectThread(THREAD, { loadIfNeeded: true }), /synthetic launch failure/);
   assert.equal(opened, 1);
   assert.equal(f.requests.some(r => r.method === 'thread-follower-start-turn'), false);
 });
@@ -498,7 +510,8 @@ test('both native histories display only the instruction delivered by exact dele
       messageMetadata: { aeon: { version: 1, sourceChannel: 'chatgpt', sourceId: 'private-source', threadId: 'private-thread' } } });
     if (kind === 'legacy') { native.turns = [turn]; native.turnHistory = { kind: 'legacy' }; }
     const result = projectDesktopThread(native, THREAD), delivered = result.turns[0].items.find(item => item.id === 'delivered-review');
-    assert.deepEqual(delivered, { id: 'delivered-review', type: 'userMessage', content: [{ type: 'text', text: '审查当前改动 [测试文件](/synthetic/report.pdf)' }], source: { kind: 'chatgpt' } });
+    assert.deepEqual(delivered, { id: 'delivered-review', type: 'userMessage', content: [{ type: 'text', text: '审查当前改动 [测试文件](/synthetic/report.pdf)' }],
+      source: { kind: 'chatgpt' }, displayOnly: true });
     assert.ok(!JSON.stringify(result).includes('private-')); assert.ok(!JSON.stringify(result).includes('executionHandle'));
     for (const output of ['```xml\n' + turn.items.at(-1).output + '\n```', '<codex_delegation>partial',
       turn.items.at(-1).output.replace('</input>', '<extra>private-context</extra></input>')]) {
@@ -510,7 +523,9 @@ test('both native histories display only the instruction delivered by exact dele
 
 test('native overlay and local-turn patches replace and roll back their exact projection without stale local execution handles', async t => {
   const f = await fixture(t), native = state(); f.malformed = native;
-  const rpc = await DesktopRpcClient.connect(f.endpoint), scoped = new ScopedThread({ rpc, threadId: THREAD });
+  const importLookups = [];
+  const rpc = await DesktopRpcClient.connect(f.endpoint), scoped = new ScopedThread({ rpc, threadId: THREAD,
+    importAttachments: (role, text) => { importLookups.push([role, text]); return []; } });
   t.after(() => { scoped.close(); rpc.close(); }); await scoped.start();
   const waitFor = condition => new Promise((resolve, reject) => {
     const timer = setTimeout(() => { scoped.off('snapshot', seen); reject(new Error('Overlay projection refresh timed out')); }, 2000);
@@ -534,6 +549,8 @@ test('native overlay and local-turn patches replace and roll back their exact pr
     { op: 'add', path: ['turnHistory', 'history', 'islands', 0, 'entries', 1], value: { value: 'local-entry' } }]); await changed;
   const visible = scoped.snapshot.items.find(item => item.text === '当前会话的审查输入');
   assert.equal(visible.role, 'user'); assert.deepEqual(visible.source, { kind: 'cross_chat' }); assert.match(visible.turnId, /^[a-f0-9]{64}$/);
+  assert.ok(importLookups.some(([role]) => role === 'user'));
+  assert.ok(importLookups.every(([, text]) => text !== visible.text));
   assert.ok(!JSON.stringify(scoped.snapshot).includes('private-source'));
   changed = waitFor(value => !value.items.some(item => item.text === '当前会话的审查输入'));
   patch([{ op: 'remove', path: ['turnHistory', 'history', 'islands', 0, 'entries', 1] }]); await changed;
@@ -824,16 +841,20 @@ test('a large v13 Desktop snapshot can start a share and receive further patches
   await runtime.selectThread(THREAD, { activate: true });
   const registrationSecret = 'a'.repeat(42) + 'Q', relay = await startRelay({ registrationSecret });
   t.after(() => relay.close());
-  const room = new SharedRoom({ threadId: THREAD, relayUrl: relay.url, registrationSecret, rpcFactory: runtime.rpcFactory });
+  // The room sees only a host session; keep the native Desktop RPC handed to it.
+  let desktopRpc;
+  const room = new SharedRoom({ threadId: THREAD, relayUrl: relay.url, registrationSecret, rpcFactory: async () => desktopRpc = await runtime.rpcFactory() });
   t.after(() => room.close());
   await room.start();
   assert.equal(new URL(room.view().inviteUrl).origin, relay.url);
   assert.ok(room.thread.snapshot.items.some(item => item.text === '既有回复'));
-  const updated = once(room.rpc, 'state');
-  f.broadcast(f.lastSocket(), THREAD, { type: 'patches', baseRevision: room.rpc.revision, revision: room.rpc.revision + 1,
+  const updated = once(desktopRpc, 'state');
+  f.broadcast(f.lastSocket(), THREAD, { type: 'patches', baseRevision: desktopRpc.revision, revision: desktopRpc.revision + 1,
     patches: [{ op: 'replace', path: ['title'], value: '更新后的标题' }] });
   await updated;
-  assert.equal((await room.rpc.request('thread/read', { threadId: THREAD })).thread.name, '更新后的标题');
+  assert.equal((await desktopRpc.request('thread/read', { threadId: THREAD })).thread.name, '更新后的标题');
+  for (let i = 0; i < 300 && room.thread.snapshot.title !== '更新后的标题'; i++) await delay(10);
+  assert.equal(room.thread.snapshot.title, '更新后的标题', 'the title reaches the room');
   const shared = JSON.stringify(room.thread.snapshot);
   assert.ok(Buffer.byteLength(shared) <= 48 * 1024);
   assert.ok(!shared.includes('private-marker'));

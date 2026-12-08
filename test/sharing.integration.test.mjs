@@ -140,7 +140,11 @@ stream_max_retries = 0
   assert.equal(baselineRequests, 2);
   const registrationSecret = secret();
   relay = await startRelay({ registrationSecret, publicDir: assets, recovery });
-  owner = await startOwner({ socketPath, relayUrl: relay.url, registrationSecret, ownerDir: assets, recovery, connection: { state: 'local' } });
+  // Rooms see only a host session; keep the app-server RPCs they open so the
+  // test can inject raw events below the Codex provider.
+  const roomRpcs = [];
+  owner = await startOwner({ socketPath, relayUrl: relay.url, registrationSecret, ownerDir: assets, recovery, connection: { state: 'local' },
+    rpcFactory: async (...args) => { const rpc = await RpcClient.connect(...args); roomRpcs.push(rpc); return rpc; } });
   const ownerWsUrl = owner.baseUrl.replace(/^http/, 'ws') + '/owner';
   const ownerToken = new URLSearchParams(new URL(owner.url).hash.slice(1)).get('owner');
 
@@ -211,11 +215,11 @@ stream_max_retries = 0
 
   await t.test('other-thread events and metadata stay out; selected tool bodies require a detail request', async () => {
     // Exercise defensive filtering even if a future app-server broadcasts broadly.
-    room.rpc.emit('notification', { method: 'item/started', params: { threadId: other.threadId, turnId: other.turnId,
+    roomRpcs.at(-1).emit('notification', { method: 'item/started', params: { threadId: other.threadId, turnId: other.turnId,
       item: { id: 'foreign-item', type: 'agentMessage', text: 'SECRET_FOREIGN_EVENT' } } });
-    room.rpc.emit('notification', { method: 'item/started', params: { threadId: selected.threadId, turnId: selected.turnId,
+    roomRpcs.at(-1).emit('notification', { method: 'item/started', params: { threadId: selected.threadId, turnId: selected.turnId,
       item: { id: 'tool-item', type: 'commandExecution', aggregatedOutput: 'SECRET_TOOL_OUTPUT', command: 'Synthetic selected-thread command' } } });
-    room.rpc.emit('notification', { method: 'item/started', params: { threadId: selected.threadId, turnId: selected.turnId,
+    roomRpcs.at(-1).emit('notification', { method: 'item/started', params: { threadId: selected.threadId, turnId: selected.turnId,
       item: { id: 'text-with-metadata', type: 'agentMessage', text: 'Safe visible text', cwd: 'SECRET_METADATA_PATH', reasoning: 'SECRET_REASONING' } } });
     await until(() => guest.peer.messages.some(message => message.type === 'data' && message.payload.items?.some(item => item.text === 'Safe visible text')), 'sanitized live message');
     assert.equal(JSON.stringify(guest.peer.messages).includes('SECRET_'), false);

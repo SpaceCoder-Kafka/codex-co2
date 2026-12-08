@@ -13,7 +13,7 @@ let scopeId = validScope(fragment.get('scope')) ? fragment.get('scope') : '';
 const byId = (id) => document.getElementById(id);
 const ui = Object.fromEntries([
   'connection-status', 'connection-label', 'notice', 'thread-title', 'agent-status',
-  'history-note', 'conversation', 'new-replies-button', 'empty-state', 'empty-title', 'empty-description',
+  'history-note', 'history-status', 'conversation', 'new-replies-button', 'empty-state', 'empty-title', 'empty-description',
   'messages', 'sync-label', 'join-panel', 'join-form', 'display-name', 'join-button',
   'join-feedback', 'member-panel', 'member-title', 'member-name', 'member-avatar',
   'member-description', 'reconnect-button', 'proposal-form', 'proposal-text',
@@ -35,6 +35,11 @@ desktopBoundary.hidden = true;
 ui['proposal-form'].append(desktopBoundary);
 
 const proposals = new Map();
+// Snapshot user items seen so far, and the rendered snapshot nodes. A sent
+// message is shown at the end of the conversation until the host's own
+// history contains it, so the visitor never wonders whether it was sent.
+let knownUserIds = new Set(), snapshotNodes = [], hostAgentName = 'Codex';
+let desktopReceiptRows = [];
 const selectedUploads = [], uploadWaiters = new Map();
 let uploadEnabled = false, uploadPolicyKnown = false, uploadGeneration = 0, uploadRunning = false;
 let desktopBridge = false, desktopUploads = false;
@@ -270,7 +275,7 @@ function updateControls() {
   if (!desktopBoundary.hidden) {
     const input = uploadEnabled ? '可粘贴截图或添加文件，附件会上传到分享者的电脑。'
       : desktopUploads && !uploadPolicyKnown ? '正在同步附件设置。' : '当前共享仅开放文字消息。';
-    desktopBoundary.textContent = input + '会话定时同步，Codex 忙时消息会排队。历史附件和消息署名可能不完整。';
+    desktopBoundary.textContent = input + `会话定时同步，${hostAgentName} 忙时消息会排队。历史附件和消息署名可能不完整。`;
   }
   if (!canPropose()) hasImportableContent = false;
   ui['import-to-codex'].hidden = !admitted;
@@ -297,7 +302,10 @@ function send(message) {
     let frame = message;
     if (!relayFrames.has(message.type)) {
       if (!session || session.broken) return false;
-      frame = session.seal(message, message.type === 'upload-chunk' ? 'upload' : 'default');
+      // Acknowledgements use their own lane only when the relay budgets it (`ack-lane`).
+      const lane = message.type === 'upload-chunk' ? 'upload'
+        : message.type === 'transfer-ack' && contentCapabilities.includes('ack-lane') ? 'ack' : 'default';
+      frame = session.seal(message, lane);
     }
     socket.send(JSON.stringify(frame));
     return true;
@@ -519,6 +527,8 @@ function setTerminal(message, label, { preserveIdentity = false } = {}) {
   ui['thread-title'].textContent = '会话访问已结束';
   ui['agent-status'].hidden = true;
   ui['history-note'].hidden = true;
+  ui['history-status'].hidden = true;
+  ui['history-status'].textContent = '';
   ui['sync-label'].textContent = '访问已结束';
   emptyState(label, message);
   setStatus(label, 'warning');
@@ -542,9 +552,11 @@ function useRecoveredInvitation(next, request) {
   lastRevision = null; receivedSnapshot = false; policyKnown = false; requireApproval = true; desktopBridge = false;
   reconnectAttempts = 0;
   // A new grant starts a fresh conversation connection, never a replay queue.
+  knownUserIds.clear(); snapshotNodes = []; desktopReceiptRows = [];
   proposals.clear(); selectedUploads.length = 0; renderUploads(); renderProposals(); ui.messages.replaceChildren(); images?.clear(); clearRichText(); contentCapabilities = []; assistantTexts.clear(); messageFolds.clear(); workFolds.clear();
   ui['proposal-text'].value = ''; saveDraft(); resizeComposer();
   ui['proposal-feedback'].textContent = ''; ui['history-note'].hidden = true; ui['new-replies-button'].hidden = true;
+  ui['history-status'].hidden = true; ui['history-status'].textContent = '';
   ui['empty-state'].hidden = false; ui['thread-title'].textContent = '共享会话';
   ui['display-name'].value = displayName; ui['recovery-input'].value = '';
   emptyState('邀请已更新', '正在连接，完成准入和同步后即可协作。');
@@ -658,7 +670,8 @@ function renderMessage(item, parent) {
   article.dataset.messageId = item.id;
   if (item.role === 'activity') {
     article.className = 'message message-activity'; article.dataset.kind = item.kind;
-    if (contentCapabilities.includes('activity-details')) images?.render([{ id: item.detailId, name: item.text, kind: 'activity', activityKind: item.kind, status: item.status, summary: item.summary, preview: item.preview }], article);
+    if (contentCapabilities.includes('activity-details')) images?.render([{ id: item.detailId, name: item.text, kind: 'activity', activityKind: item.kind,
+      status: item.status, summary: item.summary, invalidChanges: item.invalidChanges, preview: item.preview }], article);
     parent.append(article); return;
   }
   const author = item.author;
@@ -669,17 +682,10 @@ function renderMessage(item, parent) {
   const label = document.createElement('div'); label.className = 'message-author';
   if (item.role === 'user' && kind === 'unknown') label.className += ' message-author-unknown';
   const name = typeof author?.name === 'string' ? [...author.name].slice(0, 40).join('') : '';
-  const receiptName = desktopBridge && item.role === 'user' && kind === 'unknown'
-    && typeof item.receiptName === 'string' && item.receiptName.trim() && [...item.receiptName].length <= 40 ? item.receiptName : '';
-  if (receiptName) {
-    label.textContent = `${receiptName} · 协作者`;
-    label.title = '显示名来自 Co² 提交回执。';
-  } else {
-    if (item.role === 'user' && kind === 'unknown' && name !== '作者待确认') label.className += ' message-author-historical';
-    label.textContent = item.role === 'assistant' ? 'Codex'
-      : name && kind !== 'unknown' ? `${name} · ${kind === 'host' ? '分享者' : '协作者'}`
-      : name === '作者待确认' ? (desktopBridge ? 'Codex 未提供作者信息' : name) : '历史消息 · 作者未知';
-  }
+  if (item.role === 'user' && kind === 'unknown' && name !== '作者待确认') label.className += ' message-author-historical';
+  label.textContent = item.role === 'assistant' ? hostAgentName
+    : name && kind !== 'unknown' ? `${name} · ${kind === 'host' ? '分享者' : '协作者'}`
+    : name === '作者待确认' ? (desktopBridge ? `${hostAgentName} 未提供作者信息` : name) : '历史消息 · 作者未知';
   const text = document.createElement('div'); text.className = 'message-text';
   if (item.role === 'user') userMessageBody(text, item);
   else if (window.renderMarkdown) {
@@ -710,6 +716,18 @@ function renderMessage(item, parent) {
   parent.append(article);
 }
 
+function finishedTurnLabel({ turnDurationMs, turnStatus }, fallback = '') {
+  let label = fallback;
+  if (Number.isFinite(turnDurationMs) && turnDurationMs >= 0) {
+    const seconds = Math.floor(turnDurationMs / 1000);
+    const time = seconds >= 60 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${seconds}s`;
+    label = `用时 ${time}`;
+  }
+  if (label && turnStatus === 'failed') return `${label} · 失败`;
+  if (label && turnStatus === 'interrupted') return `${label} · 已中断`;
+  return label;
+}
+
 function renderTranscript(items, parent) {
   const turnMetadata = new Map(), seenWork = new Set(), pendingReplies = new Set(), responses = new Set();
   for (const item of items) {
@@ -717,6 +735,7 @@ function renderTranscript(items, parent) {
     const metadata = turnMetadata.get(item.turnId) ?? {};
     if (item.turnStatus) metadata.turnStatus = item.turnStatus;
     if (Number.isFinite(item.turnDurationMs)) metadata.turnDurationMs = item.turnDurationMs;
+    metadata.lastItem = item;
     turnMetadata.set(item.turnId, metadata);
     if (item.role === 'user' && (seenWork.has(item.turnId) || item.presentation?.kind === 'question_reply'
         || ['chatgpt', 'cross_chat'].includes(item.source?.kind))) pendingReplies.add(item.turnId);
@@ -739,7 +758,19 @@ function renderTranscript(items, parent) {
   for (let index = 0; index < items.length;) {
     const first = items[index];
     previousDay = appendDaySeparator(first, parent, previousDay);
-    if (!foldable(first)) { renderMessage(first, parent); index++; continue; }
+    if (!foldable(first)) {
+      renderMessage(first, parent);
+      const metadata = turnMetadata.get(first.turnId);
+      if (metadata?.lastItem === first && metadata.turnStatus !== 'running' && !groups.has(first.turnId)) {
+        const label = finishedTurnLabel(metadata);
+        if (label) {
+          const elapsed = document.createElement('div'); elapsed.className = 'turn-duration';
+          elapsed.textContent = label; parent.append(elapsed);
+        }
+      }
+      index++;
+      continue;
+    }
     const group = groups.get(first.turnId), key = first.turnId;
     const segment = [];
     while (index < items.length && items[index].turnId === key && foldable(items[index])) segment.push(items[index++]);
@@ -751,12 +782,7 @@ function renderTranscript(items, parent) {
       group.expanded = workFolds.has(key) ? workFolds.get(key) : running;
       const section = document.createElement('section'); section.className = 'work-group'; section.dataset.running = String(running);
       const toggle = document.createElement('button'); toggle.type = 'button'; toggle.className = 'work-summary'; group.toggle = toggle;
-      const duration = Number.isFinite(metadata.turnDurationMs) && metadata.turnDurationMs >= 0 ? metadata.turnDurationMs : undefined;
-      const seconds = duration === undefined ? null : Math.floor(duration / 1000);
-      const time = seconds === null ? '' : seconds >= 60 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${seconds}s`;
-      toggle.textContent = running ? '活动' : time ? `用时 ${time}` : '执行过程';
-      if (!running && metadata.turnStatus === 'failed') toggle.textContent += ' · 失败';
-      else if (!running && metadata.turnStatus === 'interrupted') toggle.textContent += ' · 已中断';
+      toggle.textContent = running ? '活动' : finishedTurnLabel(metadata, '执行过程');
       const chevron = document.createElement('span'); chevron.className = 'work-chevron'; chevron.textContent = '›'; chevron.setAttribute('aria-hidden', 'true'); toggle.append(chevron);
       group.draw = () => {
         toggle.setAttribute('aria-expanded', String(!!group.expanded));
@@ -792,7 +818,11 @@ function renderSnapshot(payload) {
   }
   desktopBridge = bridge;
   desktopUploads = acceptsUploads;
-  contentCapabilities = Array.isArray(payload.capabilities) ? payload.capabilities.filter(c => ['file-original', 'activity-details'].includes(c)) : [];
+  // The host plugin names its product; older hosts only flag Claude Code.
+  const reportedHost = typeof payload.host?.name === 'string' && payload.host.name.trim() && [...payload.host.name].length <= 60 ? payload.host.name : '';
+  hostAgentName = reportedHost || (payload.hostAgent === 'claude-code' ? 'Claude Code' : 'Codex');
+  proposalLabels.queued = `已提交到 ${hostAgentName} 队列`;
+  contentCapabilities = Array.isArray(payload.capabilities) ? payload.capabilities.filter(c => ['file-original', 'activity-details', 'transfer-ack', 'ack-lane'].includes(c)) : [];
   const nearBottom = nearConversationBottom();
   const previousScrollTop = ui.conversation.scrollTop;
   const firstSnapshot = !receivedSnapshot;
@@ -809,9 +839,19 @@ function renderSnapshot(payload) {
   const content = document.createDocumentFragment();
   renderTranscript(items, content);
   ui.messages.replaceChildren(content);
+  snapshotNodes = [...ui.messages.children];
+  const users = allItems.filter(item => item.role === 'user');
+  knownUserIds = new Set(users.map(item => item.id));
+  // A private receipt can arrive after its visible row. Keep row identities,
+  // and only the outstanding text needed for hosts without per-item receipts.
+  const pendingTexts = new Set(desktopBridge ? pendingSends().map(([, p]) => p.plain.trim()) : []);
+  desktopReceiptRows = desktopBridge ? users.filter(item => item.author?.kind === 'guest' && item.author.id)
+    .map(({ id, text, author }) => ({ id, text: pendingTexts.has(text.trim()) ? text : '', author })) : [];
+  markDelivered(desktopBridge ? desktopReceiptRows : users);
+  renderPendingSends();
   for (const fit of fitMessageFolds) fit();
   images?.mounted();
-  ui['empty-state'].hidden = items.length > 0;
+  ui['empty-state'].hidden = items.length > 0 || pendingSends().length > 0;
   emptyState('已加入，等待第一条消息', '分享者的对话内容会同步到这里。你也可以先提交一条建议。');
   ui['thread-title'].textContent = typeof payload.title === 'string' && payload.title.trim()
     ? payload.title.slice(0, 240) : '共享会话';
@@ -819,7 +859,11 @@ function renderSnapshot(payload) {
   hasImportableContent = items.some(item => item.role !== 'activity' && (item.text.trim()
     || item.files?.some(hasRoomAttachment) || item.images?.some(hasRoomAttachment)));
   truncatedImport = payload.historyTruncated === true || payload.historyDetailsOmitted === true || allItems.length > items.length;
-  ui['history-note'].hidden = allItems.length <= 500 && payload.historyTruncated !== true && payload.historyDetailsOmitted !== true;
+  const partialHistory = allItems.length > 500 || payload.historyTruncated === true || payload.historyDetailsOmitted === true;
+  ui['history-note'].hidden = !partialHistory;
+  ui['history-status'].hidden = !partialHistory;
+  ui['history-status'].textContent = !partialHistory ? '' : payload.historyDetailsOmitted === true
+    ? '当前只显示部分共享历史，部分执行细节已省略。' : '当前只显示部分共享历史。';
   const historyNote = allItems.length > 500
     ? '当前展示最近 500 条文字消息，较早内容未包含在此视图中。'
     : Number.isSafeInteger(payload.omittedActivities) && payload.omittedActivities > 0
@@ -829,10 +873,15 @@ function renderSnapshot(payload) {
     ? `为读取对话，部分执行细节已省略；当前视图可能不含全部历史。${allItems.length > 500 || payload.omittedActivities > 0 ? historyNote : ''}` : historyNote;
   receivedSnapshot = true;
   hostOnline = payload.status !== 'offline';
-  ui['agent-status'].hidden = false;
+  const agentStatus = ui['agent-status'];
+  agentStatus.hidden = false;
   const running = payload.status === 'running';
-  ui['agent-status'].textContent = hostOnline ? (running ? 'Agent 执行中' : 'Agent 空闲') : '分享者离线';
-  ui['agent-status'].dataset.running = String(running && hostOnline);
+  const approvalPending = hostOnline && payload.approvalPending === true;
+  let statusLabel = hostOnline ? (running ? 'Agent 执行中' : 'Agent 空闲') : '分享者离线';
+  if (approvalPending) statusLabel = `${hostAgentName} 等待工具审批`;
+  if (agentStatus.textContent !== statusLabel) agentStatus.textContent = statusLabel;
+  agentStatus.dataset.running = String(running && hostOnline);
+  agentStatus.dataset.approvalPending = String(approvalPending);
   if (hostOnline) {
     setStatus('已连接', 'connected');
     notice('');
@@ -862,6 +911,69 @@ const proposalLabels = {
   failed: '提交失败',
   unknown: '结果待确认',
 };
+
+const deliveryLabels = {
+  pending: '已发出 · 等待分享者确认',
+  processing: '已发出 · 正在交给 Agent',
+  queued: '已发出 · 排队中，Agent 接收后会出现在对话里',
+  accepted: '已发出 · Agent 已接收，马上会出现在对话里',
+  unknown: '已发出 · 结果待确认，请分享者核对',
+  rejected: '未送达 · 分享者未接受',
+  failed: '未送达 · 提交失败',
+};
+const pendingSends = () => [...proposals.entries()].filter(([, p]) => !p.delivered && p.plain && Object.hasOwn(deliveryLabels, p.status));
+
+// In a Desktop room the same text can enter through the owner while a visitor
+// message is queued. Only the visitor's attributed items clear that receipt.
+function markDelivered(users) {
+  const claimed = new Set([...proposals.values()].map(p => p.itemId).filter(Boolean));
+  const open = [...proposals.values()].filter(p => !p.delivered && p.plain && !['rejected', 'failed'].includes(p.status));
+  const claim = (p, test, exactReceipt = false) => {
+    const item = users.find(item => !claimed.has(item.id) && (exactReceipt || !p.baseline?.has(item.id)) && test(item));
+    if (item) { claimed.add(item.id); p.delivered = true; p.itemId = item.id; }
+  };
+  const own = (p, item) => {
+    if (item.author?.kind !== 'guest') return false;
+    if (p.authorId) return item.author.id === p.authorId;
+    if (desktopBridge) return false;
+    const name = p.authorName ?? displayName;
+    return Boolean(name) && item.author.name === name;
+  };
+  for (const p of open) {
+    if (desktopBridge && Object.hasOwn(p, 'confirmedItemId')) {
+      if (p.confirmedItemId) claim(p, item => item.id === p.confirmedItemId && own(p, item), true);
+    } else {
+      claim(p, item => item.text.trim() === p.plain.trim() && (!desktopBridge || own(p, item)));
+    }
+  }
+  if (!desktopBridge) for (const p of open) if (!p.delivered) claim(p, item => own(p, item));
+}
+
+function renderPendingSends() {
+  // A Desktop queue receipt hands conversation rendering over to the host.
+  // Some hosts omit native input IDs on readback, so that receipt may never
+  // bind to a formal row. Keep its text/status in submission history rather
+  // than leaving a second copy of the message below the host's response.
+  // This is a display decision, not evidence of delivery or authorship.
+  const placeholders = pendingSends().filter(([, p]) => !desktopBridge || !['queued', 'accepted'].includes(p.status)).map(([id, p]) => {
+    const failed = ['rejected', 'failed'].includes(p.status);
+    const article = document.createElement('article');
+    article.className = `message message-user message-guest message-pending${failed ? ' message-pending-failed' : ''}`;
+    article.dataset.pendingSend = id;
+    const label = document.createElement('div'); label.className = 'message-author';
+    label.textContent = `${displayName || '我'} · 协作者`;
+    const text = document.createElement('div'); text.className = 'message-text';
+    const body = document.createElement('div'); body.className = 'message-body message-pending-body'; body.textContent = p.plain;
+    text.append(body);
+    const delivery = document.createElement('div'); delivery.className = 'message-delivery';
+    delivery.dataset.status = p.status; delivery.setAttribute('role', 'status');
+    delivery.textContent = deliveryLabels[p.status].replace('Agent', hostAgentName);
+    article.append(label, text, delivery);
+    return article;
+  });
+  ui.messages.replaceChildren(...snapshotNodes, ...placeholders);
+  if (placeholders.length) ui['empty-state'].hidden = true;
+}
 
 function renderProposals() {
   ui['proposals-panel'].hidden = proposals.size === 0;
@@ -991,6 +1103,8 @@ function handleMessage(message) {
       setStatus('分享者离线', 'warning');
       notice('分享者当前离线，协作已暂停。建议不会在离线时发送或自动重发。', 'warning');
       ui['agent-status'].textContent = '分享者离线';
+      ui['agent-status'].dataset.running = 'false';
+      ui['agent-status'].dataset.approvalPending = 'false';
       ui['agent-status'].hidden = !admitted;
       ui['sync-label'].textContent = receivedSnapshot ? '已暂停 · 显示上次同步内容' : '等待分享者上线';
       markPendingUnknown();
@@ -1078,18 +1192,29 @@ function handleMessage(message) {
           if (typeof payload.requestId !== 'string' || !/^[0-9a-f-]{36}$/i.test(payload.requestId)
             || !['pending', 'processing'].includes(payload.status) || typeof payload.text !== 'string'
             || payload.text.length > 10000 || proposals.size >= 200) return;
-          proposals.set(payload.requestId, { text: payload.text });
+          proposals.set(payload.requestId, { text: payload.text, plain: payload.text, baseline: new Set(knownUserIds) });
         }
         const proposal = proposals.get(payload.requestId);
         proposal.status = payload.status;
         if (typeof payload.authorName === 'string' && payload.authorName.trim() && [...payload.authorName].length <= 40) {
           proposal.authorName = payload.authorName;
         }
+        if (typeof payload.authorId === 'string' && /^[0-9a-f-]{36}$/i.test(payload.authorId)) proposal.authorId = payload.authorId;
+        if (Object.hasOwn(payload, 'confirmedItemId')) {
+          const id = payload.confirmedItemId;
+          proposal.confirmedItemId = typeof id === 'string' && id.length > 0 && id.length <= 256 ? id : null;
+          if (proposal.itemId && proposal.itemId !== proposal.confirmedItemId) {
+            proposal.delivered = false;
+            delete proposal.itemId;
+          }
+        }
+        if (desktopBridge && proposal.authorId && desktopReceiptRows.length) markDelivered(desktopReceiptRows);
         proposal.message = typeof payload.message === 'string' ? payload.message.slice(0, 500) : '';
         const receipt = payload.status === 'queued' && proposal.authorName
           ? `${proposal.authorName} · ${proposalLabels.queued}` : proposalLabels[payload.status];
         proposalFeedback(proposal.message || receipt, ['failed', 'rejected', 'unknown'].includes(payload.status));
         renderProposals();
+        renderPendingSends();
       }
       break;
     }
@@ -1358,10 +1483,13 @@ ui['proposal-form'].addEventListener('submit', (event) => {
     proposalFeedback('尚未发送，草稿已保留。请恢复连接后再试。', true);
     return;
   }
-  proposals.set(id, { text: [text, ...attachmentNames.map(name => `📎 ${name}`)].filter(Boolean).join('\n'), status: requireApproval ? 'pending' : 'processing', message: '' });
+  proposals.set(id, { text: [text, ...attachmentNames.map(name => `📎 ${name}`)].filter(Boolean).join('\n'), status: requireApproval ? 'pending' : 'processing', message: '',
+    plain: text, baseline: new Set(knownUserIds) });
   for (const item of selectedUploads) disposeUploadPreview(item);
   selectedUploads.length = 0; renderUploads();
   renderProposals();
+  renderPendingSends();
+  viewLatestReply();
   ui['proposal-text'].value = '';
   saveDraft();
   ui['character-count'].textContent = '0 / 8,000';

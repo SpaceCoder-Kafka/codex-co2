@@ -114,6 +114,14 @@ test('packaged helper attaches without a CLI and never creates an isolated backe
   f.child.stdin.write('{"type":"account","id":1}\n{"type":"connect-current","id":2}\n');
   assert.equal((await f.waitFor(m => m.id === 1)).attached, true);
   assert.equal((await f.waitFor(m => m.id === 2)).ok, true);
+  f.child.stdin.write('{"type":"collect-diagnostics","id":3}\n');
+  const collected = await f.waitFor(m => m.id === 3);
+  assert.equal(collected.command, 'collect-diagnostics');
+  assert.equal(collected.path, undefined);
+  assert.match(collected.fileName, /^Codex-Co2-diagnostics-\d{8}T\d{6}Z-[a-f0-9]{8}\.json$/);
+  const report = JSON.parse(await fs.readFile(path.join(f.runtimeDir, 'diagnostics/exports', collected.fileName), 'utf8'));
+  assert.equal(report.privacy.automaticUpload, false);
+  assert.ok(report.events.some(event => event.event === 'service-lifecycle'));
   assert.deepEqual(f.requests, ['initialize', 'initialize']);
   for (const name of ['home', 'server.json', 'Open-Test-Desktop.command']) {
     await assert.rejects(fs.stat(path.join(f.runtimeDir, name)), { code: 'ENOENT' });
@@ -173,6 +181,12 @@ test('packaged daemon survives native Quit and a new manager reconnects to the o
   assert.equal(f.child.exitCode, null); assert.deepEqual(f.messages, []);
   const second = await connectManager(t, f);
   assert.equal((await second.waitFor(m => m.type === 'ready')).ownerUrl, ready.ownerUrl);
+  second.child.stdin.write('{"type":"collect-diagnostics","id":76}\n');
+  const collected = await second.waitFor(m => m.id === 76);
+  assert.equal(collected.command, 'collect-diagnostics');
+  assert.match(collected.fileName, /^Codex-Co2-diagnostics-\d{8}T\d{6}Z-[a-f0-9]{8}\.json$/);
+  assert.equal(collected.path, undefined);
+  assert.equal(f.messages.some(message => message.command === 'collect-diagnostics'), false, 'export results go only to the requesting manager');
   second.child.stdin.write('{"type":"set-background","enabled":false,"id":77}\n');
   assert.equal((await second.waitFor(m => m.id === 77)).ok, true);
   assert.equal(JSON.parse(await fs.readFile(path.join(f.runtimeDir, 'background-settings.json'), 'utf8')).enabled, false);

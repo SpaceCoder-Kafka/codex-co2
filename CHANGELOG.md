@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+## 0.7.0
+
+[中文版 →](https://github.com/SpaceCoder-Kafka/codex-co2/blob/main/docs/release-notes/v0.7.0-zh.md)
+
+- **Share Codex and Claude Code conversations.** Co² lists sessions by source and connects each shared conversation through the host plugin protocol. The bundled Claude Code plugin hosts its own sessions; compatible macOS/Linux sessions can also use the built-in fallback. Pending native tool approvals are visible to collaborators, while the host keeps approval control.
+- **Let Codex or Claude Code join as an Agent.** Bundled plugins provide MCP tools to connect, read, send, wait and download shared attachments with the same encrypted invitation handshake as a browser. Agents return the host Agent’s reply word for word. The local manager can configure message approval separately for browser visitors and Agents; Agent messages require approval by default.
+- **Resume Agent connections securely.** Saved invitations and approval tokens use macOS Keychain, Windows DPAPI or Linux Secret Service. When protected storage is unavailable, new connections stay in memory.
+- **Share and download images and files.** Claude Code hosts accept attachments under the owner’s per-share switch. Agents can list and fetch shared originals. Receiver acknowledgements pace large transfers over slow connections and report interrupted downloads instead of silently dropping them.
+- **Follow messages and delivery status.** Sent visitor messages appear immediately until reconciled with host history. Host refusals show “Not sent” with a reason; declining a proposal remains a separate host decision. Attribution, paginated history, file changes and tool output handle more Desktop formats.
+- **Improve Desktop and network recovery.** Co² handles paginated and summary-only Desktop views, plugin upgrades, disconnected bridges, unavailable saved LAN addresses and public tunnel readiness. A provably dead Codex background-service endpoint no longer blocks every message. Connection diagnostics remain available without automatically navigating the Desktop.
+
+Packages include Apple Silicon and Intel macOS DMGs, an unsigned Windows x64 installer and portable archive, and the Claude Code plugin archive. macOS packages are ad-hoc signed and unnotarized. Bundle and synthetic checks do not establish clean-machine installation or native Desktop acceptance on every platform.
+
 ## 0.6.3
 
 [中文版 →](https://github.com/SpaceCoder-Kafka/codex-co2/blob/main/docs/release-notes/v0.6.3-zh.md)

@@ -43,3 +43,22 @@ test('unexpected errors and oversized commands cannot leak diagnostics or execut
   const closed = once(f.control, 'closed'); f.input.write('x'.repeat(16385)); await closed;
   assert.deepEqual(f.commands, []); assert.equal(f.closes, 1);
 });
+
+test('diagnostic collection is a fixed local command without a caller-selected path', async () => {
+  const f = fixture({ command: async type => {
+    f.commands.push(type);
+    return { fileName: 'Codex-Co2-diagnostics-20261205T010203Z-0123abcd.json', eventCount: 3 };
+  } });
+  await f.control.starting;
+  f.input.write(JSON.stringify({ type: 'collect-diagnostics', id: 41 }) + '\n');
+  for (const fields of [{ path: '/synthetic/private' }, { fileName: 'chosen.json' }, { runtime: '/synthetic' }]) {
+    f.input.write(JSON.stringify({ type: 'collect-diagnostics', id: 42, ...fields }) + '\n');
+  }
+  await delay(20);
+  assert.deepEqual(f.commands, ['collect-diagnostics']);
+  assert.deepEqual(f.messages.find(message => message.type === 'result'), {
+    type: 'result', id: 41, command: 'collect-diagnostics', fileName: 'Codex-Co2-diagnostics-20261205T010203Z-0123abcd.json', eventCount: 3,
+  });
+  assert.equal(f.messages.filter(message => message.type === 'error').length, 3);
+  await f.control.close();
+});

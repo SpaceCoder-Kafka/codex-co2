@@ -28,3 +28,9 @@ test('all marked static management labels and dynamic translation literals have 
   const languageSelect = html.match(/<select id="language"[^>]*>(.*?)<\/select>/s)[1];
   assert.equal((languageSelect.match(/<option value=/g) || []).length, 3);
 });
+
+test('the shared catalog and thread list have source-neutral accessible names', () => {
+  const html = fs.readFileSync(new URL('../owner/index.html', import.meta.url), 'utf8');
+  assert.match(html, /<section class="catalog" aria-label="会话列表" data-i18n-aria-label="会话列表">/);
+  assert.match(html, /<div id="threads"[^>]+aria-label="会话" data-i18n-aria-label="会话"/);
+});

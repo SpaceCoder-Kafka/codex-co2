@@ -1,0 +1,12 @@
+{
+  "name": "codex-co2",
+  "interface": { "displayName": "Codex Co²" },
+  "plugins": [
+    {
+      "name": "co2-agent",
+      "source": { "source": "local", "path": "./plugins/codex-agent" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Developer Tools"
+    }
+  ]
+}

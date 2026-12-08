@@ -4,7 +4,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import net from 'node:net';
+import { spawn } from 'node:child_process';
 import { PassThrough, Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createDesktopQueue } from '../lib/desktop-queue.mjs';
@@ -190,6 +192,50 @@ test('a daemon endpoint prevents spawning; an endpoint appearing during initiali
   g.children[0].reply({ id: 1, result: { userAgent: 'Synthetic' } });
   await assert.rejects(pending, e => e.code === 'DESKTOP_QUEUE_DAEMON_UNSUPPORTED');
   assert.ok(!g.children[0].requests.some(r => r.method === 'thread/queue/add'));
+});
+
+// Keep socket paths short: sockaddr_un is about 104 bytes on macOS.
+async function shortSocketPath(t) {
+  const dir = await fs.mkdtemp(path.join('/tmp', 'co2-d-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  return path.join(dir, 's');
+}
+async function linkDaemon(f, target) {
+  await fs.mkdir(path.dirname(f.daemon), { recursive: true }); await fs.symlink(target, f.daemon);
+}
+
+test('a leftover daemon link whose target is gone does not block submission', { skip: process.platform === 'win32' }, async t => {
+  const f = await fixture(t);
+  // Codex links the control endpoint into /tmp, which macOS clears on reboot.
+  await linkDaemon(f, path.join(await shortSocketPath(t), 'gone'));
+  assert.equal((await f.queue.submit(submission())).id, queueId);
+  assert.equal(f.calls.length, 1);
+});
+
+test('a daemon socket nobody listens on does not block submission', { skip: process.platform === 'win32' }, async t => {
+  const f = await fixture(t), socketPath = await shortSocketPath(t);
+  // A killed listener leaves its socket file behind; a clean close would remove it.
+  const child = spawn(process.execPath, ['-e', 'require("net").createServer().listen(process.argv[1], () => console.log("ready"))', socketPath],
+    { stdio: ['ignore', 'pipe', 'ignore'] });
+  await once(child.stdout, 'data');
+  child.kill('SIGKILL'); await once(child, 'exit');
+  assert.ok((await fs.lstat(socketPath)).isSocket());
+  await linkDaemon(f, socketPath);
+  assert.equal((await f.queue.submit(submission())).id, queueId);
+});
+
+test('a listening daemon behind the control link still blocks submission', { skip: process.platform === 'win32' }, async t => {
+  const f = await fixture(t), socketPath = await shortSocketPath(t);
+  const server = net.createServer(socket => socket.destroy());
+  await new Promise(resolve => server.listen(socketPath, resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await linkDaemon(f, socketPath);
+  await assert.rejects(f.queue.submit(submission()), e => e.code === 'DESKTOP_QUEUE_DAEMON_UNSUPPORTED' && e.outcome === 'notSubmitted');
+  assert.equal(f.calls.length, 0);
+  // A link to something that is not a socket is not proof of a dead daemon either.
+  await fs.rm(f.daemon); await linkDaemon(f, f.root);
+  await assert.rejects(f.queue.submit(submission({ clientUserMessageId: secondClientId })), e => e.code === 'DESKTOP_QUEUE_DAEMON_UNSUPPORTED');
+  assert.equal(f.calls.length, 0);
 });
 
 test('unconfirmed writes stay unknown and are never submitted again', async t => {

@@ -5,6 +5,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
 import { startOwner, secret } from '../lib/host.mjs';
+import { startRelay } from '../lib/relay.mjs';
+import { createLoopbackConnection } from '../lib/host-loopback.mjs';
+import { withHostProviders } from '../lib/host-sources.mjs';
+import { CODEX_CAPABILITIES, CODEX_PROVIDER } from '../lib/codex-provider.mjs';
 const until = async fn => { for (let i = 0; i < 300; i++) { if (fn()) return; await delay(10); } throw new Error('owner timeout'); };
 
 test('language resources are fixed local assets and never initialize a backend or public access', async t => {
@@ -120,7 +124,8 @@ test('catalog selection precedes public resources; revoke while opening a chat p
   await until(() => messages.some(m => m.message?.includes('取消')));
   assert.equal(starts, 0); assert.equal(owner.rooms.size, 0);
   assert.equal(selections.at(-1).id, 'selected');
-  assert.equal(selections.at(-1).options.activate, true);
+  assert.equal(selections.at(-1).options.activate, false);
+  assert.equal(selections.at(-1).options.loadIfNeeded, true);
   assert.equal(selections.at(-1).options.canContinue(), false);
 });
 
@@ -140,7 +145,181 @@ test('owner lookup failure preserves its actionable message and structural diagn
   ws.send(JSON.stringify({ type: 'share', threadId: 'selected', ownerName: 'A' }));
   await until(() => messages.some(m => m.type === 'error'));
   assert.equal(messages.find(m => m.type === 'error').message, message);
-  assert.deepEqual(diagnostics, [{ event: 'desktop-ipc-failure', operation: 'share', code: 'DESKTOP_NO_OWNER', method: 'thread-owner-discovery', phase: 'routing', elapsedMs: 10020 }]);
+  assert.deepEqual(diagnostics, [
+    { event: 'share-lifecycle', operation: 'share', phase: 'starting' },
+    { event: 'share-lifecycle', operation: 'share', phase: 'failed' },
+    { event: 'desktop-ipc-failure', operation: 'share', code: 'DESKTOP_NO_OWNER', method: 'thread-owner-discovery', phase: 'routing', elapsedMs: 10020 },
+  ]);
   assert.equal(starts, 0); assert.equal(owner.rooms.size, 0);
   assert.ok(!JSON.stringify({ messages, diagnostics }).includes('never-log-this'));
+});
+
+const providerThreadId = '019b0000-0000-7000-8000-000000000049';
+
+async function providerManager(t, { beforeOpen, beforeClose, beforeRelay } = {}) {
+  const events = [], live = new Set(), saved = new Map();
+  const connection = createLoopbackConnection({ provider: CODEX_PROVIDER, capabilities: CODEX_CAPABILITIES,
+    handlers: {
+      async openSession(id, { focus, loadIfNeeded }) {
+        assert.equal(focus, false, 'sharing must never request foreground navigation');
+        events.push(loadIfNeeded ? 'open:load-if-needed' : 'open:quiet');
+        await beforeOpen?.();
+        live.add(id);
+        return { title: 'Selected Codex test session' };
+      },
+      async closeSession(id) {
+        events.push('close');
+        await beforeClose?.();
+        live.delete(id);
+      },
+      readSession(id) {
+        assert.ok(live.has(id), 'the room must own an open provider session');
+        return { title: 'Selected Codex test session', status: 'idle', turns: [] };
+      },
+    } });
+  const base = withHostProviders({}, { providers: () => [connection] });
+  const registrationSecret = secret();
+  const relay = await startRelay({ registrationSecret });
+  const owner = await startOwner({ registrationSecret, selectThread: base.selectThread,
+    ownerDir: new URL('../owner', import.meta.url).pathname,
+    history: { list: () => [...saved.values()], remember: entry => saved.set(entry.threadId, entry), flush: async () => {} },
+    ensureRelay: async () => {
+      events.push('relay');
+      await beforeRelay?.();
+      return relay.url;
+    },
+  });
+  const ws = new WebSocket(owner.baseUrl.replace('http:', 'ws:') + '/owner', { origin: owner.baseUrl });
+  const received = [];
+  t.after(async () => { ws.terminate(); await owner.close(); connection.close(); await relay.close(); });
+  ws.on('message', bytes => received.push(JSON.parse(bytes)));
+  await once(ws, 'open');
+  const send = message => ws.send(JSON.stringify(message));
+  send({ type: 'auth', token: new URLSearchParams(new URL(owner.url).hash.slice(1)).get('owner') });
+  await until(() => received.some(message => message.type === 'state'));
+  const share = (type = 'share') => send({ type, threadId: providerThreadId, ownerName: 'Owner' });
+  let consumed = 0;
+  const result = async () => {
+    const lookup = () => received.slice(consumed).find(message => ['share-result', 'error'].includes(message.type));
+    await until(lookup);
+    const message = lookup();
+    consumed = received.indexOf(message) + 1;
+    return message;
+  };
+  return { connection, events, live, owner, share, result };
+}
+
+test('a provider catalog rejection happens before the relay and removes its failed-open listeners', async t => {
+  const failure = '会话已归档或不在当前 Codex 索引中，请刷新列表';
+  const control = await providerManager(t, { beforeOpen: () => { throw new Error(failure); } });
+  const listeners = () => ['notification', 'closed'].map(name => control.connection.listenerCount(name));
+  const before = listeners();
+  control.share();
+  assert.equal((await control.result()).message, failure);
+  assert.deepEqual(control.events, ['open:load-if-needed']);
+  assert.deepEqual(listeners(), before);
+  assert.equal(control.live.size, 0);
+  assert.equal(control.owner.rooms.size, 0);
+});
+
+test('an abandoned provider open and a failed relay release only the unused session before retry', async t => {
+  const opening = Promise.withResolvers();
+  let delayOpen = true, failRelay = false;
+  const control = await providerManager(t, {
+    beforeOpen: () => delayOpen ? opening.promise : undefined,
+    beforeRelay: () => { if (failRelay) throw new Error('Synthetic relay startup failure'); },
+  });
+  t.after(() => opening.resolve());
+  control.share();
+  await until(() => control.events.includes('open:load-if-needed'));
+  control.owner.revokeAll(); opening.resolve();
+  assert.match((await control.result()).message, /取消/);
+  assert.deepEqual(control.events, ['open:load-if-needed', 'close']);
+  assert.equal(control.live.size, 0);
+  delayOpen = false; failRelay = true;
+  control.share();
+  assert.equal((await control.result()).message, 'Synthetic relay startup failure');
+  assert.deepEqual(control.events, ['open:load-if-needed', 'close', 'open:load-if-needed', 'relay', 'close']);
+  assert.equal(control.live.size, 0);
+  assert.equal(control.owner.rooms.size, 0);
+  failRelay = false;
+  control.share();
+  const { roomId } = await control.result();
+  assert.ok(control.owner.rooms.get(roomId));
+  assert.deepEqual(control.events.slice(-2), ['open:load-if-needed', 'relay']);
+  assert.deepEqual([...control.live], [providerThreadId]);
+});
+
+test('a provider re-share waits for the previous session close and opens without focus', async t => {
+  const closing = Promise.withResolvers();
+  let delayClose = true;
+  const control = await providerManager(t, { beforeClose: () => delayClose ? closing.promise : undefined });
+  t.after(() => closing.resolve());
+  control.share();
+  const { roomId } = await control.result();
+  const room = control.owner.rooms.get(roomId);
+  assert.ok(room);
+  room.state = 'offline';
+  const before = [...control.events];
+  control.share('reshare');
+  await until(() => control.events.includes('close'));
+  assert.deepEqual(control.events, [...before, 'close']);
+  control.share('reshare');
+  assert.match((await control.result()).message, /等待/);
+  delayClose = false; closing.resolve();
+  const restored = await control.result();
+  assert.notEqual(restored.roomId, roomId);
+  assert.ok(control.owner.rooms.get(restored.roomId));
+  assert.deepEqual(control.events, ['open:load-if-needed', 'relay', 'close', 'open:quiet', 'relay']);
+  assert.deepEqual([...control.live], [providerThreadId]);
+});
+
+test('diagnostic collection requires local manager authentication and returns no runtime paths', async t => {
+  let collections = 0;
+  const diagnostics = [];
+  const fileName = 'Codex-Co2-diagnostics-20261205T010203Z-1234abcd.json';
+  const owner = await startOwner({ ownerDir: new URL('../owner', import.meta.url).pathname, registrationSecret: secret(),
+    onDiagnostic: event => diagnostics.push(event), collectDiagnostics: async () => {
+      collections++;
+      if (collections === 2) throw new Error('/synthetic/private/location secret');
+      return { fileName, eventCount: 3, revealed: true, path: '/synthetic/private/export.json' };
+    } });
+  t.after(() => owner.close());
+  const denied = new WebSocket(owner.baseUrl.replace('http:', 'ws:') + '/owner', { origin: owner.baseUrl });
+  await once(denied, 'open');
+  const deniedClose = once(denied, 'close'); denied.send(JSON.stringify({ type: 'collect-diagnostics', requestId: 1 }));
+  assert.equal((await deniedClose)[0], 1008); assert.equal(collections, 0);
+  const ws = new WebSocket(owner.baseUrl.replace('http:', 'ws:') + '/owner', { origin: owner.baseUrl });
+  t.after(() => ws.terminate()); const messages = []; ws.on('message', bytes => messages.push(JSON.parse(bytes)));
+  await once(ws, 'open');
+  ws.send(JSON.stringify({ type: 'auth', token: new URLSearchParams(new URL(owner.url).hash.slice(1)).get('owner') }));
+  await until(() => messages.some(m => m.type === 'state'));
+  ws.send(JSON.stringify({ type: 'collect-diagnostics', requestId: 1, path: '/cannot-select-a-path' }));
+  await until(() => messages.some(m => m.type === 'error')); assert.equal(collections, 0);
+  ws.send(JSON.stringify({ type: 'collect-diagnostics', requestId: 2 }));
+  await until(() => messages.some(m => m.type === 'diagnostics-result'));
+  assert.deepEqual(messages.find(m => m.type === 'diagnostics-result'), { type: 'diagnostics-result', requestId: 2, fileName, eventCount: 3, revealed: true });
+  ws.send(JSON.stringify({ type: 'collect-diagnostics', requestId: 3 }));
+  await until(() => messages.some(m => m.type === 'error' && m.requestId === 3));
+  assert.equal(diagnostics.at(-1).code, 'DIAGNOSTICS_EXPORT_FAILED');
+  assert.doesNotMatch(JSON.stringify({ messages, diagnostics }), /synthetic\/private|cannot-select-a-path|secret/);
+});
+
+test('bridge upgrade errors preserve their specific code for the authenticated manager and diagnostics', async t => {
+  const diagnostics = [];
+  const owner = await startOwner({ ownerDir: new URL('../owner', import.meta.url).pathname, registrationSecret: secret(),
+    onDiagnostic: event => diagnostics.push(event), reconnectDesktop: async () => {
+      throw Object.assign(new Error('桥接插件更新未完成，请重试。'), { code: 'DESKTOP_BRIDGE_UPDATE_FAILED', privateText: 'NEVER_LOG_UPGRADE_DETAILS' });
+    } });
+  t.after(() => owner.close());
+  const ws = new WebSocket(owner.baseUrl.replace('http:', 'ws:') + '/owner', { origin: owner.baseUrl });
+  t.after(() => ws.terminate()); const messages = []; ws.on('message', bytes => messages.push(JSON.parse(bytes)));
+  await once(ws, 'open');
+  ws.send(JSON.stringify({ type: 'auth', token: new URLSearchParams(new URL(owner.url).hash.slice(1)).get('owner') }));
+  await until(() => messages.some(m => m.type === 'state'));
+  ws.send(JSON.stringify({ type: 'reconnect-desktop' }));
+  await until(() => messages.some(m => m.type === 'error'));
+  assert.equal(messages.find(m => m.type === 'error').code, 'DESKTOP_BRIDGE_UPDATE_FAILED');
+  assert.deepEqual(diagnostics, [{ event: 'operation-failure', operation: 'reconnect-desktop', code: 'DESKTOP_BRIDGE_UPDATE_FAILED' }]);
+  assert.doesNotMatch(JSON.stringify({ messages, diagnostics }), /NEVER_LOG_UPGRADE_DETAILS/);
 });

@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { publicSource } from './public-source.mjs';
+import { publicSource, verifyBundledClaudePlugin } from './public-source.mjs';
 import { readWebAssets } from '../lib/web-assets.mjs';
 import { CLOUDFLARED_MACOS, validateCloudflaredMacOSProvenance } from './cloudflared-macos.mjs';
 import { validateNodeMacOSDerivation, probeNodeMacOS, macOSExecutionMode, nativeMacOSArchitecture, runtimeVersionMacOS } from './node-macos.mjs';
@@ -80,6 +80,7 @@ if (current) {
   if (!/^[a-f0-9]{64}$/.test(manifest.source?.files?.['package-lock.json'] ?? '')) throw new Error('Missing runtime dependency lock provenance');
   await assertProductionDependencies({ nodeModules: path.join(resources, 'service/node_modules'), receipt: manifest.productionDependencies, expectedLockSHA256: manifest.source.files['package-lock.json'] });
 }
+verifyBundledClaudePlugin(manifest.source.files, manifest.files, 'service/');
 if (manifest.launchAgents || manifest.source.files['macos/BackgroundService.swift']) {
   const name = 'local.codexco2.sharing.plist';
   const directory = path.join(app, 'Contents/Library/LaunchAgents');
@@ -108,7 +109,7 @@ if (Object.hasOwn(manifest.source.files, 'lib/web-assets.mjs')) {
   }
   generatedWebFiles.add('service/public/vendor/asset-manifest.json');
 }
-for (const relative of files.filter(name => /^service\/(lib|owner|public)\//.test(name))) {
+for (const relative of files.filter(name => /^service\/(lib|owner|public|plugins|\.claude-plugin)\//.test(name))) {
   const sourceName = relative === 'service/owner/app-icon.png' ? 'macos/AppIcon.png' : relative.slice('service/'.length);
   if (Object.hasOwn(manifest.source.files, sourceName)
       ? manifest.source.files[sourceName] !== manifest.files[relative] : !generatedWebFiles.has(relative)) throw new Error(`Unreviewed service source: ${relative}`);

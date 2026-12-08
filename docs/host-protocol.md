@@ -1,0 +1,150 @@
+# Co² 主机协议（co2-host/1）
+
+Co² 核心不直接对接任何 Agent 产品。每个 Desktop（Codex、Claude Code，以及以后的其他产品）通过一个**主机插件**提供能力，插件运行在那个 Desktop 里，用本协议连接 Co²。Co² 只使用插件声明过的能力。
+
+本文是协议的权威定义。实现见 `lib/host-protocol.mjs`（能力清单与校验）、`lib/host-hub.mjs`（Co² 一侧的接入点）、`lib/host-provider-sdk.mjs`（插件一侧的 SDK）和 `lib/host-loopback.mjs`（与 Co² 同进程的插件使用的连接，契约与接入点相同）。Co² 的每一次分享都经过本协议，核心代码不再直接读取任何 Desktop。
+
+## 角色
+
+- **Co²（接入点，hub）**：运行在分享者电脑上的 Co² 服务。负责准入、消息审批、署名、附件存储、加密、中继和界面。
+- **主机插件（provider）**：运行在某个 Desktop 里的插件进程。负责列出会话、读取会话、把 Co² 交来的消息送进会话。一个插件连接代表一个 Desktop 实例或一条会话，由插件自己决定。
+
+Co² 是服务端，插件主动连接。这样 Desktop 不需要开放任何端口。
+
+## 连接
+
+1. Co² 在 `127.0.0.1` 的随机端口监听，并把连接信息写入运行目录里的 `host-hub.json`：
+
+   ```json
+   { "protocol": "co2-host/1", "port": 49152, "token": "<64 位十六进制>", "generation": "<uuid>" }
+   ```
+
+   运行目录必须是当前用户私有的目录（POSIX 上为 `0700`），文件为 `0600`。macOS 上运行目录是 `~/Library/Application Support/Codex Co²/.coop`，Windows 上是 `%LOCALAPPDATA%\Codex Co2\.coop`，可以用环境变量 `CO2_RUNTIME_DIR` 指定。
+
+2. 插件发起 `POST /host/connect`，请求头必须是：
+   - `Host: 127.0.0.1:<port>`，不带 `Origin`；
+   - `Authorization: Bearer <token>`；
+   - `X-Co2-Generation: <generation>`；
+   - `Content-Type: application/x-ndjson`。
+
+   请求体和响应体都是长连接的流：请求体是插件发给 Co² 的帧，响应体是 Co² 发给插件的帧。每帧是一行 JSON，单帧不超过 8 MiB。
+
+3. 插件的第一帧必须是 `hello`：
+
+   ```json
+   { "type": "hello", "protocol": "co2-host/1", "generation": "<uuid>",
+     "provider": { "id": "claude-code", "name": "Claude Code", "version": "0.3.0" },
+     "instance": { "id": "<会话或进程唯一的标识>" },
+     "capabilities": { "sessions.list": "full", "read.messages": "full", "deliver.text": "full", "...": "none" } }
+   ```
+
+   Co² 校验通过后回复 `{ "type": "welcome", "protocol": "co2-host/1", "connectionId": "<uuid>" }`；否则回复 `{ "type": "reject", "code": "..." }` 并断开。同一个 `provider.id` + `instance.id` 再次连接时，旧连接被替换。
+
+4. 之后双方都使用 JSON-RPC 2.0 帧（带 `jsonrpc: "2.0"`）。插件每 10 秒发一次 `ping` 通知；Co² 35 秒收不到任何帧就断开。
+
+## 能力声明
+
+每项能力的取值是 `full`（完整支持）、`partial`（部分支持，Co² 按支持处理，界面可注明）或 `none`。`hello` 必须声明清单里的**每一项**，少一项就拒绝连接。标为必需的能力必须是 `full`。
+
+| 能力 | 必需 | 含义 |
+| --- | --- | --- |
+| `sessions.list` | 是 | 列出可分享的会话 |
+| `read.messages` | 是 | 读取提问与回答正文 |
+| `read.phases` | | 区分过程文字与最终回答 |
+| `read.commands` | | 命令执行及输出 |
+| `read.tools` | | 工具调用及结果 |
+| `read.diffs` | | 文件改动对比 |
+| `read.plans` | | 执行计划 |
+| `read.images` | | 会话中的图片 |
+| `read.files` | | 会话中引用的文件 |
+| `read.turn-timing` | | 回合用时 |
+| `read.history-truncation` | | 标注只读到了部分历史 |
+| `deliver.text` | 是 | 投递文字消息 |
+| `deliver.attachments` | | 投递访客附件 |
+| `deliver.author-binding` | | 会话记录保留投递时的消息 ID，用于准确署名 |
+| `deliver.wake-idle` | | 投递能叫醒空闲会话 |
+| `deliver.confirm` | | 写入前向 Co² 再确认一次授权 |
+| `deliver.in-place-reply` | | 回答留在本会话，不会转发到别处 |
+| `control.approval-pending` | | 上报"等待工具审批" |
+| `control.peer-cannot-approve` | | 投递的消息不能替分享者批准操作 |
+| `lifecycle.closed-notice` | | 会话关闭时主动通知 |
+
+Co² 只调用插件声明为 `full` 或 `partial` 的能力对应的方法和字段；插件返回了未声明能力的数据时，Co² 丢弃这部分数据。
+
+各插件当前的声明见 [host-capabilities.md](host-capabilities.md)，该表由 `node scripts/host-capabilities.mjs` 生成。
+
+## Co² 调用插件的方法
+
+| 方法 | 参数 | 结果 |
+| --- | --- | --- |
+| `sessions/list` | `{ search?, cursor?, refresh? }` | `{ sessions: [{ id, title, cwd?, updatedAt?, running?, available? }], nextCursor, total? }` |
+| `session/open` | `{ sessionId, focus?, loadIfNeeded? }` | `{ title, limits?, attachmentPolicy? }`。之后插件只为已打开的会话服务 |
+| `session/read` | `{ sessionId }` | 会话视图，见下文 |
+| `session/deliver` | `{ sessionId, deliveryId, text, author: { name, role }, attachments? }` | `{ outcome: "queued" \| "delivered", inputId?, turnId? }` |
+| `session/readAttachment` | `{ sessionId, ref, offset, length, representation? }` | `{ name, mime, size, data }`（`data` 为 base64，单次最多 1 MiB） |
+| `session/close` | `{ sessionId }` | `{}` |
+| `session/setAttachments` | `{ sessionId, allowed }` | `{}`。只发给 `attachmentPolicy` 为 `switch` 的会话 |
+
+- `refresh: true` 请插件重新检查它的 Desktop（例如分享者重新打开 Co² 时）；`total` 是全部会话数，用于分页时的计数。
+- 会话目录可以分页列出尚未运行的最近会话元数据；`available: false` 表示当前需要分享者先在原生应用中打开，再刷新后分享。它与 `running`（正在执行回合）含义不同。未提供 `available` 的插件保持原有行为；目录不因此获得读取未选择会话正文的权限。总数尚未确定时省略 `total`。
+- `focus: true` 请插件在 Desktop 中显示这条会话；普通分享、历史重新分享和重启恢复均不请求聚焦。
+- `loadIfNeeded: true` 允许插件在会话尚未加载、无法后台接入时按需打开它；只用于分享者明确新建的分享。已经能后台读取时不得因此切换 Desktop 页面；历史重新分享和重启恢复不请求加载。该字段可省略，旧插件可忽略。
+- `limits` 只能降低这一条会话的能力，例如云端会话不能接收附件时返回 `{ "deliver.attachments": "none" }`。必需能力不受影响。
+- `attachmentPolicy` 说明访客附件由谁开关：`switch`（默认）由分享者在 Co² 中按每次分享开关，Co² 用 `session/setAttachments` 把开关告诉插件，插件可以把它作为第二道保护；`always` 表示只要声明了 `deliver.attachments` 就接收；`none` 表示这条会话不接收附件。
+- `session/deliver` 的 `outcome`：`queued` 表示已排进 Desktop 的队列；`delivered` 表示已写入会话，此时可以带回 `turnId`（插件自己的回合标识，Co² 只用来分组显示）。
+- `representation` 为 `original`（默认）或 `preview`。附件的 `display.fileKind` 为 `download` 时只提供原件。
+- `author.role` 为 `guest`（网页访客）或 `agent`（Agent 访客）。
+- `attachments` 只在声明了 `deliver.attachments` 时出现：`[{ name, path, image, size, sha256 }]`，`path` 是 Co² 私有上传目录里的本机路径。
+- `session/deliver` 失败时，错误的 `data.outcome` 必须是 `notSubmitted`（确定没有写入）或 `unknown`（不确定）。Co² 不会自动重试 `unknown`。
+- 声明了 `deliver.confirm` 的插件，在不可撤回的写入之前调用 `delivery/confirm`，得到 `allowed: false` 时必须放弃写入并返回 `notSubmitted`。
+
+## 插件发给 Co² 的消息
+
+| 消息 | 类型 | 内容 |
+| --- | --- | --- |
+| `ping` | 通知 | 心跳 |
+| `sessions/changed` | 通知 | 会话列表有变化 |
+| `session/changed` | 通知 | `{ sessionId }`，Co² 会重新读取 |
+| `session/closed` | 通知 | `{ sessionId, reason, code? }`。`code` 是可选的失败代码（小写字母、数字、`_`、`-`，最多 64 个字符），用于诊断 |
+| `delivery/confirm` | 请求 | `{ deliveryId }` → `{ allowed }` |
+
+## 会话视图
+
+```json
+{
+  "title": "属性测试",
+  "status": "idle",
+  "approvalPending": false,
+  "historyTruncated": false,
+  "turns": [
+    { "id": "t1", "status": "completed", "durationMs": 85000, "items": [
+      { "id": "m1", "type": "message", "role": "user", "text": "属性测试适用什么场景？", "inputId": "<deliveryId>",
+        "attachments": [{ "ref": "a1", "name": "screenshot.png", "kind": "image" }] },
+      { "id": "x1", "type": "activity", "activity": "command", "status": "completed", "title": "npm test",
+        "command": { "command": "npm test", "output": "..." } },
+      { "id": "m2", "type": "message", "role": "assistant", "phase": "final", "text": "..." }
+    ] }
+  ]
+}
+```
+
+- `status`：`running`、`idle` 或 `offline`。
+- 回合 `status`：`running`、`completed`、`failed` 或 `interrupted`。
+- 消息的 `inputId`：Co² 投递时的 `deliveryId`。完整支持 `deliver.author-binding` 的插件必须原样带回，Co² 据此署名。部分支持的插件可以在缺少可靠关联时省略这个字段。
+- 活动的 `activity` 取值与对应字段：`command`（`command: { command, output }`）、`tool`（`tool: { server?, name, output }`）、`diff`（`diff: { changes: [{ path, kind, diff }] }`）、`plan`（`plan: { explanation?, steps: [{ step, status }] }`）。
+- `diff` 活动可在活动项上设置 `invalidChanges: true`，表示部分或全部原始改动记录不可读。`changes` 仍保留可读记录。
+- 视图的 `detailsOmitted: true` 表示为了能读出对话，部分执行细节被省略。
+- 视图的 `attachmentsAvailable: false` 表示 Desktop 当前不能接收附件（例如会话切到了云端环境），Co² 会暂时关闭附件入口。
+- 用户消息的 `text` 默认提供提交时的原文，不含插件自己加的包装。宿主为展示转换原文时，可在该用户消息中附加 `inputDigest`，其值为原始提交正文 UTF-8 字节的 SHA-256 摘要，由 64 个小写十六进制字符组成。仅声明 `deliver.author-binding` 完整或部分支持的宿主可提供此摘要。Co² 在本地用它排除不相干的待署名消息，并在存在可靠的输入 ID 关联时核对正文。摘要不进入访客快照，也不能单独确认入队消息的作者。
+- 消息正文只拒绝 NUL 字符，其他控制字符原样保留。
+- 消息的可选字段：`via`（`chatgpt` 或 `other-chat`，表示从其他聊天转来）、`presentation`（`{ kind: "question_reply", replies: [{ question, answer }] }`，问答卡片）、`imageIndices`（用户消息里图片对应的占位顺序）。
+- 用户消息可使用 `displayOnly: true` 表示正文经过展示转换且缺少可核实的原始输入，不能据此匹配投递回执或确定作者。该字段不与 `inputId` 或 `inputDigest` 同时出现。
+- 附件的可选 `display`：`index`、`syntax`（`image` 或 `link`）、`linkIndex`、`label` 指出附件在 Markdown 中的位置和链接文字；`url`（仅 `http(s)`）是远程图片地址；`fileKind`（`download`、`text`、`markdown`、`table`、`pdf`、`xlsx`、`docx`、`pptx`、`video`、`audio`）是展示类型；`previewRef` 指向为这个文件做预览的图片。
+- 插件不得在视图中放入思考过程、子 Agent 内容、钩子输出、凭据或其他会话的内容。
+
+## 安全边界
+
+- 只接受本机回环连接，校验令牌、`generation`、`Host`，并拒绝带 `Origin` 的请求，防止网页发起连接。
+- 插件只能为 Co² 打开过的会话提供读写；Co² 只为分享者明确选择的会话调用 `session/open`。
+- 插件提供的路径和文本都是数据。Co² 只信任自己上传目录里的附件路径。
+- 协议版本不符、必需能力缺失、帧过大或格式错误时，连接立即断开。

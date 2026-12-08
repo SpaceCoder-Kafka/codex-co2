@@ -36,6 +36,30 @@ test('LAN invitation origin is separate from protected loopback host transport a
     { relayUrl: 'https://synthetic.example' }]) assert.throws(() => new SharedRoom({ ...options, ...change }));
 });
 
+test('catalog responses and errors echo the requesting manager ID even when they complete out of order', async t => {
+  const slow = deferred();
+  const owner = await ownerFixture(t, { listThreads: async ({ search }) => {
+    if (search === 'slow') await slow.promise;
+    if (search === 'failed') throw new Error('Synthetic catalog failure');
+    return [{ id: 'synthetic', name: 'Synthetic session' }];
+  } });
+  const local = await manager(t, owner);
+  local.send({ type: 'threads', search: 'slow', requestId: 1 });
+  local.send({ type: 'threads', search: 'failed', requestId: 2 });
+  const catalogMessages = () => local.messages.filter(message => message.type === 'threads' || message.operation === 'threads');
+  await until(() => catalogMessages().length === 1);
+  assert.deepEqual(catalogMessages()[0], { type: 'error', operation: 'threads', message: 'Synthetic catalog failure', requestId: 2 });
+  slow.resolve();
+  await until(() => catalogMessages().length === 2);
+  assert.equal(catalogMessages()[1].type, 'threads');
+  assert.equal(catalogMessages()[1].requestId, 1);
+  assert.equal(catalogMessages()[1].search, 'slow');
+
+  local.send({ type: 'threads' });
+  await until(() => catalogMessages().length === 3);
+  assert.equal(Object.hasOwn(catalogMessages()[2], 'requestId'), false);
+});
+
 test('network settings require local owner authentication and exact capability fields', async t => {
   let calls = 0;
   const owner = await ownerFixture(t, { setNetwork: async () => { calls++; } });

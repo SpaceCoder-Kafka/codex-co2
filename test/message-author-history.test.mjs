@@ -50,7 +50,9 @@ test('author history refuses symlinks, public files, oversized files and incompa
   const { dir, file } = await fixture(t), target = path.join(dir, 'target');
   await fs.writeFile(target, '{}', { mode: 0o600 }); await fs.symlink(target, file);
   await assert.rejects(openMessageAuthorHistory(file), { code: 'ELOOP' });
-  await fs.unlink(file); await fs.writeFile(file, '{}', { mode: 0o644 });
+  await fs.unlink(file);
+  await fs.writeFile(file, '{}', { mode: 0o600 });
+  await fs.chmod(file, 0o644);
   await assert.rejects(openMessageAuthorHistory(file), /私有文件/);
   await fs.chmod(file, 0o600); await fs.truncate(file, 16 * 1024 * 1024 + 1);
   await assert.rejects(openMessageAuthorHistory(file), /私有文件/);

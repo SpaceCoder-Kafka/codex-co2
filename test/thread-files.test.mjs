@@ -336,6 +336,8 @@ test('real relay sends scoped previews, unknown attachments and original Office 
   const registrationSecret = secret(), relay = await startRelay({ registrationSecret }); t.after(() => relay.close());
   const rpc = new Rpc(file), room = await new SharedRoom({ relayUrl: relay.url, registrationSecret, threadId: 'selected', rpcFactory: async () => rpc }).start();
   t.after(() => room.close());
+  // The Desktop announces a change; its provider re-reads and notifies Co².
+  const desktopChanged = () => rpc.emit('notification', { method: 'thread/status/changed', params: { threadId: 'selected' } });
   const socket = async () => {
     const ws = new WebSocket(relay.url.replace('http:', 'ws:') + '/guest', { origin: relay.url }), messages = [];
     const peer = sealedGuest(ws, { key: room.e2eeKey });
@@ -360,7 +362,7 @@ test('real relay sends scoped previews, unknown attachments and original Office 
     ['heap.hprof', Buffer.from([0, 255, 0, 128])],
   ]) {
     rpc.thread = new Rpc(await put(name, bytes)).thread;
-    await room.thread.refresh();
+    desktopChanged();
     await until(() => messages.some(m => m.payload?.type === 'snapshot' && m.payload.items[0].files?.[0]?.name === name));
     const originalId = messages.findLast(m => m.payload?.type === 'snapshot').payload.items[0].files[0].id;
     ws.send(JSON.stringify({ type: 'file-request', fileId: originalId, representation: 'original' }));
@@ -373,7 +375,7 @@ test('real relay sends scoped previews, unknown attachments and original Office 
   const docBytes = Buffer.concat([Buffer.from('{\\rtf1 Synthetic original Office document}'), Buffer.alloc(70000)]);
   const docPath = await put('converted.doc', docBytes);
   rpc.thread.turns = [{ id: 'turn', status: 'completed', items: [{ id: 'reply', type: 'agentMessage', text: `下载 [Word 文档](${docPath})` }] }];
-  await room.thread.refresh();
+  desktopChanged();
   await until(() => messages.some(m => m.payload?.type === 'snapshot' && m.payload.items[0].files?.[0]?.name === 'converted.doc'));
   const docRef = messages.findLast(m => m.payload?.type === 'snapshot').payload.items[0].files[0];
   assert.equal(docRef.label, 'Word 文档');

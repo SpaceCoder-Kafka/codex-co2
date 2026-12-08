@@ -40,7 +40,7 @@ internal static class Program
         };
         foreach (var argument in arguments) start.ArgumentList.Add(argument);
         start.Environment.Clear();
-        foreach (var name in new[] { "USERPROFILE", "LOCALAPPDATA", "APPDATA", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "COMSPEC", "USERNAME", "HOMEDRIVE", "HOMEPATH" })
+        foreach (var name in new[] { "USERPROFILE", "LOCALAPPDATA", "APPDATA", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "COMSPEC", "USERNAME", "HOMEDRIVE", "HOMEPATH", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_PLUGIN_CACHE_DIR" })
         {
             var value = Environment.GetEnvironmentVariable(name);
             if (!string.IsNullOrEmpty(value)) start.Environment[name] = value;
@@ -135,6 +135,8 @@ internal sealed class ManagerWindow : Form
     private Uri? owner;
     private Uri? manager;
     private int commandId;
+    private int? diagnosticsRequestId;
+    private int? diagnosticsCommandId;
     private int rooms;
     private bool quitting;
     private string language = "zh-CN";
@@ -268,6 +270,9 @@ internal sealed class ManagerWindow : Form
         var service = Path.Combine(resources, "service");
         var start = Program.NodeHelper(resources, Path.Combine(service, "bin", "desktop-service.mjs"), "--resource-root", service,
             "--runtime-dir", runtime, "--attach", "--parent-ready", "--cloudflared", Path.Combine(binaries, "cloudflared.exe"));
+        foreach (var field in new[] { ("CO2_DIAGNOSTICS_VERSION", "version"), ("CO2_DIAGNOSTICS_BUILD", "build"), ("CO2_DIAGNOSTICS_CHANNEL", "channel") })
+            if (manifest.TryGetProperty(field.Item2, out var value) && value.ValueKind == JsonValueKind.String)
+                start.Environment[field.Item1] = value.GetString();
         try
         {
             var process = Process.Start(start) ?? throw new IOException("Could not start bundled helper");
@@ -314,6 +319,7 @@ internal sealed class ManagerWindow : Form
         {
             if (helper == process)
             {
+                await FinishDiagnostics(false);
                 owner = null; announced.Clear();
                 try { if (!process.HasExited) process.Kill(true); } catch { }
                 helper = null;
@@ -329,6 +335,25 @@ internal sealed class ManagerWindow : Form
     private async Task ReceiveHelper(JsonElement message)
     {
         if (!message.TryGetProperty("type", out var type)) return;
+        if ((type.GetString() is "result" or "error") && diagnosticsCommandId.HasValue
+            && message.TryGetProperty("id", out var command) && command.TryGetInt32(out var receivedId) && receivedId == diagnosticsCommandId)
+        {
+            if (type.GetString() != "result" || !message.TryGetProperty("command", out var name) || name.GetString() != "collect-diagnostics"
+                || !message.TryGetProperty("fileName", out var fileName) || fileName.ValueKind != JsonValueKind.String
+                || !Policy.DiagnosticsFile(fileName.GetString(), runtime, out var file))
+            { await FinishDiagnostics(false); return; }
+            var revealed = false;
+            try
+            {
+                using var explorer = Process.Start(new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"))
+                    { UseShellExecute = false, Arguments = "/select,\"" + file + "\"" });
+                revealed = explorer is not null;
+            }
+            catch { }
+            var count = message.TryGetProperty("eventCount", out var events) && events.TryGetInt32(out var eventCount) && eventCount is >= 0 and <= 500
+                ? (int?)eventCount : null;
+            await FinishDiagnostics(true, fileName.GetString(), count, revealed); return;
+        }
         switch (type.GetString())
         {
             case "resource":
@@ -388,7 +413,7 @@ internal sealed class ManagerWindow : Form
         var origin = manager!.GetLeftPart(UriPartial.Authority);
         var script = "(() => { if (window !== window.top || location.origin !== " + JsonSerializer.Serialize(origin) + ") return; "
             + "const post=(channel,body)=>window.chrome.webview.postMessage({channel,body}); "
-            + "window.webkit={messageHandlers:{copyInvite:{postMessage:body=>post('copyInvite',body)},languagePreference:{postMessage:body=>post('languagePreference',body)},appUpdates:{postMessage:body=>post('appUpdates',body)}}}; "
+            + "window.webkit={messageHandlers:{copyInvite:{postMessage:body=>post('copyInvite',body)},languagePreference:{postMessage:body=>post('languagePreference',body)},appUpdates:{postMessage:body=>post('appUpdates',body)},diagnosticLogs:{postMessage:body=>post('diagnosticLogs',body)}}}; "
             + "window.co2Language=" + JsonSerializer.Serialize(language) + ";window.co2AppInfo=" + JsonSerializer.Serialize(AppInfo()) + ";"
             + "window.co2UpdateState={phase:'idle',message:'Windows 预览版请从 GitHub Releases 下载更新。'}; })();";
         await view.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(script);
@@ -408,6 +433,16 @@ internal sealed class ManagerWindow : Form
                 if (ok) { try { Clipboard.SetText(link); } catch { ok = false; } }
                 if (id.Length > 0 && id.Length <= 64)
                     await Script("window.co2InviteCopyResult?.(" + JsonSerializer.Serialize(new { requestId = id, ok }) + ")");
+            }
+            else if (channel.GetString() == "diagnosticLogs" && Policy.SameOrigin(owner, e.Source) && Policy.DiagnosticsRequest(body, out var requestId))
+            {
+                if (diagnosticsRequestId.HasValue) return;
+                diagnosticsRequestId = requestId;
+                if (helper is null || helper.HasExited) { await FinishDiagnostics(false); return; }
+                diagnosticsCommandId = commandId + 1;
+                var expected = diagnosticsCommandId;
+                await Send("collect-diagnostics");
+                _ = ExpireDiagnostics(expected);
             }
             else if (channel.GetString() == "languagePreference" && body.ValueKind == JsonValueKind.String && body.GetString() is "zh-CN" or "zh-TW" or "en")
             {
@@ -435,8 +470,19 @@ internal sealed class ManagerWindow : Form
     }
     private static void OpenProject(string? link)
     {
-        if (link is not ("repository" or "releases")) return;
-        Process.Start(new ProcessStartInfo(Policy.Repository + (link == "releases" ? "/releases" : "")) { UseShellExecute = true });
+        if (Policy.ProjectLink(link) is not { } url) return;
+        Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+    }
+    private async Task FinishDiagnostics(bool ok, string? fileName = null, int? eventCount = null, bool revealed = false)
+    {
+        if (diagnosticsRequestId is not { } requestId) return;
+        diagnosticsRequestId = diagnosticsCommandId = null;
+        await Script("window.co2DiagnosticsResult?.(" + JsonSerializer.Serialize(new { requestId, ok, fileName, eventCount, revealed }) + ")");
+    }
+    private async Task ExpireDiagnostics(int? expected)
+    {
+        await Task.Delay(TimeSpan.FromSeconds(30));
+        if (!IsDisposed && diagnosticsCommandId == expected) await FinishDiagnostics(false);
     }
     private void OpenCodex(Guid? thread = null) =>
         OpenCodexUri(thread.HasValue ? "codex://threads/" + thread.Value.ToString("D") : "codex://");
@@ -449,7 +495,7 @@ internal sealed class ManagerWindow : Form
     {
         if (helper is null || helper.HasExited) { status.Text = "助手未连接，请从通知区域重新连接。"; return; }
         try { await helper.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new { type, id = ++commandId })); await helper.StandardInput.FlushAsync(); }
-        catch { status.Text = "助手连接已停止。"; }
+        catch { status.Text = "助手连接已停止。"; await FinishDiagnostics(false); }
     }
     private void ShowManager() { Show(); WindowState = FormWindowState.Normal; Activate(); }
     private async Task QuitAsync()

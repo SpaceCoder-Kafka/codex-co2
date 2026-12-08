@@ -50,6 +50,10 @@ test('manager settings persist custom and unlimited limits and reject invalid or
   assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
   await settings.setShareLimit(1);
   assert.deepEqual((await openManagerSettings(file)).get(), { shareLimit: 1 });
+  const upgraded = await openManagerSettings(file, { defaultMessageApproval: { visitor: true, agent: true } });
+  assert.deepEqual(upgraded.get().messageApproval, { visitor: true, agent: true });
+  await Promise.all([upgraded.setMessageApproval('visitor', false), upgraded.setMessageApproval('agent', false), upgraded.setShareLimit(2)]);
+  assert.deepEqual((await openManagerSettings(file)).get(), { shareLimit: 2, messageApproval: { visitor: false, agent: false } });
   const link = path.join(dir, 'link.json'); await fs.symlink(file, link);
   await assert.rejects(openManagerSettings(link));
   await fs.chmod(file, 0o644); await assert.rejects(openManagerSettings(file), /私有/);

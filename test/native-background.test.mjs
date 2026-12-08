@@ -75,9 +75,10 @@ rejected { _ = try BackgroundConfiguration.runtime(arguments: ["app", "--runtime
 rejected { _ = try BackgroundConfiguration.runtime(arguments: ["app", "--runtime-dir", "/tmp/not-runtime"], home: home) }
 
 let env = BackgroundConfiguration.environment(resources: home, home: home,
-    source: ["LANG": "en_US.UTF-8", "USER": "synthetic", "OPENAI_API_KEY": "synthetic-not-forwarded", "CODEX_HOME": "/tmp/forbidden"])
+    source: ["LANG": "en_US.UTF-8", "USER": "synthetic", "CLAUDE_CONFIG_DIR": "/tmp/claude-fixture", "CLAUDE_CODE_PLUGIN_CACHE_DIR": "/tmp/plugin-fixture", "OPENAI_API_KEY": "synthetic-not-forwarded", "CODEX_HOME": "/tmp/forbidden"])
 precondition(env["OPENAI_API_KEY"] == nil && env["CODEX_HOME"] == nil)
 precondition(env["HOME"] == home.path && env["USER"] == "synthetic")
+precondition(env["CLAUDE_CONFIG_DIR"] == "/tmp/claude-fixture" && env["CLAUDE_CODE_PLUGIN_CACHE_DIR"] == "/tmp/plugin-fixture")
 let args = BackgroundConfiguration.arguments(resources: home, runtime: selected, mode: "--daemon")
 precondition(args.contains("--daemon") && args.contains("--attach") && args.contains(selected.path))
 precondition(!args.contains("--cli"))
@@ -137,6 +138,106 @@ print("native background configuration passed")
     execFileSync('/usr/bin/swiftc', ['-framework', 'AppKit', '-framework', 'ServiceManagement',
       path.join(root, 'macos/BackgroundService.swift'), script, '-o', binary], { stdio: 'pipe', timeout: 120000 });
     assert.equal(execFileSync(binary, [temporary], { encoding: 'utf8', timeout: 10000 }).trim(), 'native background configuration passed');
+  } finally { await fs.rm(temporary, { recursive: true, force: true }); }
+});
+
+test('native background settings distinguish a pending restart from a foreground-only runtime', { skip: process.platform !== 'darwin' }, async () => {
+  const temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'co2-background-presentation-'));
+  try {
+    const script = path.join(temporary, 'main.swift'), binary = path.join(temporary, 'fixture');
+    const source = await fs.readFile(path.join(root, 'macos/App.swift'), 'utf8');
+    const start = source.indexOf('    var backgroundSupported:'), end = source.indexOf('    func publishBackground()');
+    const settingsStart = source.indexOf('    @objc func openBackgroundSettings()');
+    const settingsEnd = source.indexOf('    func message(', settingsStart);
+    assert.ok(start >= 0 && end > start);
+    assert.ok(settingsStart >= 0 && settingsEnd > settingsStart);
+    // Execute the production state and settings action with a stub registration.
+    await fs.writeFile(script, `import Foundation
+
+final class RegistrationFixture {
+    var supportsManagedLaunch = true, available = true
+    var statusReads = 0, settingsOpened = 0
+    private var registrationStatus = "not-registered"
+    var status: String {
+        get { statusReads += 1; return registrationStatus }
+        set { registrationStatus = newValue }
+    }
+    func openSettings() { settingsOpened += 1 }
+}
+
+struct Fixture {
+    var backgroundRegistration = RegistrationFixture()
+    var backgroundActive = false, usingManagedService = false, bridgeConnected = true
+    var backgroundEnabled = false, backgroundEnablePendingRestart = false
+    var backgroundSaveID: Int?, backgroundMessage: String?, backgroundRegistrationError: [String: Any]?
+    var helper: Process?
+${source.slice(start, end)}
+${source.slice(settingsStart, settingsEnd).replace('@objc ', '')}
+}
+
+var failures: [String] = []
+func expect(_ fixture: Fixture, _ status: String, foregroundOnly: Bool, supported: Bool = true,
+            registration: String? = nil) {
+    let state = fixture.backgroundState
+    if state["status"] as? String != status || state["foregroundOnly"] as? Bool != foregroundOnly
+        || state["supported"] as? Bool != supported || registration.map({ state["registration"] as? String != $0 }) == true {
+        failures.append("Unexpected native background state for \\(status): \\(state)")
+    }
+}
+
+var fixture = Fixture()
+if CommandLine.arguments.contains("--runtime-dir") {
+    fixture.backgroundRegistration.status = "requires-approval"
+    fixture.backgroundRegistrationError = ["domain": "SyntheticRegistration", "code": 108]
+    fixture.backgroundEnabled = true
+    fixture.backgroundEnablePendingRestart = true
+    fixture.bridgeConnected = false
+    expect(fixture, "unavailable", foregroundOnly: true, supported: false, registration: "unavailable")
+    fixture.bridgeConnected = true
+    expect(fixture, "foreground", foregroundOnly: true, supported: false, registration: "unavailable")
+    fixture.openBackgroundSettings()
+    if fixture.backgroundState["registrationError"] != nil {
+        failures.append("An isolated runtime displayed a system background registration error")
+    }
+    if fixture.backgroundRegistration.statusReads != 0 || fixture.backgroundRegistration.settingsOpened != 0 {
+        failures.append("An isolated runtime accessed system background registration or settings")
+    }
+} else {
+    expect(fixture, "disabled", foregroundOnly: false)
+    fixture.backgroundEnabled = true
+    fixture.backgroundEnablePendingRestart = true
+    expect(fixture, "pending-restart", foregroundOnly: false)
+    fixture.backgroundRegistration.status = "requires-approval"
+    expect(fixture, "requires-approval", foregroundOnly: false, registration: "requires-approval")
+    fixture.bridgeConnected = false
+    expect(fixture, "requires-approval", foregroundOnly: false, registration: "requires-approval")
+    fixture.bridgeConnected = true
+    fixture.openBackgroundSettings()
+    precondition(fixture.backgroundRegistration.settingsOpened == 1)
+    fixture.backgroundRegistration.status = "unavailable"
+    fixture.backgroundRegistrationError = ["domain": "SyntheticRegistration", "code": 108]
+    expect(fixture, "unavailable", foregroundOnly: false)
+    precondition((fixture.backgroundState["registrationError"] as? [String: Any])?["code"] as? Int == 108)
+    fixture.backgroundRegistration.status = "enabled"
+    fixture.backgroundActive = true
+    fixture.usingManagedService = true
+    expect(fixture, "running", foregroundOnly: false)
+    fixture = Fixture()
+    fixture.backgroundRegistration.supportsManagedLaunch = false
+    fixture.backgroundEnabled = true
+    expect(fixture, "foreground", foregroundOnly: true)
+}
+guard failures.isEmpty else {
+    for failure in failures { print(failure) }
+    exit(1)
+}
+print("native background presentation passed")
+`);
+    execFileSync('/usr/bin/swiftc', ['-framework', 'AppKit', '-framework', 'ServiceManagement',
+      path.join(root, 'macos/BackgroundService.swift'), script, '-o', binary], { stdio: 'pipe', timeout: 120000 });
+    for (const args of [[], ['--runtime-dir', temporary]]) {
+      assert.equal(execFileSync(binary, args, { encoding: 'utf8', timeout: 10000 }).trim(), 'native background presentation passed');
+    }
   } finally { await fs.rm(temporary, { recursive: true, force: true }); }
 });
 

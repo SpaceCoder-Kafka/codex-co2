@@ -22,6 +22,7 @@ const app = path.resolve(options.app), dmg = path.resolve(options.dmg), output =
 if (!output.endsWith('.xml') || output === path.resolve(options['previous-feed'] ?? '') || output === dmg || output.startsWith(app + path.sep)) throw new Error('Write the new appcast to a separate .xml file outside the app and previous feed');
 const manifest = JSON.parse(await fs.readFile(path.join(app, 'Contents/Resources/manifest.json'), 'utf8'));
 if (!manifest.updater || Boolean(manifest.updater.testing) !== Boolean(options.testing) || manifest.updater.testing && manifest.distributable !== false) throw new Error('Bundle/update testing mode mismatch; synthetic keys cannot produce a distributable update');
+if (manifest.buildOrigin?.local === true && !options.testing) throw new Error('Local builds replace plugin registrations and cannot be published. Rebuild from a clean checkout at the v'+manifest.version+' tag, or set CO2_BUILD_RELEASE=1.');
 const release = { version: manifest.version, build: manifest.build, channel: manifest.channel, architecture: manifest.architecture };
 if (manifest.formatVersion >= 2) {
   if (!['arm64', 'x86_64'].includes(release.architecture) || manifest.updater.feedURL !== updateFeedURL(release.architecture)

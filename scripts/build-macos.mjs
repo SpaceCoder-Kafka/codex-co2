@@ -8,7 +8,8 @@ import { parseArgs } from 'node:util';
 import { buildWeb } from './build-web.mjs';
 import { npmNotices } from './third-party-notices.mjs';
 import { copyProductionDependencies } from './production-dependencies.mjs';
-import { publicSource } from './public-source.mjs';
+import { copyServiceSources, publicSource, writeClaudePluginZip, writeLatestClaudeMarketplace } from './public-source.mjs';
+import { buildOrigin, describeBuildOrigin } from './build-origin.mjs';
 import { releaseNotes } from './release-notes.mjs';
 import { buildCloudflaredMacOS, CLOUDFLARED_MACOS } from './cloudflared-macos.mjs';
 import { deriveNodeMacOS, NODE_MACOS, nativeMacOSArchitecture, runtimeVersionMacOS } from './node-macos.mjs';
@@ -21,6 +22,8 @@ const architectures = [architecture];
 const source = await publicSource(root);
 const release = await releaseConfiguration(root, process.env, architecture);
 const appVersion = release.version, buildNumber = release.build;
+const origin = buildOrigin(root, appVersion);
+console.log(describeBuildOrigin(origin));
 const nodeVersion = NODE_MACOS.version, tunnelVersion = CLOUDFLARED_MACOS.version;
 const minimumMacOS = MACOS_MINIMUM_VERSION;
 const cache = path.join(root, '.coop/build-cache');
@@ -113,10 +116,9 @@ for (const size of [16, 32, 128, 256, 512]) {
   }
 }
 run('/usr/bin/iconutil', ['--convert', 'icns', '--output', path.join(resources, 'AppIcon.icns'), iconset]);
-for (const [name, bytes] of source.contents) {
-  if (!['lib', 'owner', 'public', 'plugins'].includes(name.split('/')[0])) continue;
-  const target = path.join(service, name); await fs.mkdir(path.dirname(target), { recursive: true }); await fs.writeFile(target, bytes);
-}
+await copyServiceSources(source.contents, service);
+await writeClaudePluginZip(source, resources, dist);
+const latestClaudePlugin = await writeLatestClaudeMarketplace(source, root);
 await fs.copyFile(path.join(root, 'macos/AppIcon.png'), path.join(service, 'owner/app-icon.png'));
 // Install only locked production dependencies in a fresh directory. Never
 // copy the developer's node_modules (which may contain extra files or links).
@@ -214,7 +216,7 @@ async function inventory(dir, prefix = '') {
 await inventory(resources);
 await fs.writeFile(path.join(resources, 'manifest.json'), JSON.stringify({ formatVersion: 2, name: 'Codex Co²', version: appVersion, build: buildNumber, architecture, architectures, nativeBinaries, frameworkBinaries, notarized: false,
   launchAgents: { [launchAgentName]: sha(launchAgentSource) },
-  channel: release.channel, distributable: !release.testing,
+  channel: release.channel, distributable: !release.testing, buildOrigin: origin,
   updater: { version: SPARKLE.version, archiveSHA256: SPARKLE.sha256, feedURL: release.feedURL, publicKey: release.publicKey,
     testing: release.testing, framework: sparkle.files },
   source: { sha256: source.sha256, files: source.files }, cloudflaredSourceSHA256,
@@ -251,4 +253,4 @@ const finalSource = await publicSource(root);
 if (finalSource.sha256 !== source.sha256) throw new Error('Source changed during build; do not distribute these outputs');
 await fs.writeFile(dmg + '.source.json', JSON.stringify({ sourceSHA256: source.sha256, files: source.files }, null, 2) + '\n');
 await fs.writeFile(path.join(dist, 'RELEASE_NOTES.md'), await releaseNotes({ root, release }));
-console.log(`Built ${app}\nBuilt ${dmg}\nSource SHA-256: ${source.sha256}`);
+console.log(`Built ${app}\nBuilt ${dmg}\nSource SHA-256: ${source.sha256}\nClaude Code plugin ${latestClaudePlugin.version}: ${latestClaudePlugin.directory}\n${describeBuildOrigin(origin)}`);

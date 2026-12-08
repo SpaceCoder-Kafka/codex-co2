@@ -22,6 +22,77 @@ export function scanPublicFile(name, bytes) {
   for (const [label, pattern] of patterns) if (pattern.test(text)) throw new Error(`Public scan: ${label} in ${name}`);
 }
 
+const claudeMarketplace = '.claude-plugin/marketplace.json';
+
+// Customize accepts a plugin archive with its own manifest at the root.
+// Package the portable source, before the local installer adds machine paths.
+export async function writeClaudePluginZip(source, resources, dist) {
+  const { zipSync } = await import('fflate');
+  const prefix = 'plugins/claude-code/';
+  const entries = { LICENSE: source.contents.get('LICENSE') };
+  for (const [name, bytes] of source.contents) {
+    if (name.startsWith(prefix)) entries[name.slice(prefix.length)] = bytes;
+  }
+  if (!entries.LICENSE || !entries['.claude-plugin/plugin.json']) throw new Error('Incomplete Claude plugin archive');
+  const archive = zipSync(entries, { mtime: new Date(2000, 0, 1) });
+  const name = 'co2-claude-plugin.zip';
+  await fs.writeFile(path.join(resources, name), archive);
+  const download = path.join(dist, name);
+  await fs.writeFile(download, archive);
+  await fs.writeFile(download + '.sha256', hash(archive) + '  ' + name + '\n');
+  await fs.writeFile(download + '.source.json', JSON.stringify({ sourceSHA256: source.sha256, files: source.files }, null, 2) + '\n');
+}
+
+// Every build refreshes one portable marketplace at dist/latest/claude-plugin.
+// Machines without the Co² App (for example Linux) register it once and run
+// npm run claude-plugin:latest after each build. Claude Code caches plugins by
+// version, so the version carries a digest of the plugin payload.
+export async function writeLatestClaudeMarketplace(source, root) {
+  const prefix = 'plugins/claude-code/', manifestName = prefix + '.claude-plugin/plugin.json';
+  const payload = [...source.contents].filter(([name]) => name.startsWith(prefix)).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  const digest = createHash('sha256');
+  for (const [name, bytes] of payload) digest.update(name + '\0' + bytes.length + '\0').update(bytes);
+  const plugin = JSON.parse(source.contents.get(manifestName));
+  if (plugin.name !== 'co2' || !/^\d+\.\d+\.\d+$/.test(plugin.version) || !source.contents.get(claudeMarketplace)) throw new Error('Incomplete Claude plugin marketplace');
+  const version = plugin.version + '-local.' + digest.digest('hex').slice(0, 12);
+  const files = new Map([...payload, [manifestName, Buffer.from(JSON.stringify({ ...plugin, version }, null, 2) + '\n')],
+    [claudeMarketplace, source.contents.get(claudeMarketplace)], ['LICENSE', source.contents.get('LICENSE')]]);
+  const latest = path.join(root, 'dist/latest'), directory = path.join(latest, 'claude-plugin'), previous = directory + '.previous';
+  await fs.mkdir(latest, { recursive: true });
+  const staging = await fs.mkdtemp(path.join(latest, '.claude-plugin-'));
+  try {
+    for (const [name, bytes] of files) {
+      await fs.mkdir(path.dirname(path.join(staging, name)), { recursive: true });
+      await fs.writeFile(path.join(staging, name), bytes);
+    }
+    await fs.rm(previous, { recursive: true, force: true });
+    try { await fs.rename(directory, previous); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    await fs.rename(staging, directory);
+    await fs.rm(previous, { recursive: true, force: true });
+  } finally { await fs.rm(staging, { recursive: true, force: true }); }
+  return { directory, version };
+}
+
+export async function copyServiceSources(contents, service) {
+  for (const [name, bytes] of contents) {
+    if (name !== claudeMarketplace && !['lib', 'owner', 'public', 'plugins'].includes(name.split('/')[0])) continue;
+    const target = path.join(service, name);
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, bytes);
+  }
+}
+
+export function verifyBundledClaudePlugin(sourceFiles, bundleFiles, servicePrefix) {
+  // Earlier releases supported manual installation and shipped no marketplace.
+  if (!Object.hasOwn(sourceFiles, 'lib/claude-plugin-install.mjs')) return;
+  const payload = Object.keys(sourceFiles).filter(name => name.startsWith('plugins/claude-code/'));
+  for (const name of [claudeMarketplace, 'lib/claude-plugin-install.mjs', ...payload]) {
+    if (!sourceFiles[name] || bundleFiles[servicePrefix + name] !== sourceFiles[name]) {
+      throw new Error(`Missing or modified Claude plugin resource: ${name}`);
+    }
+  }
+}
+
 export async function publicSource(root = sourceRoot) {
   root = await fs.realpath(root);
   const names = JSON.parse(await fs.readFile(path.join(root, 'scripts/public-files.json'), 'utf8'));

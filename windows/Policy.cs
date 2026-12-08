@@ -10,6 +10,38 @@ namespace CodexCo2;
 internal static class Policy
 {
     public const string Repository = "https://github.com/SpaceCoder-Kafka/codex-co2";
+    public static string? ProjectLink(string? link) => link switch
+    {
+        "repository" => Repository,
+        "releases" => Repository + "/releases",
+        "issues" => Repository + "/issues/new?template=bug_report.yml",
+        _ => null,
+    };
+    public static bool DiagnosticsRequest(JsonElement body, out int requestId)
+    {
+        requestId = 0;
+        return body.ValueKind == JsonValueKind.Object && body.EnumerateObject().Count() == 2
+            && body.TryGetProperty("action", out var action) && action.ValueKind == JsonValueKind.String && action.GetString() == "collect"
+            && body.TryGetProperty("requestId", out var id) && id.ValueKind == JsonValueKind.Number && id.TryGetInt32(out requestId)
+            && requestId is >= 1 and <= 1_000_000_000;
+    }
+    public static bool DiagnosticsFile(string? name, string runtime, out string? file)
+    {
+        file = null;
+        if (name is null || !Regex.IsMatch(name, @"\ACodex-Co2-diagnostics-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\.json\z")
+            || !Path.IsPathFullyQualified(runtime)) return false;
+        try
+        {
+            var directory = Path.GetFullPath(Path.Combine(runtime, "diagnostics", "exports"));
+            var candidate = Path.GetFullPath(Path.Combine(directory, name));
+            if (!string.Equals(Path.GetDirectoryName(candidate), directory, StringComparison.OrdinalIgnoreCase)
+                || !File.Exists(candidate) || (File.GetAttributes(candidate) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0) return false;
+            for (var current = new DirectoryInfo(directory); current is not null; current = current.Parent)
+                if (!current.Exists || (current.Attributes & FileAttributes.ReparsePoint) != 0) return false;
+            file = candidate; return true;
+        }
+        catch { return false; }
+    }
     public static bool ManagerUrl(string? raw, out Uri? value)
     {
         value = null;

@@ -199,7 +199,7 @@ test('persisted LAN restriction rejects an isolated start without preparing its 
   await assert.rejects(f.service.start(), /requires host --attach/);
   assert.deepEqual(f.calls, []); assert.equal(f.counts.tunnel, 0); assert.equal(f.counts.health, 0);
   assert.equal(f.service.getNetwork().configurable, false);
-  assert.deepEqual(await fs.readdir(f.runtimeDir), ['lan-sharing.json']);
+  assert.deepEqual((await fs.readdir(f.runtimeDir)).sort(), ['diagnostics', 'lan-sharing.json']);
   for (const name of ['home', 'desktop-profile', 'workspace']) {
     await assert.rejects(fs.stat(path.join(f.runtimeDir, name)), { code: 'ENOENT' });
   }

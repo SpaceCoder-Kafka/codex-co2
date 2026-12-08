@@ -114,7 +114,9 @@ test('replacement invitations and owner restart recover authors through admitted
   }
   const history = await openShareHistory(path.join(dir, 'history.json'));
   const authorHistory = await openMessageAuthorHistory(file);
-  const options = { relayUrl: relay.url, registrationSecret, history, authorHistory, rpcFactory: async () => new AuthorRpc(),
+  // Rooms see only a host session; keep the RPCs they open to inject Desktop events.
+  const rpcs = [];
+  const options = { relayUrl: relay.url, registrationSecret, history, authorHistory, rpcFactory: async () => { const rpc = new AuthorRpc(); rpcs.push(rpc); return rpc; },
     listThreads: async () => [{ id: 'one' }], ownerDir: new URL('../owner', import.meta.url).pathname };
   const owner = await startOwner(options); t.after(() => owner.close());
   const local = await manager(t, owner);
@@ -123,8 +125,8 @@ test('replacement invitations and owner restart recover authors through admitted
   const first = [...owner.rooms.values()][0], oldInvite = first.view().inviteUrl;
   const ownerInput = raw('owner-user', 'Observed Desktop input');
   native.turns.push({ id: 'live', status: 'inProgress', items: [ownerInput] });
-  first.rpc.emit('notification', { method: 'turn/started', params: { threadId: 'one', turn: { id: 'live' } } });
-  first.rpc.emit('notification', { method: 'item/started', params: { threadId: 'one', turnId: 'live', item: ownerInput } });
+  rpcs.at(-1).emit('notification', { method: 'turn/started', params: { threadId: 'one', turn: { id: 'live' } } });
+  rpcs.at(-1).emit('notification', { method: 'item/started', params: { threadId: 'one', turnId: 'live', item: ownerInput } });
   first.guests.set('guest', { id: 'guest', participantId: 'participant', name: '小林', status: 'admitted' });
   sealIncoming(first);
   first.receive({ type: 'guest-message', guestId: 'guest', payload: { type: 'proposal', requestId: randomUUID(), text: 'Observed guest input' } });
@@ -133,6 +135,8 @@ test('replacement invitations and owner restart recover authors through admitted
     const names = Object.fromEntries(snapshot.items.map(i => [i.id, i.author?.name]));
     assert.deepEqual(names, { 'old-user': '历史消息 · 作者未知', 'owner-user': '阿明', 'guest-user': '小林' });
   };
+  // The room reads the session through its host provider; wait for that refresh.
+  await until(() => first.thread.snapshot.items.length === 3);
   assertAuthors(first.thread.snapshot);
   owner.pauseAll(); local.send({ type: 'reshare', threadId: 'one' });
   await until(() => local.messages.filter(m => m.type === 'share-result').length === 2);

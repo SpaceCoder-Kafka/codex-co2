@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { GuestUploads } from '../lib/guest-uploads.mjs';
 import { createDesktopUploadHistory } from '../lib/desktop-upload-history.mjs';
 import { ScopedThread } from '../lib/scoped-thread.mjs';
+import { NATIVE_INPUT_DIGEST, NATIVE_INPUT_ID } from '../lib/user-presentation.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { attachDesktopApp, desktopAppCapabilities } from '../lib/desktop-app-adapter.mjs';
 
@@ -70,7 +71,7 @@ test('pagination preserves complete text and stable IDs without invented identit
   const body = '  合成正文\n' + '长'.repeat(22000) + '\n  ';
   const original = { ...user('user-new', body), clientId: CLIENT, createdAt: 123, messageMetadata: { secret: true },
     attachments: [{ fsPath: '/synthetic/private.txt' }], content: [
-      { type: 'text', text: body, codexDelegation: { sourceThreadId: OTHER } },
+      { type: 'text', text: body },
       { type: 'localImage', path: '/synthetic/safe.png' },
       { type: 'mention', name: 'not-an-attachment', path: '/synthetic/private.txt' },
       { type: 'localFile', path: '/synthetic/private.txt' },
@@ -94,6 +95,251 @@ test('pagination preserves complete text and stable IDs without invented identit
   assert.equal(thread.preview, undefined);
   assert.equal(thread.historyTruncated, undefined);
   assert.deepEqual(bridge.reads[0], { id: THREAD, turnLimit: 10, includeTurns: true, includeOutputs: true, maxOutputCharsPerItem: 20000 });
+});
+
+test('structured delegated user input projects only its bounded text and has no upload or author evidence', async t => {
+  const bridge = new Bridge(), lookups = [];
+  const ordinary = '  合成普通正文\n精确保留  ';
+  const delegated = '  合成转交正文\n精确保留  ';
+  const attachment = { type: 'localFile', path: path.resolve('synthetic', 'ordinary-receipt.txt') };
+  const marked = codexDelegation => ({ type: 'text', text: 'synthetic transport-only text', codexDelegation });
+  const valid = { sourceThreadId: 'synthetic-origin-field', sourceOrbitId: 'synthetic-orbit-field', input: delegated };
+  const nativeImage = { type: 'localImage', path: path.resolve('synthetic', 'native.png') };
+  const oversized = '长'.repeat(Math.floor(desktopAppCapabilities.singleTurnResponseMaxBytes / Buffer.byteLength('长')) + 1);
+  bridge.handler = async id => page(id, [turn('turn', [
+    { ...user('ordinary', ordinary), clientId: CLIENT },
+    { id: 'delegated', type: 'userMessage', clientId: CLIENT, content: [marked(valid)] },
+    { id: 'missing-input', type: 'userMessage', content: [marked({ sourceThreadId: 'synthetic-origin-field' })] },
+    { id: 'null-delegation', type: 'userMessage', content: [marked(null)] },
+    { id: 'oversized', type: 'userMessage', content: [marked({ ...valid, input: oversized })] },
+    { id: 'mixed', type: 'userMessage', content: [marked({ input: 42 }), { type: 'text', text: 'safe sibling' }, marked(valid), nativeImage] },
+  ])]);
+  const uploadHistory = { filesFor: (...args) => { lookups.push(args); return [attachment]; } };
+  const { attachment: desktop } = await fixture(t, { bridge, uploadHistory });
+  await desktop.selectThread(THREAD);
+  const { thread } = await (await desktop.rpcFactory()).request('thread/read', { threadId: THREAD });
+  const items = new Map(thread.turns[0].items.map(item => [item.id, item]));
+
+  assert.deepEqual([...items.keys()], ['ordinary', 'delegated', 'mixed']);
+  assert.deepEqual(items.get('ordinary').content, [{ type: 'text', text: ordinary }, attachment]);
+  assert.equal(Object.hasOwn(items.get('ordinary'), 'displayOnly'), false);
+  assert.equal(items.get('ordinary')[NATIVE_INPUT_ID], CLIENT);
+  assert.match(items.get('ordinary')[NATIVE_INPUT_DIGEST], /^[a-f0-9]{64}$/);
+  assert.deepEqual(items.get('delegated').content, [{ type: 'text', text: delegated }]);
+  assert.deepEqual(items.get('mixed').content, [{ type: 'text', text: 'safe sibling' }, { type: 'text', text: delegated }, nativeImage]);
+  for (const id of ['delegated', 'mixed']) {
+    const item = items.get(id);
+    assert.equal(item.displayOnly, true);
+    assert.equal(Object.hasOwn(item, NATIVE_INPUT_ID), false);
+    assert.equal(Object.hasOwn(item, NATIVE_INPUT_DIGEST), false);
+    assert.equal(Object.hasOwn(item, 'source'), false);
+  }
+  assert.ok(lookups.length > 0 && lookups.every(args => args[0] === THREAD && args[1] === ordinary));
+  assert.doesNotMatch(JSON.stringify(thread), /codexDelegation|synthetic transport-only text|synthetic-origin-field|synthetic-orbit-field/);
+});
+
+test('a verified mixed summary page shares immediately without optional reads that would fail', async t => {
+  const bridge = new Bridge();
+  const summary = (id, type) => ({ id, type, truncated: true, preview: 'Synthetic incomplete preview' });
+  const toolTypes = ['functionCallOutput', 'commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'plan'];
+  bridge.handler = async id => {
+    if (bridge.reads.length > 1) throw Object.assign(new Error('Synthetic optional completion failure'), { code: 'desktop_read_failed' });
+    return page(id, [{ ...turn('new', [user('complete-input', 'Complete input'), summary('input', 'userMessage'),
+      summary('answer', 'agentMessage'), ...toolTypes.map(type => summary(`summary-${type}`, type)),
+      { id: 'complete-answer', type: 'agentMessage', text: 'Complete answer', phase: 'final_answer' },
+      { id: 'complete-command', type: 'commandExecution', command: 'synthetic', status: 'completed',
+        output: { text: 'Complete output', truncated: false } }]), nextItemCursor: 'older-items' },
+      { ...turn('same-page', [user('same-page-input', 'Same page sibling')]), nextItemCursor: 'other-older-items' }], 'older-turns');
+  };
+  const { attachment } = await fixture(t, { bridge });
+  const diagnostics = [];
+  attachment.on('diagnostic', event => diagnostics.push(event));
+  const selection = await attachment.selectThread(THREAD);
+  const { thread } = await selection.openScopedRpc().request('thread/read', { threadId: THREAD });
+  assert.deepEqual(thread.turns.map(turn => turn.id), ['same-page', 'new']);
+  assert.equal(thread.turns[0].items[0].content[0].text, 'Same page sibling');
+  assert.deepEqual(thread.turns[1].items.map(item => item.id), ['complete-input', 'input', 'answer', 'complete-answer', 'complete-command']);
+  assert.equal(thread.turns[1].items[0].content[0].text, 'Complete input');
+  assert.deepEqual(thread.turns[1].items[1], { id: 'input', type: 'userMessage',
+    content: [{ type: 'text', text: '格式不支持' }], displayOnly: true });
+  assert.deepEqual(thread.turns[1].items[2], { id: 'answer', type: 'agentMessage', text: '格式不支持' });
+  assert.deepEqual(thread.turns[1].items[3], { id: 'complete-answer', type: 'agentMessage', text: 'Complete answer', phase: 'final_answer' });
+  assert.equal(thread.turns[1].items[4].aggregatedOutput, 'Complete output');
+  assert.equal(thread.turns[1].items[4].activityTruncated, undefined);
+  assert.equal(thread.historyTruncated, true);
+  assert.equal(thread.historyDetailsOmitted, true);
+  assert.doesNotMatch(JSON.stringify({ thread, diagnostics }), /incomplete preview|summary-functionCallOutput|summary-commandExecution/);
+  assert.deepEqual(bridge.reads.map(({ cursor, itemCursor, turnLimit, itemLimit }) =>
+    [cursor ?? null, itemCursor ?? null, turnLimit ?? null, itemLimit ?? null]), [[null, null, 10, null]]);
+  assert.deepEqual(diagnostics, [
+    ...['userMessage', 'agentMessage'].map(itemType => ({ event: 'desktop-message-format',
+      code: 'DESKTOP_APP_MESSAGE_SUMMARY', itemType, fallback: 'placeholder' })),
+    ...toolTypes.map(itemType => ({ event: 'desktop-message-format',
+      code: 'DESKTOP_APP_MESSAGE_SUMMARY', itemType, fallback: 'omitted' })),
+  ]);
+});
+
+test('assistant summaries become placeholders without blocking sharing or exposing previews', async t => {
+  const bridge = new Bridge();
+  bridge.handler = async id => page(id, [turn('turn', [{ id: 'answer', type: 'agentMessage',
+    truncated: true, preview: 'Synthetic incomplete preview' }])]);
+  const { attachment } = await fixture(t, { bridge });
+  const diagnostics = [];
+  attachment.on('diagnostic', event => diagnostics.push(event));
+  const selection = await attachment.selectThread(THREAD);
+  assert.equal(bridge.reads.length, 1);
+  const { thread } = await selection.openScopedRpc().request('thread/read', { threadId: THREAD });
+  assert.deepEqual(thread.turns[0].items, [{ id: 'answer', type: 'agentMessage', text: '格式不支持' }]);
+  assert.equal(thread.historyTruncated, true);
+  assert.equal(thread.historyDetailsOmitted, undefined);
+  assert.doesNotMatch(JSON.stringify({ thread, diagnostics }), /Synthetic incomplete preview/);
+  assert.deepEqual(diagnostics, [{ event: 'desktop-message-format', code: 'DESKTOP_APP_MESSAGE_SUMMARY',
+    itemType: 'agentMessage', fallback: 'placeholder' }]);
+});
+
+test('mixed native message summaries preserve sharing without restoring user attachments or identity evidence', async t => {
+  const bridge = new Bridge();
+  const summaries = [{ id: 'input', type: 'userMessage', truncated: true, preview: 'Synthetic private user preview' },
+    { id: 'answer', type: 'agentMessage', truncated: true, preview: 'Synthetic private assistant preview' }];
+  bridge.handler = async id => page(id, [turn('turn', summaries)]);
+  const { attachment } = await fixture(t, { bridge,
+    uploadHistory: { filesFor: () => assert.fail('A user summary cannot restore uploads') } });
+  const diagnostics = [];
+  attachment.on('diagnostic', event => diagnostics.push(event));
+  const selection = await attachment.selectThread(THREAD);
+  const rpc = selection.openScopedRpc();
+  const { thread } = await rpc.request('thread/read', { threadId: THREAD });
+  const input = thread.turns[0].items[0];
+  assert.deepEqual(input, { id: 'input', type: 'userMessage', content: [{ type: 'text', text: '格式不支持' }], displayOnly: true });
+  assert.equal(Object.hasOwn(input, NATIVE_INPUT_ID), false);
+  assert.equal(Object.hasOwn(input, NATIVE_INPUT_DIGEST), false);
+  assert.equal(thread.turns[0].items[1].text, '格式不支持');
+  assert.equal(thread.historyTruncated, true);
+  assert.deepEqual(diagnostics, ['userMessage', 'agentMessage'].map(itemType => ({ event: 'desktop-message-format',
+    code: 'DESKTOP_APP_MESSAGE_SUMMARY', itemType, fallback: 'placeholder' })));
+  const imports = [];
+  const scoped = new ScopedThread({ rpc, threadId: THREAD, ownerName: 'Synthetic owner',
+    importAttachments: (role, text) => { imports.push([role, text]); return []; } });
+  t.after(() => scoped.close());
+  await scoped.start();
+  const displayed = scoped.snapshot.items.find(item => item.id === 'input');
+  assert.equal(displayed.text, '格式不支持');
+  assert.equal(displayed.author.kind, 'unknown');
+  for (const field of ['images', 'files', 'createdAt', 'source', 'presentation']) assert.equal(Object.hasOwn(displayed, field), false);
+  assert.equal(imports.some(([role]) => role === 'user'), false);
+  assert.doesNotMatch(JSON.stringify({ thread, snapshot: scoped.snapshot, diagnostics }), /Synthetic private/);
+});
+
+test('unknown user bodies retain their strict failure behavior', async t => {
+  for (const content of [undefined, null, 'unsupported']) {
+    const bridge = new Bridge();
+    bridge.handler = async id => page(id, [turn('turn', [{ id: 'input', type: 'userMessage', content }])]);
+    const { attachment } = await fixture(t, { bridge });
+    await assert.rejects(attachment.selectThread(THREAD), { code: 'DESKTOP_APP_INCOMPATIBLE' });
+  }
+});
+
+test('an older item summary page is retained and stops further history reads without dropping verified siblings', async t => {
+  const bridge = new Bridge();
+  bridge.handler = async (id, options) => {
+    if (bridge.reads.length > 2) throw Object.assign(new Error('Synthetic optional history failure'), { code: 'desktop_read_failed' });
+    if (options.itemCursor) {
+      assert.equal(options.itemCursor, 'older-items');
+      assert.equal(options.turnId, 'new');
+      return { threadId: id, turnId: options.turnId, nextItemCursor: 'unavailable-older-items', items: [
+        { id: 'input', type: 'userMessage', truncated: true, preview: 'Synthetic private preview' },
+        { id: 'tool', type: 'mcpToolCall', truncated: true, preview: 'Synthetic private preview' },
+        { id: 'older-answer', type: 'agentMessage', text: 'Complete older answer' },
+      ] };
+    }
+    return page(id, [{ ...turn('new', [{ id: 'answer', type: 'agentMessage', text: 'Complete latest answer' }]),
+      nextItemCursor: 'older-items' }, { ...turn('same-page', [user('sibling', 'Complete sibling')]),
+      nextItemCursor: 'unavailable-sibling-items' }], 'unavailable-older-turns');
+  };
+  const { attachment } = await fixture(t, { bridge });
+  const selection = await attachment.selectThread(THREAD);
+  const { thread } = await selection.openScopedRpc().request('thread/read', { threadId: THREAD });
+  assert.equal(bridge.reads.length, 2);
+  assert.deepEqual(thread.turns.map(turn => turn.id), ['same-page', 'new']);
+  assert.equal(thread.turns[0].items[0].content[0].text, 'Complete sibling');
+  assert.deepEqual(thread.turns[1].items.map(item => item.id), ['input', 'older-answer', 'answer']);
+  assert.equal(thread.turns[1].items[0].displayOnly, true);
+  assert.equal(thread.turns[1].items[1].text, 'Complete older answer');
+  assert.equal(thread.turns[1].items[2].text, 'Complete latest answer');
+  assert.equal(thread.historyTruncated, true);
+  assert.equal(thread.historyDetailsOmitted, true);
+  assert.doesNotMatch(JSON.stringify(thread), /Synthetic private preview/);
+});
+
+test('summary fallbacks still reject wrong thread or turn scopes and malformed page metadata', async t => {
+  const summary = { id: 'answer', type: 'agentMessage', truncated: true, preview: 'Synthetic private preview' };
+  const invalidTopPages = [page(OTHER, [turn('turn', [summary])]),
+    { ...page(THREAD, [turn('turn', [summary])]), schemaVersion: 2 },
+    { ...page(THREAD, [turn('turn', [summary])]), page: { order: 'newest_first', hasMore: true, nextCursor: null } },
+    page(THREAD, [{ ...turn('turn', [summary]), nextItemCursor: 42 }]),
+    page(THREAD, [turn('turn', [summary]), { id: 'invalid-sibling', status: 'completed', items: null }]),
+    page(THREAD, [turn('turn', [summary, { id: 'invalid-user', type: 'userMessage', content: null }])])];
+  for (const badPage of invalidTopPages) {
+    const bridge = new Bridge(); bridge.handler = async () => badPage;
+    const { attachment } = await fixture(t, { bridge });
+    await assert.rejects(attachment.selectThread(THREAD), { code: 'DESKTOP_APP_INCOMPATIBLE' });
+    assert.equal(bridge.reads.length, 1);
+    await assert.rejects((await attachment.rpcFactory()).request('thread/read', { threadId: THREAD }), { code: 'DESKTOP_APP_SCOPE' });
+  }
+  for (const badScope of [{ threadId: OTHER }, { turnId: 'other-turn' }, { nextItemCursor: 42 }]) {
+    const bridge = new Bridge();
+    bridge.handler = async (id, options) => options.itemCursor
+      ? { threadId: id, turnId: 'turn', nextItemCursor: null, items: [summary], ...badScope }
+      : page(id, [{ ...turn('turn', [user('complete', 'Complete input')]), nextItemCursor: 'older-items' }]);
+    const { attachment } = await fixture(t, { bridge });
+    await assert.rejects(attachment.selectThread(THREAD), { code: 'DESKTOP_APP_INCOMPATIBLE' });
+    assert.equal(bridge.reads.length, 2);
+    await assert.rejects((await attachment.rpcFactory()).request('thread/read', { threadId: THREAD }), { code: 'DESKTOP_APP_SCOPE' });
+  }
+});
+
+test('malformed assistant bodies are isolated to one placeholder and emit only structural diagnostics', async t => {
+  for (const body of [{}, { text: null }, { text: { secret: 'synthetic private metadata' } },
+    { text: { text: 'synthetic private metadata', truncated: false, reasoning: 'synthetic private metadata' } },
+    { truncated: false, preview: 'synthetic private metadata' }, { truncated: true, preview: 42 }]) {
+    const bridge = new Bridge();
+    bridge.handler = async id => page(id, [turn('turn', [user('input', 'Complete input'),
+      { id: 'answer', type: 'agentMessage', phase: 'commentary', ...body },
+      { id: 'next', type: 'agentMessage', text: 'Complete answer', phase: 'final_answer' }])]);
+    const { attachment } = await fixture(t, { bridge });
+    const diagnostics = [];
+    attachment.on('diagnostic', event => diagnostics.push(event));
+    const selection = await attachment.selectThread(THREAD);
+    assert.equal(bridge.reads.length, 1);
+    const { thread } = await selection.openScopedRpc().request('thread/read', { threadId: THREAD });
+    assert.deepEqual(thread.turns[0].items.map(item => item.id), ['input', 'answer', 'next']);
+    assert.equal(thread.turns[0].items[0].content[0].text, 'Complete input');
+    assert.deepEqual(thread.turns[0].items[1], { id: 'answer', type: 'agentMessage', text: '格式不支持', phase: 'commentary' });
+    assert.equal(thread.turns[0].items[2].text, 'Complete answer');
+    assert.equal(thread.historyTruncated, true);
+    assert.deepEqual(diagnostics, [{ event: 'desktop-message-format', code: 'DESKTOP_APP_ASSISTANT_BODY_UNSUPPORTED',
+      itemType: 'agentMessage', fallback: 'placeholder' }]);
+    assert.doesNotMatch(JSON.stringify({ thread, diagnostics }), /synthetic private metadata/);
+  }
+});
+
+test('recognized assistant text envelopes convert only their plain text and diagnostics cannot break sharing', async t => {
+  const bridge = new Bridge();
+  bridge.handler = async id => page(id, [turn('turn', [
+    { id: 'complete', type: 'agentMessage', text: { text: 'Complete text', truncated: false } },
+    { id: 'partial', type: 'agentMessage', text: { text: 'Partial text', truncated: true, originalChars: 42 } },
+  ])]);
+  const { attachment } = await fixture(t, { bridge });
+  const diagnostics = [];
+  attachment.on('diagnostic', event => diagnostics.push(event));
+  attachment.on('diagnostic', () => { throw new Error('Synthetic failed logger'); });
+  const selection = await attachment.selectThread(THREAD);
+  const { thread } = await selection.openScopedRpc().request('thread/read', { threadId: THREAD });
+  assert.deepEqual(thread.turns[0].items.map(item => item.text), ['Complete text', 'Partial text\n\n（正文不完整）']);
+  assert.equal(thread.historyTruncated, true);
+  assert.equal(diagnostics.length, 2);
+  assert.ok(diagnostics.every(event => event.fallback === 'text'));
+  assert.doesNotMatch(JSON.stringify(diagnostics), /Complete text|Partial text|originalChars|Synthetic failed logger/);
 });
 
 test('clients bind one previously selected thread even when the manager shares several', async t => {
@@ -126,6 +372,30 @@ test('Desktop app tools report only the selected thread’s native approval stat
   assert.deepEqual(notifications.filter(event => event.method === 'thread/approval/changed'), [true, false].map(pending => ({
     method: 'thread/approval/changed', params: { threadId: THREAD, pending },
   })));
+});
+
+test('a share opened while the Desktop app is waiting starts with approval pending', async t => {
+  const { bridge, attachment } = await fixture(t);
+  let status = { type: 'active', activeFlags: ['waitingOnApproval'] };
+  bridge.handler = async id => {
+    const response = page(id);
+    response.thread.status = status;
+    return response;
+  };
+  const selection = await attachment.selectThread(THREAD);
+  const rpc = selection.openScopedRpc(), scoped = new ScopedThread({ rpc, threadId: THREAD });
+  const approvals = [];
+  scoped.on('approval-state', ({ pending }) => approvals.push(pending));
+  t.after(() => { scoped.close(); rpc.close(); });
+
+  await scoped.start();
+  assert.deepEqual(approvals, [true]);
+  await scoped.refresh();
+  assert.deepEqual(approvals, [true]);
+
+  status = { type: 'active', activeFlags: ['waitingOnUserInput'] };
+  await scoped.refresh();
+  assert.deepEqual(approvals, [true, false]);
 });
 
 test('native queued acknowledgement is immediate and never fabricates a turn or input readback', async t => {
@@ -222,11 +492,35 @@ test('disconnect invalidates an in-flight snapshot and local queue authorization
 });
 
 test('canceled manager selection does not authorize a later read', async t => {
-  const { attachment, bridge } = await fixture(t);
+  const opened = [];
+  const { attachment, bridge } = await fixture(t, { openThread: async id => { opened.push(id); } });
   let current = true;
   bridge.handler = async id => { current = false; return page(id); };
-  await assert.rejects(attachment.selectThread(THREAD, { canContinue: () => current }), { code: 'DESKTOP_APP_SCOPE' });
+  await assert.rejects(attachment.selectThread(THREAD, { activate: true, canContinue: () => current }), { code: 'DESKTOP_APP_SCOPE' });
   await assert.rejects((await attachment.rpcFactory()).request('thread/read', { threadId: THREAD }), { code: 'DESKTOP_APP_SCOPE' });
+  assert.deepEqual(opened, []);
+});
+
+test('an archived or malformed selection cannot focus a thread', async t => {
+  const opened = [];
+  const { attachment, bridge, indexed } = await fixture(t, { openThread: async id => { opened.push(id); } });
+  await assert.rejects(attachment.selectThread([THREAD], { activate: true }), { code: 'DESKTOP_APP_SCOPE' });
+  assert.deepEqual(bridge.selections, []);
+  bridge.handler = async id => { indexed.delete(id); return page(id); };
+  await assert.rejects(attachment.selectThread(THREAD, { activate: true }), { code: 'DESKTOP_APP_SCOPE' });
+  assert.deepEqual(opened, []);
+});
+
+test('an in-flight focus does not publish a selection after the bridge disconnects', async t => {
+  const opened = [], opening = Promise.withResolvers(), complete = Promise.withResolvers();
+  const { attachment, bridge } = await fixture(t, { openThread: async id => {
+    opened.push(id); opening.resolve(); await complete.promise;
+  } });
+  const selecting = attachment.selectThread(THREAD, { activate: true });
+  await Promise.race([opening.promise, selecting]);
+  bridge.disconnect(); complete.resolve();
+  await assert.rejects(selecting, { code: 'DESKTOP_APP_SCOPE' });
+  assert.deepEqual(opened, [THREAD]);
 });
 
 test('startup reads a fresh snapshot after slow public setup and rejects an abandoned selection', async t => {
@@ -250,8 +544,10 @@ test('wrong scopes, repeated cursors and reused item IDs fail closed', async t =
     async id => page(id, [turn('one', [user('same-item', 'a')]), turn('two', [user('same-item', 'b')])]),
   ]) {
     const bridge = new Bridge(); bridge.handler = handler;
-    const { attachment } = await fixture(t, { bridge });
-    await assert.rejects(attachment.selectThread(THREAD), { code: 'DESKTOP_APP_INCOMPATIBLE' });
+    const opened = [];
+    const { attachment } = await fixture(t, { bridge, openThread: async id => { opened.push(id); } });
+    await assert.rejects(attachment.selectThread(THREAD, { activate: true }), { code: 'DESKTOP_APP_INCOMPATIBLE' });
+    assert.deepEqual(opened, []);
   }
 });
 
@@ -279,6 +575,28 @@ test('activity truncation is preserved and incomplete delegation is not leaked',
   assert.equal(thread.turns[0].items[0].aggregatedOutput, 'partial');
   assert.equal(thread.turns[0].items[1].activityTruncated, true);
   assert.ok(!JSON.stringify(thread).includes(OTHER));
+});
+
+test('a complete native delegation tool output remains display-only when the shared view is built', async t => {
+  const bridge = new Bridge(), importLookups = [];
+  const body = '查看合成说明';
+  bridge.handler = async id => page(id, [turn('turn', [
+    user('ordinary', '普通测试输入'),
+    { id: 'delegation', type: 'functionCallOutput', name: 'handoff_thread', namespace: 'codex_app',
+      output: { text: `<codex_delegation><source_thread_id>${OTHER}</source_thread_id><input>${body}</input></codex_delegation>`, truncated: false } },
+  ])]);
+  const { attachment } = await fixture(t, { bridge });
+  const selection = await attachment.selectThread(THREAD);
+  const rpc = await selection.openScopedRpc();
+  const scoped = new ScopedThread({ rpc, threadId: THREAD,
+    importAttachments: (role, text) => { importLookups.push([role, text]); return []; } });
+  t.after(() => scoped.close());
+  await scoped.start();
+  const item = scoped.snapshot.items.find(row => row.id === 'delegation');
+  assert.equal(item.text, body);
+  assert.deepEqual(item.source, { kind: 'cross_chat' });
+  assert.deepEqual(importLookups.filter(([role]) => role === 'user'), [['user', '普通测试输入']]);
+  assert.ok(!JSON.stringify(scoped.snapshot).includes(OTHER));
 });
 
 test('size-like error messages without the safe code never trigger a weaker read', async t => {
@@ -358,6 +676,32 @@ test('bounded history explicitly reports that older pages remain', async t => {
   assert.equal(thread.historyTruncated, true);
   assert.equal(thread.turns.length, 256);
   assert.equal(thread.turns.at(-1).id, 'turn-0');
+});
+
+test('item pagination shares the history bound and preserves available turns with an older bridge', async t => {
+  const bridge = new Bridge();
+  bridge.handler = async (id, { cursor, itemCursor, turnId }) => {
+    if (cursor) return page(id, [turn('earlier-turn', [user('earlier-input', 'Older turn')])]);
+    if (itemCursor) {
+      const index = Number(itemCursor);
+      return { threadId: id, turnId, items: [user(`input-${index}`, 'Older item')], nextItemCursor: String(index + 1) };
+    }
+    return page(id, [{ ...turn('recent-turn', [user('recent-input', 'Latest item')]), nextItemCursor: '1' }], 'older');
+  };
+  const { attachment } = await fixture(t, { bridge });
+  await attachment.selectThread(THREAD);
+  const rpc = await attachment.rpcFactory();
+  const { thread } = await rpc.request('thread/read', { threadId: THREAD });
+  assert.equal(thread.historyTruncated, true);
+  assert.equal(bridge.reads.length, 512, 'selection and the next snapshot each cap all page requests at 256');
+  assert.equal(thread.turns[0].items.length, 256);
+  assert.equal(thread.turns[0].items.at(-1).id, 'recent-input');
+  bridge.supportsItemPaging = false;
+  const before = bridge.reads.length;
+  const legacy = (await rpc.request('thread/read', { threadId: THREAD })).thread;
+  assert.equal(legacy.historyTruncated, true);
+  assert.deepEqual(legacy.turns.map(item => item.id), ['earlier-turn', 'recent-turn']);
+  assert.deepEqual(bridge.reads.slice(before).map(read => read.itemCursor), [undefined, undefined]);
 });
 
 test('reconnect launches only the bridge and requires manager reselection without enqueue replay', async t => {
@@ -500,4 +844,70 @@ test('room-authorized uploads and originals recover in the selected thread after
   mode = 'durable'; await scoped.refresh();
   assert.equal(rpc.canUploadAttachments(), false);
   assert.throws(() => rpc.setLocalUploadPermission(true), { code: 'DESKTOP_APP_UPLOAD_UNAVAILABLE' });
+});
+
+test('a moved native item cursor restarts the complete snapshot once before sharing', async t => {
+  const bridge = new Bridge(), diagnostics = []; let snapshots = 0, itemReads = 0;
+  bridge.handler = async (id, options) => {
+    if (options.itemCursor) {
+      if (++itemReads === 1) throw Object.assign(new Error('never log native detail'), { code: 'DESKTOP_APP_READ_CURSOR_INVALID' });
+      return { threadId: id, turnId: options.turnId, items: [user('early', 'Recovered original input')], nextItemCursor: null };
+    }
+    snapshots++;
+    return page(id, [{ ...turn('long', [{ id: 'latest', type: 'agentMessage', text: `Complete reply ${snapshots}` }]), nextItemCursor: 'old-items' }]);
+  };
+  const { attachment } = await fixture(t, { bridge });
+  attachment.on('diagnostic', event => diagnostics.push(event));
+  const selection = await attachment.selectThread(THREAD);
+  const { thread } = await selection.openScopedRpc().request('thread/read', { threadId: THREAD });
+  assert.deepEqual(thread.turns[0].items.map(item => item.id), ['early', 'latest']);
+  assert.equal(thread.turns[0].items[1].text, 'Complete reply 2');
+  assert.equal(thread.historyTruncated, undefined);
+  assert.equal(snapshots, 2); assert.equal(itemReads, 2);
+  assert.equal(diagnostics.find(event => event.recovery)?.recovery, 'retry-snapshot');
+  assert.doesNotMatch(JSON.stringify(diagnostics), /never log native detail|old-items/);
+});
+
+test('repeated history movement shares only the fresh recent page with an explicit history limit', async t => {
+  const bridge = new Bridge(), diagnostics = []; let snapshots = 0;
+  bridge.handler = async (id, options) => {
+    if (options.itemCursor === 'fragment') return { threadId: id, turnId: options.turnId,
+      items: [user('fragment-input', 'Discard this older fragment')], nextItemCursor: 'moved' };
+    if (options.itemCursor) throw Object.assign(new Error('native moving cursor'), { code: 'DESKTOP_APP_READ_CURSOR_INVALID' });
+    snapshots++;
+    return page(id, [{ ...turn('long', [{ id: 'latest', type: 'agentMessage', text: `Recent reply ${snapshots}` }]), nextItemCursor: 'fragment' }]);
+  };
+  const { attachment } = await fixture(t, { bridge });
+  attachment.on('diagnostic', event => diagnostics.push(event));
+  const selection = await attachment.selectThread(THREAD);
+  const { thread } = await selection.openScopedRpc().request('thread/read', { threadId: THREAD });
+  assert.equal(thread.historyTruncated, true);
+  assert.deepEqual(thread.turns[0].items, [{ id: 'latest', type: 'agentMessage', text: 'Recent reply 2' }]);
+  assert.equal(snapshots, 2);
+  assert.ok(diagnostics.some(event => event.recovery === 'recent-history'));
+});
+
+test('an unavailable older history page retains verified recent turns after one fresh read', async t => {
+  const bridge = new Bridge(); let snapshots = 0;
+  bridge.handler = async (id, options) => {
+    if (options.cursor) throw Object.assign(new Error('History details unavailable'), { code: 'DESKTOP_APP_READ_HISTORY_INCOMPLETE' });
+    snapshots++;
+    return page(id, [turn('recent', [user('u', `Fresh input ${snapshots}`)])], 'older');
+  };
+  const { attachment } = await fixture(t, { bridge });
+  const selection = await attachment.selectThread(THREAD);
+  const { thread } = await selection.openScopedRpc().request('thread/read', { threadId: THREAD });
+  assert.equal(thread.historyTruncated, true);
+  assert.deepEqual(thread.turns.map(turn => turn.id), ['recent']);
+  assert.equal(thread.turns[0].items[0].content[0].text, 'Fresh input 2');
+  assert.equal(snapshots, 2);
+});
+
+test('first-page history incompatibility never invents an empty shared conversation', async t => {
+  const bridge = new Bridge();
+  bridge.handler = async () => { throw Object.assign(new Error('History unavailable'), { code: 'DESKTOP_APP_READ_HISTORY_INCOMPLETE' }); };
+  const { attachment } = await fixture(t, { bridge });
+  await assert.rejects(attachment.selectThread(THREAD), { code: 'DESKTOP_APP_READ_HISTORY_INCOMPLETE' });
+  assert.equal(bridge.reads.length, 2);
+  await assert.rejects((await attachment.rpcFactory()).request('thread/read', { threadId: THREAD }), { code: 'DESKTOP_APP_SCOPE' });
 });

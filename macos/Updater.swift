@@ -16,7 +16,7 @@ struct UpdatePolicy {
         guard let action = object["action"] as? String else { return nil }
         if action == "openLink" {
             guard Set(object.keys) == ["action", "link"], let link = object["link"] as? String,
-                  ["repository", "releases"].contains(link) else { return nil }
+                  ["repository", "releases", "issues"].contains(link) else { return nil }
             return action
         }
         guard object.count == 1, ["info", "check", "install", "cancel", "dismissStar"].contains(action) else { return nil }
@@ -25,6 +25,7 @@ struct UpdatePolicy {
     static func link(_ identifier: String) -> URL? {
         if identifier == "repository" { return URL(string: repository) }
         if identifier == "releases" { return URL(string: repository + "/releases") }
+        if identifier == "issues" { return URL(string: repository + "/issues/new?template=bug_report.yml") }
         return nil
     }
     static func channels(_ channel: String) -> Set<String> { channel == "preview" ? ["preview"] : [] }

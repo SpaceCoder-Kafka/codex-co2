@@ -1,0 +1,13 @@
+{
+  "name": "codex-co2",
+  "owner": {
+    "name": "Codex Co²"
+  },
+  "plugins": [
+    {
+      "name": "co2",
+      "source": "./plugins/claude-code",
+      "description": "Join a Codex or Claude Code conversation shared through Codex Co² from Claude Code."
+    }
+  ]
+}

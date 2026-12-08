@@ -439,7 +439,15 @@ struct BackgroundConfiguration {
                             source: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
         var clean = ["PATH": resources.appendingPathComponent("runtime").path + ":/usr/bin:/bin:/usr/sbin:/sbin",
                      "HOME": home.path, "LANG": source["LANG"] ?? "en_US.UTF-8"]
-        for key in ["USER", "LOGNAME", "TMPDIR"] { if let value = source[key] { clean[key] = value } }
+        for key in ["USER", "LOGNAME", "TMPDIR", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_PLUGIN_CACHE_DIR"] { if let value = source[key] { clean[key] = value } }
+        // Installed application metadata only. Never inherit arbitrary values
+        // for these keys from a shell or inspect authentication/conversations.
+        if let bundle = Bundle(url: resources.deletingLastPathComponent().deletingLastPathComponent()) {
+            for (key, field) in [("CO2_DIAGNOSTICS_VERSION", "CFBundleShortVersionString"),
+                                 ("CO2_DIAGNOSTICS_BUILD", "CFBundleVersion"), ("CO2_DIAGNOSTICS_CHANNEL", "Co2UpdateChannel")] {
+                if let value = bundle.object(forInfoDictionaryKey: field) as? String { clean[key] = value }
+            }
+        }
         return clean
     }
     static func arguments(resources: URL, runtime: URL, mode: String) -> [String] {

@@ -17,11 +17,13 @@ test('native update policy restricts capabilities, channels and checks; preparat
     await fs.writeFile(script, 'import Foundation\n' + policy + `
 precondition(UpdatePolicy.action(["action": "install"]) == "install")
 precondition(UpdatePolicy.action(["action": "openLink", "link": "repository"]) == "openLink")
+precondition(UpdatePolicy.action(["action": "openLink", "link": "issues"]) == "openLink")
 precondition(UpdatePolicy.action(["action": "install", "path": "/tmp/untrusted"]) == nil)
 precondition(UpdatePolicy.action(["action": "openLink", "link": "https://example.test"]) == nil)
 precondition(UpdatePolicy.action(["action": "shell"]) == nil)
 precondition(UpdatePolicy.action(["action": 1]) == nil)
 precondition(UpdatePolicy.link("releases")?.absoluteString == UpdatePolicy.repository + "/releases")
+precondition(UpdatePolicy.link("issues")?.absoluteString == UpdatePolicy.repository + "/issues/new?template=bug_report.yml")
 precondition(UpdatePolicy.link("unknown") == nil)
 precondition(UpdatePolicy.channels("preview") == ["preview"])
 precondition(UpdatePolicy.channels("stable").isEmpty)

@@ -56,7 +56,19 @@ test('interrupt during backend handshake cleans the spawned child and lifecycle 
   const runnerFile = path.join(root, 'runner.mjs');
   const runtimeUrl = new URL('../lib/runtime.mjs', import.meta.url).href;
   const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
-  await fs.writeFile(backendFile, `import net from 'node:net'; import fs from 'node:fs'; import path from 'node:path';\nconst socket=process.argv.at(-1).slice(7);fs.mkdirSync(path.dirname(socket),{recursive:true});const server=net.createServer(()=>{}); server.listen(socket,()=>fs.writeFileSync(${JSON.stringify(readyFile)},String(process.pid)));\n`);
+  await fs.writeFile(backendFile, `import net from 'node:net';
+import fs from 'node:fs';
+import path from 'node:path';
+const socket = process.argv.at(-1).slice(7);
+const readyFile = ${JSON.stringify(readyFile)};
+fs.mkdirSync(path.dirname(socket), { recursive: true });
+const server = net.createServer(() => {});
+server.listen(socket, () => {
+  const temporary = readyFile + '.tmp';
+  fs.writeFileSync(temporary, String(process.pid), { mode: 0o600 });
+  fs.renameSync(temporary, readyFile);
+});
+`);
   await fs.writeFile(fakeCli, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(backendFile)} "$@"\n`, { mode: 0o700 });
   await fs.writeFile(runnerFile, `import {start,paths} from ${JSON.stringify(runtimeUrl)}; try { await start(paths(${JSON.stringify(root)}),${JSON.stringify(fakeCli)}); process.exitCode=3; } catch { process.exitCode=2; }\n`);
   const runner = spawn(process.execPath, [runnerFile], { stdio: 'ignore' });

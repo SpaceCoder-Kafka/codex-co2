@@ -8,9 +8,18 @@ import { SharedRoom, startOwner, secret } from '../lib/host.mjs';
 import { ScopedThread } from '../lib/scoped-thread.mjs';
 import { startRelay } from '../lib/relay.mjs';
 import { sealedGuest, sealIncoming } from './helpers/e2ee-peers.mjs';
+import { AgentClient } from '../lib/agent-client.mjs';
+import { createManagerSettings, DEFAULT_MESSAGE_APPROVAL } from '../lib/manager-settings.mjs';
+import fs from 'node:fs';
+
+const locales = JSON.parse(fs.readFileSync(new URL('../owner/locales.json', import.meta.url), 'utf8'));
 
 const until = async predicate => {
-  for (let i = 0; i < 300; i++) { if (predicate()) return; await delay(10); }
+  for (let i = 0; i < 300; i++) {
+    const result = predicate();
+    if (result) return result;
+    await delay(10);
+  }
   throw new Error('Synthetic message policy scenario timed out');
 };
 class Rpc extends EventEmitter {
@@ -23,7 +32,7 @@ class Rpc extends EventEmitter {
       return { turn: { id: randomUUID() } };
     }
     assert.ok(['thread/read', 'thread/resume'].includes(method));
-    return { thread: { id: 'synthetic-thread', name: 'Synthetic thread', status: { type: 'idle' }, turns: [] } };
+    return { thread: { id: params.threadId, name: 'Synthetic thread', status: { type: 'idle' }, turns: [] } };
   }
   close() {}
 }
@@ -53,6 +62,9 @@ test('default direct input dispatches once to the shared thread and rejects gues
   assert.equal(room.proposals.size, 0);
   const input = send('Exact synthetic input');
   await until(() => room.proposals.get(input.id)?.status === 'accepted');
+  const [accepted] = room.view().proposals;
+  assert.equal(accepted.preview, 'Exact synthetic input');
+  assert.equal(accepted.text, '');
   room.receive({ type: 'guest-message', guestId: 'guest', payload: input.payload });
   assert.deepEqual(rpc.calls, [{ threadId: 'synthetic-thread', input: [{ type: 'text', text: 'Exact synthetic input' }] }]);
   room.guests.get('guest').status = 'pending'; send('not admitted'); assert.equal(room.proposals.size, 1);
@@ -91,12 +103,55 @@ test('local policy controls new input; switching off never drains existing pendi
   await assert.rejects(room.decide(pending.id, true), /已处理/);
 });
 
+test('proposal previews are bounded to one line and cleared when a share ends', async t => {
+  const { room, send } = await fixture(t);
+  room.setRequireApproval(true);
+  const multiline = send('First line\r\nSecond line');
+  const long = send('𠮷'.repeat(257));
+  const view = id => room.view().proposals.find(proposal => proposal.id === id);
+  assert.equal(view(multiline.id).preview, 'First line....');
+  assert.equal(view(multiline.id).text, multiline.payload.text);
+  assert.equal(view(long.id).preview, '𠮷'.repeat(256) + '....');
+  await room.decide(multiline.id, true);
+  assert.equal(view(multiline.id).preview, 'First line....');
+  assert.equal(view(multiline.id).text, '');
+  room.close();
+  assert.ok(room.view().proposals.every(proposal => !proposal.text && !proposal.preview));
+});
+
+test('an approved input the host Agent refuses is reported as not sent with a fixed reason, never as declined', async t => {
+  const { room, send } = await fixture(t);
+  room.requireApproval = true;
+  const events = []; room.onDiagnostic = event => events.push(event);
+  const refusals = [
+    ['DESKTOP_QUEUE_DAEMON_UNSUPPORTED', 'notSubmitted', '检测到 Codex 常驻服务接口，当前提交方式无法安全使用，消息尚未提交。'],
+    ['DESKTOP_QUEUE_FILE_CONTEXT', 'notSubmitted', '文字中包含 Codex 会识别为附件的文件描述。请通过附件按钮选择文件，或移除文件描述后再发送。'],
+    ['provider_specific', 'rejected', '主机 Agent 没有接收这条消息，消息尚未提交，可以重新发送。'],
+  ];
+  for (const [code, outcome, message] of refusals) {
+    room.thread.submitApproved = async () => { throw Object.assign(new Error('Synthetic provider detail <private>'), { code, outcome }); };
+    const input = send('Approved synthetic input');
+    assert.equal(room.proposals.get(input.id).status, 'pending');
+    await room.decide(input.id, true);
+    const card = room.view().proposals.find(p => p.id === input.id);
+    assert.deepEqual({ status: card.status, message: card.message }, { status: 'failed', message });
+    assert.ok(Object.hasOwn(locales.en, message), message);
+    assert.deepEqual({ kind: events.at(-1).kind, status: events.at(-1).status, code: events.at(-1).code }, { kind: 'submission', status: 'failed', code });
+  }
+  const declined = send('Declined synthetic input');
+  await room.decide(declined.id, false);
+  assert.equal(room.proposals.get(declined.id).status, 'rejected');
+  assert.equal(room.proposals.get(declined.id).message, undefined);
+});
+
 test('direct inputs check admission again before queued dispatch and never retry uncertain results', async t => {
   const { rpc, room, send } = await fixture(t);
   let release; rpc.hold = new Promise(resolve => { release = resolve; });
   const first = send('Already dispatched'); await until(() => rpc.calls.length === 1);
   const queued = send('Revoke before dispatch'); room.removeGuest('guest'); release();
-  await until(() => room.proposals.get(queued.id)?.status === 'rejected');
+  // Never written to the thread: reported as not sent, not as the owner declining it.
+  await until(() => room.proposals.get(queued.id)?.status === 'failed');
+  assert.equal(room.proposals.get(queued.id).message, '提交前授权已失效，消息尚未提交。');
   assert.equal(rpc.calls.length, 1);
   await until(() => room.proposals.get(first.id)?.status === 'accepted');
   room.guests.set('guest', { id: 'guest', name: 'B', status: 'admitted' }); rpc.fail = true;
@@ -107,10 +162,11 @@ test('direct inputs check admission again before queued dispatch and never retry
   assert.throws(() => room.setRequireApproval(false), /不可用/);
 });
 
-test('authenticated owner configures room policy through WebSocket; admitted guests receive current updates', async t => {
+test('authenticated owner approval controls apply separately to existing and future shares', async t => {
   const registrationSecret = secret(), rpc = new Rpc();
   const relay = await startRelay({ registrationSecret }); t.after(() => relay.close());
   const owner = await startOwner({ relayUrl: relay.url, registrationSecret, rpcFactory: async () => rpc,
+    managerSettings: createManagerSettings({ messageApproval: DEFAULT_MESSAGE_APPROVAL }),
     ownerDir: new URL('../owner', import.meta.url).pathname }); t.after(() => owner.close());
   const messages = [], local = new WebSocket(owner.baseUrl.replace('http:', 'ws:') + '/owner', { origin: owner.baseUrl });
   t.after(() => local.terminate()); local.on('message', b => messages.push(JSON.parse(b))); await once(local, 'open');
@@ -131,12 +187,43 @@ test('authenticated owner configures room policy through WebSocket; admitted gue
   await until(() => guestMessages.some(m => m.payload?.type === 'message-policy' && m.payload.requireApproval === false));
   const directId = randomUUID(); guest.send(JSON.stringify({ type: 'proposal', requestId: directId, text: 'Default direct' }));
   await until(() => guestMessages.some(m => m.payload?.requestId === directId && m.payload.status === 'accepted'));
-  send({ type: 'set-message-policy', roomId: room.roomId, requireApproval: true });
+  await until(() => messages.some(m => m.rooms?.[0]?.proposals.some(p => p.requestId === directId && p.preview === 'Default direct' && p.text === '')));
+  assert.ok(guestMessages.filter(m => m.payload?.requestId === directId).every(m => !('preview' in m.payload)));
+  send({ type: 'set-message-approval', role: 'visitor', required: true });
   await until(() => guestMessages.some(m => m.payload?.requireApproval === true));
   const pendingId = randomUUID(); guest.send(JSON.stringify({ type: 'proposal', requestId: pendingId, text: 'Requires decision' }));
   await until(() => [...room.proposals.values()].some(p => p.requestId === pendingId));
   assert.equal(rpc.calls.length, 1); assert.equal(room.view().requireApproval, true);
+
+  send({ type: 'share', threadId: 'another-thread', requireApproval: false });
+  const secondResult = await until(() => messages.find(m => m.type === 'share-result' && m.threadId === 'another-thread'));
+  const second = owner.rooms.get(secondResult.roomId);
+  assert.equal(second.view().requireApproval, true, 'a per-share value cannot override the global policy');
+  send({ type: 'set-message-policy', roomId: second.roomId, requireApproval: false });
+  await until(() => messages.some(m => m.type === 'error' && m.operation === 'set-message-policy'));
+  assert.equal(second.view().requireApproval, true);
+
+  const agent = new AgentClient({ invite: second.view().inviteUrl, name: 'Synthetic Agent' });
+  t.after(() => agent.close()); await agent.connect();
+  const pendingAgent = await until(() => [...second.guests.values()].find(g => g.agent && g.status === 'pending'));
+  send({ type: 'admit', roomId: second.roomId, guestId: pendingAgent.id });
+  await until(() => agent.state === 'admitted' && agent.hostOnline);
+  assert.equal(agent.requireApproval, true);
+  const agentPendingId = agent.propose('Agent message awaiting review');
+  await until(() => agent.proposals.get(agentPendingId)?.status === 'pending');
+
+  send({ type: 'set-message-approval', role: 'agent', required: false });
+  await until(() => agent.requireApproval === false);
+  const newAgentId = agent.propose('Agent message sent directly');
+  await until(() => agent.proposals.get(newAgentId)?.status === 'accepted');
+  assert.equal(agent.proposals.get(agentPendingId).status, 'pending');
+  assert.equal(guestMessages.findLast(m => m.payload?.type === 'message-policy').payload.requireApproval, true);
+  assert.equal(rpc.calls.length, 2);
+
+  send({ type: 'set-message-approval', role: 'visitor', required: false });
+  await until(() => room.view().requireApproval === false && second.view().requireApproval === false);
+  assert.equal(guestMessages.findLast(m => m.payload?.requestId === pendingId).payload.status, 'pending');
   send({ type: 'approve', roomId: room.roomId, proposalId: `${[...room.guests.keys()][0]}:${pendingId}` });
   await until(() => guestMessages.some(m => m.payload?.requestId === pendingId && m.payload.status === 'accepted'));
-  assert.equal(rpc.calls.length, 2);
+  assert.equal(rpc.calls.length, 3);
 });

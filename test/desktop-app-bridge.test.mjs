@@ -107,6 +107,31 @@ test('only explicitly selected chats can cross the authenticated read-only Deskt
   assert.equal(calls.at(-1).params.arguments.threadId, 'synthetic-b');
 });
 
+test('item pages are allowed only for the selected chat and matching turn', async t => {
+  const { runtimeDir, manager } = await fixture(t);
+  let calls = 0;
+  let result = { threadId: 'synthetic-selected', turnId: 'synthetic-turn', items: [], nextItemCursor: null };
+  const bridge = await startDesktopBridge({ runtimeDir, sourceThreadId: 'synthetic-source', nativeRequest: async (method, params) => {
+    if (method === 'tools/list') return { tools: [{ name: 'read_thread' }] };
+    calls++;
+    assert.equal(params.tool, 'read_thread');
+    assert.deepEqual(params.arguments, { itemCursor: 'synthetic-cursor', itemLimit: 1, threadId: 'synthetic-selected', hostId: 'local' });
+    return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(result) }] };
+  } });
+  t.after(() => bridge.close());
+  manager.selectThread('synthetic-selected');
+  const options = { itemCursor: 'synthetic-cursor', turnId: 'synthetic-turn', itemLimit: 1 };
+  await assert.rejects(manager.readPage('synthetic-unselected', options), { code: 'thread_not_selected' });
+  await assert.rejects(manager.readPage('synthetic-selected', { ...options, cursor: 'other-cursor' }), { code: 'invalid_read_options' });
+  await assert.rejects(manager.readPage('synthetic-selected', { itemCursor: options.itemCursor }), { code: 'invalid_read_options' });
+  assert.equal(calls, 0);
+  assert.deepEqual(await manager.readPage('synthetic-selected', options), result);
+  result = { ...result, turnId: 'synthetic-different-turn' };
+  await assert.rejects(manager.readPage('synthetic-selected', options), { code: 'desktop_thread_mismatch' });
+  result = { ...result, threadId: 'synthetic-unselected', turnId: options.turnId };
+  await assert.rejects(manager.readPage('synthetic-selected', options), { code: 'desktop_thread_mismatch' });
+});
+
 test('token, generation, Host, Origin and duplicate connections are rejected', async t => {
   const { runtimeDir, manager, descriptor } = await fixture(t);
   for (const headers of [{ Authorization: 'Bearer wrong' }, { 'X-Co2-Generation': 'old' }, { Host: 'localhost' }, { Origin: 'http://127.0.0.1' }]) {
@@ -250,6 +275,62 @@ test('native framed RPC hides arbitrary errors and recognizes only exact size fa
   await assert.rejects(request('tools/call', {}), { code: 'DESKTOP_APP_RESPONSE_TOO_LARGE' });
   response = { jsonrpc: '2.0', id: 1, error: { message: 'secret diagnostic' } };
   await assert.rejects(request('tools/call', {}), error => error.code === 'desktop_rpc_failed' && !error.message.includes('secret'));
+  for (const [message, code] of [
+    ['Thread history did not return full turn items', 'DESKTOP_APP_READ_HISTORY_INCOMPLETE'],
+    ['read_thread received invalid arguments: expected a synthetic cursor.', 'DESKTOP_APP_READ_ARGUMENTS_REJECTED'],
+    ["Item cursor does not match this thread's history", 'DESKTOP_APP_READ_CURSOR_INVALID'],
+    ['Item cursor no longer matches this turn', 'DESKTOP_APP_READ_CURSOR_INVALID'],
+    ['No Codex thread found for threadId: synthetic-private-thread', 'DESKTOP_APP_READ_THREAD_UNAVAILABLE'],
+    ['Could not determine whether Codex thread synthetic-private-thread exists. Unavailable or failed hosts: synthetic-private-host', 'DESKTOP_APP_READ_THREAD_UNAVAILABLE'],
+  ]) {
+    response = { jsonrpc: '2.0', id: 1, error: { message } };
+    await assert.rejects(request('tools/call', {}), error => error.code === code && error.message === code);
+  }
+  response = { jsonrpc: '2.0', id: 1, error: { code: -32602, message: 'private invalid parameter detail' } };
+  await assert.rejects(request('tools/call', {}), { code: 'DESKTOP_APP_READ_ARGUMENTS_REJECTED', message: 'DESKTOP_APP_READ_ARGUMENTS_REJECTED' });
+});
+
+test('ambiguous or malformed native failures cannot trigger a smaller read through their text', async t => {
+  const { runtimeDir, manager } = await fixture(t);
+  manager.selectThread('synthetic-a');
+  const size = 'Thread item pages exceed their shared size limit';
+  const results = [
+    { contentItems: [{ type: 'inputText', text: size }] },
+    { success: false, contentItems: [{ type: 'inputText', text: size }, { type: 'inputText', text: 'private other failure' }] },
+    { success: false, contentItems: [{ type: 'inputText', text: `private prefix ${size}` }] },
+    { success: false, contentItems: 'private malformed content' },
+  ];
+  const bridge = await startDesktopBridge({ runtimeDir, sourceThreadId: 'synthetic-source', nativeRequest: async method => {
+    if (method === 'tools/list') return { tools: [{ name: 'read_thread' }] };
+    return results.shift();
+  } });
+  t.after(() => bridge.close());
+  for (let i = 0; i < 4; i++) await assert.rejects(manager.readPage('synthetic-a', {}), error =>
+    error.code === 'desktop_read_failed' && error.message === 'desktop_read_failed');
+  assert.equal(manager.connected, true);
+});
+
+test('native read failures retain only their fixed category through the selected bridge', async t => {
+  const { runtimeDir, manager } = await fixture(t);
+  manager.selectThread('synthetic-a');
+  const failures = [
+    ['Thread history did not return full turn items', 'DESKTOP_APP_READ_HISTORY_INCOMPLETE'],
+    ['read_thread received invalid arguments: synthetic invalid parameter.', 'DESKTOP_APP_READ_ARGUMENTS_REJECTED'],
+    ["Item cursor does not match this thread's history", 'DESKTOP_APP_READ_CURSOR_INVALID'],
+    ['Item cursor no longer matches this turn', 'DESKTOP_APP_READ_CURSOR_INVALID'],
+    ['No Codex thread found for threadId: synthetic-private-thread', 'DESKTOP_APP_READ_THREAD_UNAVAILABLE'],
+    ['Could not determine whether Codex thread synthetic-private-thread exists. Unavailable or failed hosts: synthetic-private-host', 'DESKTOP_APP_READ_THREAD_UNAVAILABLE'],
+  ];
+  const pending = failures.map(([text]) => text);
+  const bridge = await startDesktopBridge({ runtimeDir, sourceThreadId: 'synthetic-source', nativeRequest: async method => {
+    if (method === 'tools/list') return { tools: [{ name: 'read_thread' }] };
+    return { success: false, contentItems: [{ type: 'inputText', text: pending.shift() }] };
+  } });
+  t.after(() => bridge.close());
+  for (const [, code] of failures) await assert.rejects(manager.readPage('synthetic-a', {}), error =>
+    error.code === code && error.message === code);
+  assert.equal(manager.connected, true);
+  await assert.rejects(manager.readPage('synthetic-private-thread', {}), { code: 'thread_not_selected' });
 });
 
 test('the plugin refuses a remote host or incompatible schema despite a matching thread id', async t => {
@@ -294,6 +375,26 @@ test('an authenticated MCP process follows a new manager generation without anot
   await closePromise;
   await manager.reconnect();
   await assert.rejects(manager.waitConnected({ timeoutMs: 30 }), { code: 'desktop_bridge_connect_timeout' });
+});
+
+test('a new genuine App caller replaces the same-generation stream and preserves only selected targets', async t => {
+  const { runtimeDir, manager, descriptor } = await fixture(t);
+  const calls = [];
+  const controller = createDesktopBridgeController({ runtimeDir, nativeRequest: catalogOrRead(calls), pollMs: 5 });
+  t.after(() => controller.close());
+  manager.selectThread('synthetic-selected');
+  await controller.start('synthetic-source-before');
+  await manager.readPage('synthetic-selected', {});
+  await controller.start('synthetic-source-after');
+  assert.equal(manager.sourceThreadId, 'synthetic-source-after');
+  assert.equal((await readBridgeDescriptor(runtimeDir)).generation, descriptor.generation);
+  await manager.readPage('synthetic-selected', {});
+  await assert.rejects(manager.readPage('not-selected', {}), { code: 'thread_not_selected' });
+  assert.deepEqual(calls.filter(call => call.method === 'tools/call').map(call => call.params.threadId),
+    ['synthetic-source-before', 'synthetic-source-after']);
+  assert.equal(calls.filter(call => call.method === 'tools/list').length, 2);
+  await controller.start('synthetic-source-after');
+  assert.equal(calls.filter(call => call.method === 'tools/list').length, 2, 'an unchanged genuine caller still reuses its stream');
 });
 
 test('automatic recovery requires genuine source metadata and never retries a failed generation', async t => {

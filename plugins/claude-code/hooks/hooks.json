@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "PermissionRequest": [
+      { "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/server/co2-hook.mjs\" permission-request", "timeout": 10 }] }
+    ],
+    "PreToolUse": [
+      { "matcher": "SendMessage", "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/server/co2-hook.mjs\" pre-tool-use", "timeout": 10 }] }
+    ]
+  }
+}

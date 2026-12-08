@@ -1,6 +1,33 @@
 import AppKit
+import CoreFoundation
 import WebKit
 import UserNotifications
+
+// A webpage can request a collection, never choose a filesystem path. Only a
+// generated regular file inside this manager's private export directory opens.
+struct DiagnosticLogPolicy {
+    static func requestID(_ body: Any) -> Int? {
+        guard let request = body as? [String: Any], Set(request.keys) == Set(["action", "requestId"]),
+              request["action"] as? String == "collect", let number = request["requestId"] as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue.isFinite,
+              number.doubleValue >= 1, number.doubleValue <= 1_000_000_000,
+              number.doubleValue.rounded() == number.doubleValue else { return nil }
+        return number.intValue
+    }
+    static func file(_ name: String, runtime: String) -> URL? {
+        guard name.range(of: #"\ACodex-Co2-diagnostics-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\.json\z"#,
+                         options: .regularExpression) != nil, runtime.hasPrefix("/") else { return nil }
+        let directory = URL(fileURLWithPath: runtime, isDirectory: true)
+            .appendingPathComponent("diagnostics/exports", isDirectory: true).standardizedFileURL
+        guard directory.resolvingSymlinksInPath().path == directory.path else { return nil }
+        let file = directory.appendingPathComponent(name, isDirectory: false).standardizedFileURL
+        guard file.deletingLastPathComponent().path == directory.path,
+              file.resolvingSymlinksInPath().path == file.path,
+              let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true else { return nil }
+        return file
+    }
+}
 
 struct InvitationClipboard {
     static func isPrivateIPv4(_ host: String) -> Bool {
@@ -98,6 +125,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     var backgroundRegistrationError: [String: Any]?
     var backgroundEnablePendingRestart = false
     var backgroundSaveID: Int?
+    var diagnosticRequestID: Int?
+    var diagnosticCommandID: Int?
     var bridgeConnected = false
     var bridgeLaunchAttempts = 0
     var serviceStoppedConfirmed = false
@@ -123,7 +152,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     var requestingNotifications = false
     var requestedNotifications = false
     var pendingAttentionID: String?
-    let attentionTitles = ["guest": "访客申请加入", "invite-recovery": "邀请恢复申请", "proposal": "协作消息待审批", "tool": "Codex 工具等待审批",
+    let attentionTitles = ["guest": "访客申请加入", "invite-recovery": "邀请恢复申请", "proposal": "协作消息待审批", "tool": "工具等待审批",
                            "unknown": "消息提交结果待核实", "offline": "共享连接中断", "connection": "公网入口不可用", "share-stopped": "共享已异常结束或到期"]
     var language = UserDefaults.standard.string(forKey: "interfaceLanguage").flatMap { ["zh-CN", "zh-TW", "en"].contains($0) ? $0 : nil } ?? "zh-CN"
     var statusSource = "正在启动本地管理…"
@@ -175,27 +204,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         view.evaluateJavaScript("{ const data = \(json); window.co2AppInfo = data.info; window.co2UpdateState = data.state; window.receiveCo2AppInfo?.(data.info); window.receiveCo2UpdateState?.(data.state); }", completionHandler: nil)
     }
     var backgroundSupported: Bool {
-        backgroundRegistration.available && !CommandLine.arguments.contains("--runtime-dir")
+        !CommandLine.arguments.contains("--runtime-dir") && backgroundRegistration.available
     }
     var backgroundState: [String: Any] {
-        let registration = backgroundRegistration.status
-        let foregroundOnly = !backgroundActive && (!backgroundRegistration.supportsManagedLaunch || !usingManagedService)
+        let supported = backgroundSupported
+        let registration = supported ? backgroundRegistration.status : "unavailable"
+        // A foreground helper can still be waiting for managed launch on the next app startup.
+        let foregroundOnly = !backgroundActive && (!supported || !backgroundRegistration.supportsManagedLaunch)
         let status: String
         if !backgroundEnabled { status = "disabled" }
         else if foregroundOnly && bridgeConnected { status = "foreground" }
         else if registration == "requires-approval" { status = "requires-approval" }
-        else if !backgroundSupported { status = "unavailable" }
+        else if !supported { status = "unavailable" }
         else if !usingManagedService {
             status = BackgroundRegistrationPolicy.foregroundStatus(registration: registration, connected: bridgeConnected,
                                                                     pendingEnable: backgroundEnablePendingRestart)
         }
         else if backgroundActive && bridgeConnected { status = "running" }
         else { status = helper?.isRunning == true ? "starting" : "stopped" }
-        var state: [String: Any] = ["supported": backgroundSupported, "enabled": backgroundEnabled,
+        var state: [String: Any] = ["supported": supported, "enabled": backgroundEnabled,
                                     "status": status, "saving": backgroundSaveID != nil, "registration": registration,
                                     "foregroundOnly": foregroundOnly]
         if let message = backgroundMessage { state["message"] = message }
-        if let error = backgroundRegistrationError { state["registrationError"] = error }
+        if supported, let error = backgroundRegistrationError { state["registrationError"] = error }
         return state
     }
     func publishBackground() {
@@ -389,6 +420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         config.userContentController.add(self, name: "notificationSettings")
         config.userContentController.add(self, name: "appUpdates")
         config.userContentController.add(self, name: "backgroundService")
+        config.userContentController.add(self, name: "diagnosticLogs")
         installLanguageScript(config.userContentController)
         webView = WKWebView(frame: .zero, configuration: config); webView.navigationDelegate = self; webView.uiDelegate = self
         for view in [statusLabel!, webView!] {
@@ -397,8 +429,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let explanation = NSTextField(wrappingLabelWithString: "")
         explanation.alignment = .center; explanation.font = .systemFont(ofSize: 14)
         let retry = NSButton(title: localized("重新连接助手"), target: self, action: #selector(self.retry))
-        let settings = NSButton(title: localized("打开系统后台设置"), target: self, action: #selector(openBackgroundSettings))
-        let actions = NSStackView(views: [retry, settings]); actions.spacing = 12
+        let actions = NSStackView(views: [retry]); actions.spacing = 12
+        if backgroundSupported {
+            let settings = NSButton(title: localized("打开系统后台设置"), target: self, action: #selector(openBackgroundSettings))
+            actions.addArrangedSubview(settings)
+        }
         let panel = NSStackView(views: [explanation, actions]); panel.orientation = .vertical; panel.spacing = 20
         panel.translatesAutoresizingMaskIntoConstraints = false; panel.isHidden = true
         root.addSubview(panel); startupPanel = panel; startupExplanation = explanation; startupRetry = retry
@@ -453,7 +488,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         return true
     }
     @objc func checkUpdates() { updates.check() }
-    @objc func openBackgroundSettings() { backgroundRegistration.openSettings() }
+    @objc func openBackgroundSettings() {
+        guard backgroundSupported else { return }
+        backgroundRegistration.openSettings()
+    }
     func message(_ text: String) { setStatus(text); let alert = NSAlert(); alert.messageText = "Codex Co²"; alert.informativeText = localized(text); alert.runModal() }
 
     func beginStartup() {
@@ -463,7 +501,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         DispatchQueue.main.asyncAfter(deadline: .now() + startupTimeout) { [weak self] in
             guard let self = self, self.startupAttempt == token, self.ownerURL == nil,
                   !self.exiting, !self.changingRuntime, !self.serviceStopRequested else { return }
-            self.failStartup("本地管理启动超时。请检查系统登录项权限或重新连接助手。")
+            let reason = self.backgroundSupported
+                ? "本地管理启动超时。请检查系统登录项权限或重新连接助手。"
+                : "本地管理启动超时。请重新连接助手。"
+            self.failStartup(reason)
             // Only close the management bridge. An independent managed service
             // may still own shares; a timeout is never permission to kill it.
             if self.helper?.isRunning == true { self.helper?.terminate() }
@@ -653,11 +694,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         sequence += 1
         var request = fields; request["type"] = command; request["id"] = sequence
         if let data = try? JSONSerialization.data(withJSONObject: request) {
-            do { try input.fileHandleForWriting.write(contentsOf: data + Data([10])) } catch { setStatus("助手已断开") }
+            do { try input.fileHandleForWriting.write(contentsOf: data + Data([10])) }
+            catch { setStatus("助手已断开"); finishDiagnostics(ok: false) }
+        }
+    }
+    func finishDiagnostics(ok: Bool, fileName: String? = nil, eventCount: Int? = nil, revealed: Bool = false) {
+        guard let requestID = diagnosticRequestID else { return }
+        diagnosticRequestID = nil; diagnosticCommandID = nil
+        var result: [String: Any] = ["requestId": requestID, "ok": ok, "revealed": revealed]
+        if let fileName = fileName { result["fileName"] = fileName }
+        if let eventCount = eventCount { result["eventCount"] = eventCount }
+        guard let view = webView, let origin = managerOrigin, let current = view.url,
+              current.scheme == origin.scheme, current.host == origin.host, current.port == origin.port,
+              let bytes = try? JSONSerialization.data(withJSONObject: result), let json = String(data: bytes, encoding: .utf8) else { return }
+        view.evaluateJavaScript("window.co2DiagnosticsResult?.(\(json))", completionHandler: nil)
+    }
+    func collectDiagnostics(_ requestID: Int) {
+        guard diagnosticRequestID == nil else { return }
+        diagnosticRequestID = requestID
+        guard helper?.isRunning == true, input != nil else { finishDiagnostics(ok: false); return }
+        diagnosticCommandID = sequence + 1
+        send("collect-diagnostics")
+        let commandID = diagnosticCommandID
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            guard let self = self, let commandID = commandID, self.diagnosticCommandID == commandID else { return }
+            self.finishDiagnostics(ok: false)
         }
     }
     func receive(_ object: [String: Any]) {
         let type = object["type"] as? String ?? ""
+        if ["result", "error"].contains(type), let commandID = diagnosticCommandID, object["id"] as? Int == commandID {
+            guard type == "result", object["command"] as? String == "collect-diagnostics",
+                  let name = object["fileName"] as? String, let file = DiagnosticLogPolicy.file(name, runtime: runtimeDir) else {
+                finishDiagnostics(ok: false); return
+            }
+            let count = object["eventCount"] as? Int
+            NSWorkspace.shared.activateFileViewerSelecting([file])
+            finishDiagnostics(ok: true, fileName: name, eventCount: count.flatMap { (0...500).contains($0) ? $0 : nil }, revealed: true)
+            return
+        }
         // The service owns its tunnel. A management bridge disconnect is never
         // evidence that the tunnel is orphaned.
         if type == "background-state", let enabled = object["enabled"] as? Bool {
@@ -750,7 +825,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             guard let item = attention[id], let kind = item["kind"] as? String else { continue }
             let content = UNMutableNotificationContent()
             content.title = localized(attentionTitles[kind] ?? "协作通知")
-            content.body = localized(kind == "tool" ? "点击查看对应共享，工具审批仍需在 Codex 中处理。" : "点击打开 Codex Co²，查看并处理对应事项。")
+            content.body = localized(kind == "tool" ? "点击查看对应共享，工具审批仍需在原生会话中处理。" : "点击打开 Codex Co²，查看并处理对应事项。")
             content.sound = .default; content.threadIdentifier = item["roomId"] as? String ?? "manager"
             content.userInfo = ["attentionID": id]
             UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { _ in
@@ -818,6 +893,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         guard helperGeneration == generation, helper === process else { return }
         output?.fileHandleForReading.readabilityHandler = nil
         if let handle = output?.fileHandleForReading, let remaining = try? handle.readToEnd(), !remaining.isEmpty { consumeOutput(remaining) }
+        finishDiagnostics(ok: false)
         helper = nil; ownerURL = nil
         input = nil; output = nil
         startupRetry?.isEnabled = managedStartAttempt == nil
@@ -969,9 +1045,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         }
         if message.name == "backgroundService", let (action, enabled) = BackgroundConfiguration.action(message.body) {
             if action == "set", let enabled = enabled { changeBackground(enabled) }
-            else if action == "settings" { backgroundRegistration.openSettings() }
+            else if action == "settings" { openBackgroundSettings() }
             else { publishBackground() }
             return
+        }
+        if message.name == "diagnosticLogs", let requestID = DiagnosticLogPolicy.requestID(message.body) {
+            collectDiagnostics(requestID); return
         }
         if message.name == "languagePreference" {
             guard let value = message.body as? String, ["zh-CN", "zh-TW", "en"].contains(value) else { return }

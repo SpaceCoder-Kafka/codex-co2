@@ -163,7 +163,8 @@ test('service lease recovers only confirmed stale private ownership and excludes
   await fs.writeFile(file, '{}', { mode: 0o600 });
   await assert.rejects(acquireServiceLease(p, 'sharing', { runtimeOnly: true, recoverStale: true }), /Unrecognized/);
   await fs.unlink(file);
-  await fs.writeFile(file, JSON.stringify({ pid: process.pid, fingerprint: 'a'.repeat(64) }), { mode: 0o644 });
+  await fs.writeFile(file, JSON.stringify({ pid: process.pid, fingerprint: 'a'.repeat(64) }), { mode: 0o600 });
+  await fs.chmod(file, 0o644);
   await assert.rejects(acquireServiceLease(p, 'sharing', { runtimeOnly: true, recoverStale: true }), /private file/);
 });
 

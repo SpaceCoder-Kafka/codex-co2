@@ -38,7 +38,9 @@ test('clean exit snapshots contain only hashes; consumed snapshots cannot resurr
 test('permissions reject symlinks and public files before granting any saved access', async t => {
   const dir = await fs.mkdtemp('/tmp/co2-permissions-'); t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const target = path.join(dir, 'target'), link = path.join(dir, 'link');
-  await fs.writeFile(target, '{"version":1,"scopes":[]}', { mode: 0o644 }); await fs.symlink(target, link);
+  await fs.writeFile(target, '{"version":1,"scopes":[]}', { mode: 0o600 });
+  await fs.chmod(target, 0o644);
+  await fs.symlink(target, link);
   await assert.rejects(openGuestPermissions(link)); await assert.rejects(openGuestPermissions(target), /私有/);
   assert.ok((await fs.readFile(target, 'utf8')).includes('version'));
 });

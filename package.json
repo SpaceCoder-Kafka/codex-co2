@@ -1,6 +1,6 @@
 {
   "name": "codex-co2",
-  "version": "0.6.3",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "description": "Real-time collaboration for Codex",
@@ -33,7 +33,11 @@
     "notices:write": "node scripts/third-party-notices.mjs --write",
     "notices:check": "node scripts/third-party-notices.mjs",
     "test:licenses": "python3 -m unittest discover -s test -p test_cloudflared_notices.py",
-    "build:web": "node scripts/build-web.mjs"
+    "build:web": "node scripts/build-web.mjs",
+    "agent-plugin:sync": "node scripts/sync-agent-plugin.mjs",
+    "agent-plugin:check": "node scripts/sync-agent-plugin.mjs --check",
+    "claude-plugin:latest": "node scripts/claude-plugin-latest.mjs",
+    "agent-mcp": "node bin/co2-agent-mcp.mjs"
   },
   "dependencies": {
     "markdown-it": "15.0.3",

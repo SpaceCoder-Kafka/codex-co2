@@ -285,6 +285,32 @@ test('omitted execution details are explicit without claiming complete conversat
   assert.doesNotMatch(e['history-note'].textContent, /执行细节已省略/);
 });
 
+test('partial history is visible in the conversation without opening help and clears when history is complete', () => {
+  const page = browser(), e = page.elements, socket = page.join();
+  const show = (revision, values = {}) => socket.receive({ type: 'data', payload: {
+    type: 'snapshot', revision, status: 'idle', items: [prompt], ...values,
+  } });
+  assert.match(html.slice(html.indexOf('<main class="workspace">')), /<p id="history-status"[^>]*role="status"/);
+  assert.equal(e['collaboration-panel'].hidden, true);
+  assert.equal(e['collaboration-help'].hidden, true);
+  show(1, { historyTruncated: true });
+  assert.equal(e['history-status'].hidden, false);
+  assert.equal(e['history-status'].textContent, '当前只显示部分共享历史。');
+  assert.equal(e['collaboration-help'].hidden, true);
+  assert.deepEqual(page.messages(), [prompt.text]);
+  show(2, { historyDetailsOmitted: true });
+  assert.equal(e['history-status'].hidden, false);
+  assert.equal(e['history-status'].textContent, '当前只显示部分共享历史，部分执行细节已省略。');
+  show(3);
+  assert.equal(e['history-status'].hidden, true);
+  assert.equal(e['history-status'].textContent, '');
+  assert.equal(e['history-note'].hidden, true);
+  show(4, { historyTruncated: true });
+  socket.receive({ type: 'revoked' });
+  assert.equal(e['history-status'].hidden, true);
+  assert.equal(e['history-status'].textContent, '');
+});
+
 test('queued guest submissions remain queued across disconnect and are never replayed', () => {
   const page = browser(), e = page.elements;
   const socket = page.join(); snapshot(socket, 1, [], 'running');
@@ -712,6 +738,23 @@ test('Desktop-originated reply renders live without a guest proposal or reconnec
   assert.deepEqual(socket.sent.map(message => message.type), ['join', 'snapshot-request']);
 });
 
+test('the guest sees and clears the host approval indicator without submit controls for the approval', () => {
+  const page = browser(), socket = page.join();
+  const status = page.elements['agent-status'];
+  const base = { type: 'snapshot', items: [prompt], status: 'running', host: { name: 'Claude Code' } };
+  const update = fields => socket.receive({ type: 'data', payload: { ...base, ...fields } });
+  update({ revision: 1, approvalPending: true });
+  assert.equal(status.textContent, 'Claude Code 等待工具审批');
+  assert.equal(status.dataset.approvalPending, 'true');
+  assert.deepEqual(status.children, []);
+  assert.equal(page.elements['send-button'].disabled, true, 'sending still requires a guest message');
+  update({ revision: 1, approvalPending: false });
+  assert.equal(status.textContent, 'Agent 执行中');
+  assert.equal(status.dataset.approvalPending, 'false');
+  update({ revision: 2, status: 'idle' });
+  assert.equal(status.textContent, 'Agent 空闲', 'snapshots from an older host still render');
+});
+
 test('equal revisions still render; older revisions cannot replace a newer reply', () => {
   const page = browser();
   const socket = page.join();
@@ -793,6 +836,186 @@ test('snapshot text is literal and invalid statuses cannot silently change the t
   assert.deepEqual(page.messages(), [prompt.text, '<script>unsafe()</script>']);
 });
 
+test('a sent message shows in the conversation as sent until the host history contains it', () => {
+  const page = browser(), e = page.elements, socket = page.join();
+  snapshot(socket, 1, [prompt], 'running');
+  const send = text => { e['proposal-text'].value = text; e['proposal-form'].trigger('submit'); return socket.sent.findLast(m => m.type === 'proposal').requestId; };
+  const status = (requestId, value) => socket.receive({ type: 'data', payload: { type: 'proposal-status', requestId, status: value } });
+  const pending = () => e.messages.children.filter(article => article.dataset.pendingSend);
+  const first = send('Synthetic first question');
+  assert.deepEqual(page.messages(), [prompt.text, 'Synthetic first question']);
+  assert.equal(pending()[0].children[2].textContent, '已发出 · 等待分享者确认');
+  status(first, 'queued');
+  assert.equal(pending()[0].children[2].textContent, '已发出 · 排队中，Codex 接收后会出现在对话里');
+  const second = send('Synthetic second question');
+  status(second, 'rejected');
+  assert.equal(pending()[1].children[2].textContent, '未送达 · 分享者未接受');
+  assert.match(pending()[1].className, /message-pending-failed/);
+
+  // The host history now has the first message. A Claude Code host also renames the reply author.
+  socket.receive({ type: 'data', payload: { type: 'snapshot', revision: 2, status: 'running', hostAgent: 'claude-code', items: [prompt,
+    { id: 'u-2', role: 'user', text: 'Synthetic first question', author: { kind: 'guest', name: '合成访客' } }, reply('Synthetic answer')] } });
+  assert.deepEqual(page.messages(), [prompt.text, 'Synthetic first question', 'Synthetic answer', 'Synthetic second question']);
+  assert.equal(pending().length, 1, 'only the rejected message keeps a local bubble');
+  assert.equal(e.messages.children[2].children[0].textContent, 'Claude Code');
+
+  // An identical earlier message cannot stand in for a new one.
+  const third = send('Synthetic first question');
+  status(third, 'queued');
+  assert.equal(pending().at(-1).children[2].textContent, '已发出 · 排队中，Claude Code 接收后会出现在对话里');
+  snapshot(socket, 3, [prompt, { id: 'u-2', role: 'user', text: 'Synthetic first question' }, reply('Synthetic answer')], 'running');
+  assert.equal(pending().length, 2);
+  socket.receive({ type: 'data', payload: { type: 'snapshot', revision: 9, status: 'running', host: { id: 'other-desktop', name: 'Other Desktop' }, items: [prompt, reply('Plugin answer')] } });
+  assert.equal(e.messages.children[1].children[0].textContent, 'Other Desktop', 'the host plugin names the replies');
+});
+
+test('a Desktop queue receipt removes its local bubble without assigning a same-text row to the guest', () => {
+  const page = browser(), socket = page.join(), e = page.elements, text = '同文测试消息';
+  const authorId = '71111111-1111-4111-8111-111111111111';
+  const transcript = (revision, items) => socket.receive({ type: 'data', payload: {
+    type: 'snapshot', revision, status: 'running', desktopBridge: true, items: [prompt, ...items],
+  } });
+  const pending = () => e.messages.children.filter(row => row.dataset.pendingSend);
+  transcript(1, []);
+  e['proposal-text'].value = text;
+  e['proposal-form'].trigger('submit');
+  const { requestId } = socket.sent.findLast(message => message.type === 'proposal');
+
+  const owner = { id: 'owner-row', role: 'user', text, receiptName: '合成访客',
+    author: { id: 'unknown', kind: 'unknown', name: '作者待确认' } };
+  const sameName = { id: 'another-row', role: 'user', text,
+    author: { id: '72222222-2222-4222-8222-222222222222', kind: 'guest', name: '合成访客' } };
+  transcript(2, [sameName]);
+  assert.equal(pending().length, 1);
+  socket.receive({ type: 'data', payload: { type: 'proposal-status', requestId, status: 'queued', authorId, authorName: '合成访客' } });
+  transcript(3, [owner, sameName]);
+  assert.equal(e.messages.children.find(row => row.dataset.messageId === owner.id).children[0].textContent, 'Codex 未提供作者信息');
+  assert.equal(pending().length, 0);
+  assert.deepEqual(page.messages(), [prompt.text, text, text], 'both real same-text messages remain in the transcript');
+  assert.equal(e.proposals.children[0].children[0].dataset.status, 'queued');
+  assert.equal(e.proposals.children[0].children[1].textContent, text, 'the unconfirmed receipt keeps its input in submission history');
+
+  transcript(4, [owner, sameName, { id: 'guest-row', role: 'user', text,
+    author: { id: authorId, kind: 'guest', name: '合成访客' } }]);
+  assert.equal(pending().length, 0);
+});
+
+test('Desktop reconciles a verified history row when the guest identity arrives after the snapshot', () => {
+  const page = browser(), socket = page.join(), e = page.elements;
+  const text = '只回复 ok，不使用工具';
+  const author = { kind: 'guest', id: webcrypto.randomUUID(), name: '合成访客' };
+  const publish = (revision, items) => socket.receive({ type: 'data', payload: {
+    type: 'snapshot', desktopBridge: true, revision, status: 'running', items,
+  } });
+  publish(1, []);
+  e['proposal-text'].value = text;
+  e['proposal-form'].trigger('submit');
+  const { requestId } = socket.sent.findLast(message => message.type === 'proposal');
+  publish(2, [{ id: 'confirmed-item', role: 'user', text, author }]);
+  assert.equal(e.messages.children.filter(row => row.dataset.pendingSend).length, 1);
+  socket.receive({ type: 'data', payload: {
+    type: 'proposal-status', requestId, status: 'queued', authorId: author.id, authorName: author.name,
+  } });
+  assert.deepEqual(page.messages(), [text]);
+  assert.equal(e.messages.children[0].dataset.messageId, 'confirmed-item');
+});
+
+test('Desktop keeps both sends separate when the second guest message reaches history first', () => {
+  const page = browser(), socket = page.join(), e = page.elements;
+  const author = { kind: 'guest', id: webcrypto.randomUUID(), name: '合成访客' };
+  const first = '第一条待确认消息', second = '第二条正式消息';
+  const row = (id, text) => ({ id, role: 'user', text, author });
+  const publish = (revision, items) => socket.receive({ type: 'data', payload: {
+    type: 'snapshot', desktopBridge: true, revision, status: 'running', items,
+  } });
+  publish(1, []);
+  for (const text of [first, second]) {
+    e['proposal-text'].value = text;
+    e['proposal-form'].trigger('submit');
+    const { requestId } = socket.sent.findLast(message => message.type === 'proposal');
+    socket.receive({ type: 'data', payload: {
+      type: 'proposal-status', requestId, status: 'queued', authorId: author.id, authorName: author.name,
+    } });
+  }
+  publish(2, [row('other-tab', '另一标签页的消息'), row('second', second)]);
+  assert.deepEqual(page.messages(), ['另一标签页的消息', second]);
+  assert.deepEqual(e.proposals.children.map(entry => entry.children[1].textContent), [second, first]);
+  publish(3, [row('other-tab', '另一标签页的消息'), row('first', first), row('second', second)]);
+  assert.deepEqual(e.messages.children.map(node => node.dataset.messageId), ['other-tab', 'first', 'second']);
+});
+
+test('Desktop queue receipts keep transcript rendering with the host when formal attribution changes', () => {
+  const page = browser(), socket = page.join(), e = page.elements;
+  const text = '已提交的原始文本';
+  const author = { kind: 'guest', id: webcrypto.randomUUID(), name: '合成访客' };
+  const publish = (revision, items) => socket.receive({ type: 'data', payload: {
+    type: 'snapshot', desktopBridge: true, revision, status: 'running', items,
+  } });
+  const pending = () => e.messages.children.filter(row => row.dataset.pendingSend).length;
+  publish(1, []);
+  e['proposal-text'].value = text;
+  e['proposal-form'].trigger('submit');
+  const { requestId } = socket.sent.findLast(message => message.type === 'proposal');
+  const receipt = confirmedItemId => socket.receive({ type: 'data', payload: {
+    type: 'proposal-status', requestId, status: 'queued', authorId: author.id, confirmedItemId,
+  } });
+  receipt(null);
+  const other = { id: 'other', role: 'user', text, author };
+  const own = { id: 'formal', role: 'user', text: '宿主显示的卡片摘要', author };
+  publish(2, [other, own]);
+  assert.equal(pending(), 0, 'a queue receipt does not require a matching history row to remove the local bubble');
+  assert.deepEqual(page.messages(), [text, own.text]);
+  receipt(own.id);
+  assert.equal(pending(), 0, 'the confirmed item may use different display text');
+  receipt(null);
+  assert.equal(pending(), 0, 'withdrawn attribution must not recreate a second copy of the queued text');
+  const anotherAuthor = { ...author, id: webcrypto.randomUUID() };
+  publish(3, [other, { ...own, author: anotherAuthor }]);
+  receipt(own.id);
+  assert.equal(pending(), 0);
+  assert.equal(e.messages.children[1].children[0].textContent, `${author.name} · 协作者`);
+  assert.equal(e.proposals.children[0].children[0].dataset.status, 'queued', 'a queue receipt does not claim delivery');
+  publish(4, [other, own]);
+  assert.equal(pending(), 0);
+});
+
+test('Desktop input without native attribution renders once whether its queue receipt arrives before or after history', () => {
+  for (const receiptFirst of [true, false]) for (const status of ['queued', 'accepted']) {
+    const page = browser(), socket = page.join(), e = page.elements, text = '提交改动';
+    const publish = (revision, items) => socket.receive({ type: 'data', payload: {
+      type: 'snapshot', desktopBridge: true, revision, status: 'idle', items,
+    } });
+    publish(1, []);
+    e['proposal-text'].value = text;
+    e['proposal-form'].trigger('submit');
+    assert.deepEqual(page.messages(), [text], 'the immediate local bubble remains until a host receipt');
+    const { requestId } = socket.sent.findLast(message => message.type === 'proposal');
+    const receipt = () => socket.receive({ type: 'data', payload: {
+      type: 'proposal-status', requestId, status, authorId: webcrypto.randomUUID(), authorName: '合成访客', confirmedItemId: null,
+    } });
+    if (receiptFirst) {
+      receipt();
+      assert.deepEqual(page.messages(), [], 'an acknowledged queue entry is not a formal conversation message');
+      assert.equal(e.proposals.children[0].children[0].dataset.status, status);
+      assert.equal(e.proposals.children[0].children[1].textContent, text);
+    }
+    const official = { id: 'native-user', role: 'user', text, author: { id: 'unknown', kind: 'unknown', name: '作者待确认' } };
+    publish(2, [official, reply('合成确认：改动已提交。')]);
+    if (!receiptFirst) receipt();
+    assert.deepEqual(page.messages(), [text, '合成确认：改动已提交。']);
+    assert.equal(e.messages.children[0].children[0].textContent, 'Codex 未提供作者信息');
+    socket.close();
+    assert.deepEqual(page.messages(), [text, '合成确认：改动已提交。'], 'disconnect does not restore the duplicate bubble');
+    e['reconnect-button'].trigger('click');
+    const next = page.sockets.at(-1); next.open(); next.receive({ type: 'admitted', guestId: 'returning-guest' });
+    next.receive({ type: 'data', payload: { type: 'snapshot', desktopBridge: true, revision: 1, status: 'idle', items: [official] } });
+    assert.deepEqual(page.messages(), [text]);
+    assert.equal(e.proposals.children[0].children[0].dataset.status, status);
+    assert.equal(socket.sent.filter(message => message.type === 'proposal').length, 1);
+    assert.equal(next.sent.some(message => message.type === 'proposal'), false);
+  }
+});
+
 test('reconnect resets the revision epoch and never automatically replays a guest proposal', () => {
   const page = browser();
   const socket = page.join();
@@ -807,10 +1030,11 @@ test('reconnect resets the revision epoch and never automatically replays a gues
   const reconnected = page.sockets.at(-1);
   reconnected.open();
   snapshot(reconnected, 1, [prompt, reply('not-yet-admitted')]);
-  assert.deepEqual(page.messages(), [prompt.text]);
+  assert.deepEqual(page.messages(), [prompt.text, '合成建议'], 'the uncertain message stays visible as sent');
   reconnected.receive({ type: 'admitted', guestId: 'new-guest' });
   snapshot(reconnected, 1, [prompt, reply('recovered-reply')]);
-  assert.deepEqual(page.messages(), [prompt.text, 'recovered-reply']);
+  assert.deepEqual(page.messages(), [prompt.text, 'recovered-reply', '合成建议']);
+  assert.equal(page.elements.messages.children.at(-1).children[2].dataset.status, 'unknown');
   assert.deepEqual(reconnected.sent.map(message => message.type), ['join', 'snapshot-request']);
 });
 
@@ -854,7 +1078,7 @@ test('human authors display actual room names, roles and distinct bubble classes
   ] } });
   const articles = page.elements.messages.children;
   assert.deepEqual(articles.map(a => a.children[0].textContent), ['阿明 · 分享者', '小林 · 协作者', '历史消息 · 作者未知',
-    'Codex 未提供作者信息', '小吴 · 协作者', 'Codex']);
+    'Codex 未提供作者信息', 'Codex 未提供作者信息', 'Codex']);
   assert.match(articles[0].className, /message-host/);
   assert.match(articles[1].className, /message-guest/);
   assert.match(articles[2].children[0].className, /message-author-historical/);
@@ -1840,6 +2064,30 @@ test('activity cards are lazy, literal, revision-bound and revoke on snapshot re
   assert.equal(page.elements.messages.children.length, 0);
 });
 
+test('unreadable file changes warn in place and leave valid patches expandable', () => {
+  const page = browser(), socket = page.join(), partialId = '2'.repeat(64);
+  const warning = { role: 'activity', kind: 'diff', text: '文件变更', status: 'completed', invalidChanges: true };
+  socket.receive({ type: 'data', payload: { type: 'snapshot', revision: 1, status: 'idle', capabilities: ['activity-details'], items: [
+    { ...warning, id: 'unreadable-diff', detailId: '1'.repeat(64), summary: { fileCount: 0, added: 0, removed: 0, remaining: 0, files: [] } },
+    { ...warning, id: 'partial-diff', detailId: partialId, summary: { fileCount: 1, added: 1, removed: 0, remaining: 0,
+      files: [{ path: 'valid.txt', added: 1, removed: 0 }] } },
+  ] } });
+  const [unreadable, partial] = nodesByClass(page.elements.messages, 'activity-summary');
+  assert.match(unreadable.textContent, /文件变更.*记录格式异常/);
+  assert.equal(unreadable.disabled, true);
+  unreadable.trigger('click');
+  assert.equal(socket.sent.some(message => message.type === 'activity-request'), false);
+
+  assert.match(partial.textContent, /可查看 1 个文件.*部分记录格式异常/);
+  partial.trigger('click');
+  assert.deepEqual(socket.sent.at(-1), { type: 'activity-request', activityId: partialId });
+  socket.receive({ type: 'data', payload: { type: 'activity-chunk', activityId: partialId, mime: 'application/json', index: 0, total: 1,
+    data: Buffer.from(JSON.stringify({ kind: 'diff', files: [{ path: 'valid.txt', kind: 'add', diff: '+valid' }] })).toString('base64') } });
+  nodesByClass(page.elements.messages, 'activity-file-toggle')[0].trigger('click');
+  assert.match(nodesByClass(page.elements.messages, 'diff-preview')[0].textContent, /\+valid/);
+  assert.match(partial.textContent, /部分记录格式异常/);
+});
+
 test('activity disclosure stays collapsed by default and respects toggles while loading and across revisions', () => {
   const page = browser(), socket = page.join(), firstId = '1'.repeat(64), nextId = '2'.repeat(64);
   const find = (node, className) => node.className?.split(' ').includes(className) ? node : node.children.map(child => find(child, className)).find(Boolean);
@@ -2063,6 +2311,7 @@ test('completed work folds only known commentary and tools while final, unknown 
   const group = nodesByClass(page.elements.messages, 'work-group')[0];
   assert.equal(group.children[0]['aria-expanded'], 'false'); assert.equal(group.children[1].hidden, true);
   assert.match(group.children[0].textContent, /用时 7m 58s/);
+  assert.equal(nodesByClass(page.elements.messages, 'turn-duration').length, 0);
   assert.doesNotMatch(page.elements.messages.textContent, /合成过程说明/);
   assert.match(page.elements.messages.textContent, /最终结果必须始终显示/);
   assert.match(page.elements.messages.textContent, /未知阶段的正文继续显示/);
@@ -2075,6 +2324,30 @@ test('completed work folds only known commentary and tools while final, unknown 
   nodesByClass(group, 'activity-summary')[0].trigger('click');
   assert.deepEqual(socket.sent.at(-1), { type: 'activity-request', activityId });
   update(2); assert.equal(nodesByClass(page.elements.messages, 'work-group')[0].children[0]['aria-expanded'], 'true');
+});
+
+test('completed turns without foldable work show one elapsed time after their visible content', () => {
+  const page = browser({ markdown: true }), socket = page.join();
+  const planTurn = 'a'.repeat(64), replyTurn = 'b'.repeat(64), pendingTurn = 'c'.repeat(64);
+  const items = [
+    { ...prompt, turnId: planTurn, turnStatus: 'completed', turnDurationMs: 149 },
+    { id: 'plan', role: 'activity', kind: 'plan', text: '执行计划', detailId: 'd'.repeat(64), turnId: planTurn },
+    { id: 'question', role: 'user', text: '普通问题', turnId: replyTurn, turnStatus: 'completed', turnDurationMs: 2050 },
+    { id: 'reply', role: 'assistant', phase: 'final_answer', text: '普通回答', turnId: replyTurn },
+    { id: 'pending', role: 'user', text: '仍在处理', turnId: pendingTurn, turnStatus: 'running', turnDurationMs: 10000 },
+    { id: 'without-timing', role: 'assistant', text: '没有用时的历史回答', turnId: 'e'.repeat(64), turnStatus: 'completed' },
+  ];
+  socket.receive({ type: 'data', payload: { type: 'snapshot', revision: 1, status: 'running', capabilities: ['activity-details'], items } });
+
+  const content = page.elements.messages.children;
+  for (const [id, label] of [['plan', '用时 0s'], ['reply', '用时 2s']]) {
+    const index = content.findIndex(node => node.dataset.messageId === id);
+    assert.ok(index >= 0);
+    assert.equal(content[index + 1].className, 'turn-duration');
+    assert.equal(content[index + 1].textContent, label);
+  }
+  assert.equal(nodesByClass(page.elements.messages, 'turn-duration').length, 2);
+  assert.equal(nodesByClass(page.elements.messages, 'work-group').length, 0);
 });
 
 test('running work is visible, completion folds untouched work and manual disclosure remains stable', () => {
@@ -2225,7 +2498,7 @@ test('relay-visible frames carry no transcript, proposal text, display name or i
   const relayView = JSON.stringify(socket.frames);
   for (const secret of ['私密的合成建议', '合成访客', KEY]) assert.equal(relayView.includes(secret), false, secret);
   assert.deepEqual([...new Set(socket.frames.map(frame => frame.type))].sort(), ['hello', 'join', 'sealed']);
-  assert.deepEqual(page.messages().at(-1), '私密的合成回复');
+  assert.deepEqual(page.messages().slice(-2), ['私密的合成回复', '私密的合成建议'], 'the sent message shows after the reply');
 });
 
 test('an invitation without its key never connects, and a missing crypto bundle fails closed', () => {

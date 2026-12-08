@@ -5,6 +5,8 @@ import { parseArgs, promisify } from 'node:util';
 import { execFile } from 'node:child_process';
 import { AppControl } from '../lib/app-control.mjs';
 import { SharingService } from '../lib/sharing-service.mjs';
+import { ensureClaudeCodePlugin } from '../lib/claude-plugin-install.mjs';
+import { ensureCodexAgentPlugin } from '../lib/desktop-app-launcher.mjs';
 import { RpcClient } from '../lib/rpc.mjs';
 import { processIdentity, binaryVersion } from '../lib/runtime.mjs';
 import { BackgroundService, connectBackground } from '../lib/background-service.mjs';
@@ -73,7 +75,11 @@ const checkedWindowsTunnel = async (url, options) => {
 const appPath = values['desktop-app'] ?? '/Applications/ChatGPT.app';
 let service, control;
 const makeService = ({ persistentLan = false } = {}) => new SharingService({ mode: 'host', resourceRoot: values['resource-root'], runtimeDir: values['runtime-dir'],
+  ...(process.env.CO2_DIAGNOSTICS_VERSION ? { diagnosticsAppInfo: { version: process.env.CO2_DIAGNOSTICS_VERSION,
+    build: process.env.CO2_DIAGNOSTICS_BUILD, channel: process.env.CO2_DIAGNOSTICS_CHANNEL } } : {}),
   cliPath: values.cli, cloudflaredPath: values.cloudflared, lazyPublic: true, appPath, attach: values.attach,
+  // Host plugins (co2-host/1) connect on every platform.
+  ...(values.attach ? { hostPlugins: true } : {}),
   ...(values.daemon ? { deferDesktop: true, recoverStaleLease: true, persistentLan } : {}),
   ...(windows ? {
     deferDesktop: true,
@@ -88,10 +94,17 @@ const makeService = ({ persistentLan = false } = {}) => new SharingService({ mod
       service.emit('resource', { kind: 'desktop-thread', threadId });
     },
   } : {}),
-  intranetOnly: values['intranet-only'], lanAddress: values['lan-address'] }, windows ? { startTunnel: checkedWindowsTunnel } : {});
+  intranetOnly: values['intranet-only'], lanAddress: values['lan-address'] }, {
+    ...(values.attach ? { ensureClaudeCodePlugin, ensureCodexAgentPlugin } : {}),
+    ...(windows ? { startTunnel: checkedWindowsTunnel } : {}),
+  });
 let loginRpc;
 const safeError = message => Object.assign(new Error(message), { safeMessage: message });
 const command = async (service, type) => {
+    if (type === 'collect-diagnostics') {
+      const { fileName, eventCount } = await service.collectDiagnostics();
+      return { fileName, eventCount };
+    }
     if (type === 'check-network') {
       if (service.getNetwork().intranetOnly) await service.checkConnection(); else await service.monitor?.check();
       return { ok: true };

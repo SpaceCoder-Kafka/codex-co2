@@ -2,9 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { MessageAuthors } from '../lib/message-authors.mjs';
 import { displayName } from '../lib/display-name.mjs';
-import { createHash } from 'node:crypto';
-import { NATIVE_INPUT_DIGEST, NATIVE_INPUT_ID } from '../lib/user-presentation.mjs';
+import { createHash, randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
+import { NATIVE_INPUT_DIGEST, NATIVE_INPUT_ID, DISPLAY_ONLY_INPUT } from '../lib/user-presentation.mjs';
 import { SharedRoom, secret } from '../lib/host.mjs';
+import { GuestPermissions } from '../lib/guest-permissions.mjs';
+import { boundedSnapshot } from '../lib/scoped-thread.mjs';
+import { sealIncoming } from './helpers/e2ee-peers.mjs';
 
 const guest = { id: 'room-local-guest-1', name: '小林', kind: 'guest' };
 const user = (id, text) => ({ id, role: 'user', text });
@@ -81,9 +86,130 @@ test('identical messages cannot be assigned by text alone and later ambiguity re
   f.add('candidate-a', '相同正文');
   f.authors.complete(record, { id: 'busy' });
   assert.deepEqual(f.author('candidate-a'), guest);
+  assert.equal(f.authors.confirmedItemId('request-1', guest.id), 'candidate-a');
+  assert.equal(f.authors.confirmedItemId('request-1', 'different-member'), null);
   f.add('candidate-b', '相同正文');
   assert.equal(f.author('candidate-a').name, '作者待确认');
   assert.equal(f.author('candidate-b').kind, 'unknown');
+  assert.equal(f.authors.confirmedItemId('request-1', guest.id), null);
+});
+
+test('formal receipts follow visible snapshots and go only to the submitting member', async t => {
+  const turns = [{ id: 'synthetic-history', status: 'completed', items: [
+    { id: 'synthetic-history-item', type: 'message', role: 'assistant', text: 'Synthetic history' },
+  ] }];
+  const calls = [];
+  const session = Object.assign(new EventEmitter(), {
+    provider: { id: 'synthetic', name: 'Synthetic host' },
+    supports: () => false,
+    read: async () => ({ title: 'Synthetic thread', status: 'idle', turns }),
+    async deliver(request) {
+      assert.equal(request.check(), true);
+      return new Promise(resolve => calls.push({ request, ack: receipt => resolve(receipt ?? { outcome: 'queued', deliveryId: request.deliveryId }) }));
+    },
+    close() {},
+  });
+  const room = new SharedRoom({ relayUrl: 'http://127.0.0.1:5000', registrationSecret: secret(), threadId: 'synthetic',
+    permissions: new GuestPermissions() });
+  t.after(() => room.close());
+  const sealed = sealIncoming(room);
+  const frames = [];
+  room.scheduleSnapshot = () => {}; // Each guest deliberately requests its next snapshot.
+  room.connect = async () => {
+    room.state = 'online';
+    room.ws = { readyState: 1, bufferedAmount: 0, send: data => frames.push(sealed.open(JSON.parse(data))), close() {} };
+  };
+  await room.start({ openHostSession: () => session });
+  const resumeHash = '1'.repeat(43);
+  room.receive({ type: 'join-request', guestId: 'origin', name: '同名访客', resumeHash });
+  room.admit('origin', true);
+  room.receive({ type: 'join-request', guestId: 'observer', name: '同名访客', resumeHash: '2'.repeat(43) });
+  room.admit('observer', true);
+  const member = room.guests.get('origin').participantId;
+  const send = (guestId, payload) => room.receive({ type: 'guest-message', guestId, payload });
+  const snapshot = guestId => send(guestId, { type: 'snapshot-request' });
+  const receipts = (guestId, id) => frames.filter(frame => frame.guestId === guestId && frame.payload?.type === 'proposal-status'
+    && frame.payload.requestId === id && ['queued', 'accepted'].includes(frame.payload.status)).map(frame => frame.payload.confirmedItemId);
+  const until = async predicate => {
+    for (let attempt = 0; attempt < 40; attempt++) {
+      if (predicate()) return;
+      await delay(5);
+    }
+    assert.fail('Timed out awaiting synthetic proposal delivery');
+  };
+  const first = randomUUID(), second = randomUUID(), input = 'Unmodified synthetic input';
+  const addMessage = (id, delivery, display = input) => {
+    turns.push({ id: `turn-${id}`, status: 'completed', items: [
+      { id, type: 'message', role: 'user', text: display, inputId: delivery.request.deliveryId,
+        inputDigest: createHash('sha256').update(input).digest('hex') },
+    ] });
+  };
+  room.setRequireApproval(true);
+  send('origin', { type: 'proposal', requestId: first, text: input });
+  const status = name => frames.findLast(frame => frame.guestId === 'origin' && frame.payload?.requestId === first
+    && frame.payload.status === name)?.payload;
+  assert.equal(status('pending')?.confirmedItemId, null);
+  const decision = room.decide(`${member}:${first}`, true);
+  assert.equal(status('processing')?.confirmedItemId, null);
+  await until(() => calls.length === 1);
+  addMessage('first-visible-item', calls[0], 'Projected display text');
+  await room.thread.refresh();
+  snapshot('origin');
+  assert.equal(frames.findLast(frame => frame.guestId === 'origin' && frame.payload?.type === 'snapshot').payload.items.at(-1).author.kind, 'unknown');
+  calls[0].ack();
+  await decision;
+  assert.deepEqual(receipts('origin', first), [null]);
+  snapshot('origin');
+  assert.deepEqual(receipts('origin', first), [null, 'first-visible-item']);
+  const firstReceipt = frames.findIndex(frame => frame.payload?.confirmedItemId === 'first-visible-item');
+  assert.ok(frames.slice(0, firstReceipt).some(frame => frame.guestId === 'origin' && frame.payload?.type === 'snapshot'
+    && frame.payload.items.some(item => item.id === 'first-visible-item' && item.author?.id === member)));
+  snapshot('origin');
+  assert.deepEqual(receipts('origin', first), [null, 'first-visible-item']);
+
+  room.setRequireApproval(false);
+  send('origin', { type: 'proposal', requestId: second, text: input });
+  await until(() => calls.length === 2);
+  calls[1].ack({ outcome: 'delivered', turnId: 'turn-second-visible-item', inputId: calls[1].request.deliveryId });
+  await until(() => receipts('origin', second).length > 0);
+  assert.deepEqual(receipts('origin', second), [null]);
+  assert.ok(frames.some(frame => frame.guestId === 'origin' && frame.payload?.requestId === second && frame.payload.status === 'accepted'));
+  addMessage('second-visible-item', calls[1]);
+  await room.thread.refresh();
+  snapshot('origin');
+  assert.deepEqual(receipts('origin', second), [null, 'second-visible-item']);
+
+  addMessage('ambiguous-native-item', calls[0]);
+  await room.thread.refresh();
+  snapshot('origin');
+  assert.deepEqual(receipts('origin', first), [null, 'first-visible-item', null]);
+  assert.deepEqual(receipts('origin', second), [null, 'second-visible-item']);
+  room.receive({ type: 'guest-left', guestId: 'origin' });
+  room.receive({ type: 'join-request', guestId: 'resumed', name: '同名访客', resumeHash });
+  assert.equal(room.guests.get('resumed').participantId, member);
+  assert.deepEqual(receipts('resumed', first), [null]);
+  assert.deepEqual(receipts('resumed', second), ['second-visible-item']);
+  send('resumed', { type: 'proposal', requestId: second, text: input });
+  assert.deepEqual(receipts('resumed', second), ['second-visible-item', 'second-visible-item']);
+  assert.equal(calls.length, 2, 'old requests never dispatch again');
+  for (let index = 0; index < 6; index++) {
+    turns.push({ id: `oversized-turn-${index}`, status: 'completed', items: [
+      { id: `oversized-item-${index}`, type: 'message', role: 'assistant', text: 'a'.repeat(16000) },
+    ] });
+  }
+  await room.thread.refresh();
+  snapshot('resumed');
+  assert.deepEqual(receipts('resumed', second), ['second-visible-item', 'second-visible-item']);
+  const clipped = frames.findLast(frame => frame.guestId === 'resumed' && frame.payload?.type === 'snapshot').payload;
+  assert.equal(clipped.historyTruncated, true);
+  assert.equal(clipped.items.some(item => item.id === 'second-visible-item'), false);
+  room.receive({ type: 'join-request', guestId: 'same-member-new-connection', name: '同名访客', resumeHash });
+  assert.equal(room.guests.get('same-member-new-connection').participantId, member);
+  assert.deepEqual(receipts('same-member-new-connection', second), [null]);
+  const disclosed = frames.filter(frame => frame.payload?.type === 'snapshot' || frame.guestId === 'observer');
+  for (const value of [first, second, ...calls.map(({ request }) => request.deliveryId), 'confirmedItemId']) {
+    assert.equal(JSON.stringify(disclosed).includes(value), false);
+  }
 });
 
 test('two concurrent same-text submissions stay unknown; response item IDs can disambiguate', () => {
@@ -223,21 +349,55 @@ test('confirmed queue receipts recover the same-text authors by exact original i
   assert.deepEqual(authors.decorate(fromDesktop).map(item => item.author.name), ['历史消息 · 作者未知', guest.name, other.name]);
 });
 
-test('a unique known queue receipt keeps its name beside the readback after reopening, without changing authorship', () => {
-  const f = fixture();
-  f.add('older', '相同正文');
-  const record = f.authors.begin('request', '相同正文', guest, { clientUserMessageId: 'client-id' });
-  f.add('readback', '相同正文');
-  assert.equal(f.authors.decorate(f.items).at(-1).receiptName, undefined);
+test('one same-text owner readback stays unknown while the guest is queued, then the exact native input resolves', () => {
+  const f = fixture(), text = '相同正文';
+  const record = f.authors.begin('request', text, guest, { clientUserMessageId: 'client-id' });
   f.authors.queued(record);
+  f.add('owner-readback', text, 'owner-turn');
+  assert.equal(f.author('owner-readback').kind, 'unknown');
+  assert.equal(Object.hasOwn(f.authors.decorate(f.items).at(-1), 'receiptName'), false);
+
   const reopened = new MessageAuthors('新分享者', { evidence: JSON.parse(JSON.stringify(f.authors.checkpoint())) });
+  const before = reopened.decorate(f.items).at(-1);
+  assert.equal(before.author.kind, 'unknown');
+  assert.equal(Object.hasOwn(before, 'receiptName'), false);
+
+  const readback = native('guest-readback', text, text, 'client-id');
+  f.items.push(readback);
+  f.turns.set(readback.id, 'guest-turn');
+  reopened.observe(f.items, f.turns);
   const rows = reopened.decorate(f.items);
-  assert.equal(rows.find(i => i.id === 'older').receiptName, undefined);
-  assert.equal(rows.at(-1).receiptName, '小林');
-  assert.equal(rows.at(-1).author.kind, 'unknown');
+  assert.equal(rows.find(item => item.id === 'owner-readback').author.kind, 'host');
+  assert.deepEqual(rows.at(-1).author, guest);
+  assert.ok(rows.every(item => !Object.hasOwn(item, 'receiptName')));
   assert.ok(!JSON.stringify(rows).includes('client-id'));
-  f.add('same-text-again', '相同正文');
-  assert.ok(f.authors.decorate(f.items).every(i => i.receiptName === undefined));
+});
+
+test('bounded snapshots discard a stale transcript receipt name without losing its message', () => {
+  const stale = { ...user('known-row', '合成输入'), receiptName: guest.name };
+  const snapshot = boundedSnapshot({ title: '专用测试', items: [stale] });
+  assert.deepEqual(snapshot.items, [user('known-row', '合成输入')]);
+});
+
+test('a display-only user message cannot inherit a same-text native queue receipt', () => {
+  const f = fixture(), text = '同一段显示内容';
+  const delivery = f.authors.begin('request', text, guest, { clientUserMessageId: 'client-input' });
+  f.authors.queued(delivery);
+  const displayed = { ...user('display-only', text), [DISPLAY_ONLY_INPUT]: true };
+  f.items.push(displayed);
+  f.turns.set(displayed.id, 'busy');
+  f.authors.observe(f.items, f.turns, null, new Set([displayed.id]));
+  const projected = f.authors.decorate(f.items).at(-1);
+  assert.equal(projected.author.kind, 'unknown');
+  assert.equal(projected.receiptName, undefined);
+  assert.ok(f.authors.checkpoint().entries.every(([id]) => id !== displayed.id));
+
+  const actual = native('real-input', text, text, 'client-input');
+  f.items.push(actual);
+  f.turns.set(actual.id, 'busy');
+  f.authors.observe(f.items, f.turns);
+  assert.deepEqual(f.author(actual.id), guest);
+  assert.equal(f.authors.decorate(f.items).at(-1).receiptName, undefined);
 });
 
 test('identical submissions from distinct guests and foreign native IDs never get a receipt label', () => {
@@ -246,11 +406,14 @@ test('identical submissions from distinct guests and foreign native IDs never ge
   const second = f.authors.begin('second', '相同正文', other, { clientUserMessageId: 'second-id' });
   f.authors.queued(first);
   f.add('readback', '相同正文');
+  assert.equal(f.author('readback').kind, 'unknown');
   assert.equal(f.authors.decorate(f.items).at(-1).receiptName, undefined);
   f.authors.discard('second');
-  assert.equal(f.authors.decorate(f.items).at(-1).receiptName, '小林');
+  assert.equal(f.author('readback').kind, 'unknown');
+  assert.equal(f.authors.decorate(f.items).at(-1).receiptName, undefined);
   f.items.at(-1)[NATIVE_INPUT_ID] = second.clientUserMessageId;
   f.authors.observe(f.items, f.turns);
+  assert.equal(f.author('readback').kind, 'host');
   assert.equal(f.authors.decorate(f.items).at(-1).receiptName, undefined);
 });
 
@@ -332,6 +495,21 @@ test('changed native original input cannot inherit a host claim under unchanged 
   item[NATIVE_INPUT_DIGEST] = native('x', 'x', '另一份输入')[NATIVE_INPUT_DIGEST];
   f.authors.observe(f.items, f.turns);
   assert.equal(f.author(item.id).kind, 'unknown');
+});
+
+test('an older display digest does not preserve authorship after native evidence changes', () => {
+  const f = fixture(), original = 'Original queued input', display = 'Projected input';
+  const delivery = f.authors.begin('request', original, guest, { clientUserMessageId: 'native-id' });
+  f.authors.queued(delivery);
+  const row = native('projected', display, display, 'native-id');
+  f.items.push(row); f.turns.set(row.id, 'new-turn');
+  f.authors.observe(f.items, f.turns, row.id);
+  assert.equal(f.author(row.id).kind, 'host', 'older reads treated the display digest as proof of a separate host input');
+
+  const restored = new MessageAuthors('Restored owner', { evidence: JSON.parse(JSON.stringify(f.authors.checkpoint())) });
+  f.items[f.items.length - 1] = native(row.id, display, original, 'native-id');
+  restored.observe(f.items, f.turns);
+  assert.equal(restored.decorate(f.items).at(-1).author.kind, 'unknown', 'conflicting historical evidence is cleared');
 });
 
 test('a server display ID without native input identity cannot exclude a lost guest dispatch', () => {

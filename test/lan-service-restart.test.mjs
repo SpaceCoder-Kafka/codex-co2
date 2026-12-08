@@ -211,8 +211,8 @@ for (const crash of [false, true]) test(`returning LAN members reopen the same i
   const removedId = await admit(removed);
   local.send({ type: 'remove-guest', roomId: room.roomId, guestId: removedId });
   await until(() => !room.guests.has(removedId));
-  local.send({ type: 'set-message-policy', roomId: room.roomId, requireApproval: true });
-  await until(() => room.requireApproval);
+  local.send({ type: 'set-message-approval', role: 'visitor', required: true });
+  await until(() => room.view().requireApproval);
 
   const file = path.join(f.runtimeDir, 'lan-invite-recovery.json');
   const checkpoint = await fs.readFile(file, 'utf8');
@@ -249,7 +249,7 @@ for (const crash of [false, true]) test(`returning LAN members reopen the same i
   assert.equal(second.owner.rooms.size, 1);
   assert.equal(target.view().inviteUrl, room.view().inviteUrl);
   assert.equal(target.inviteExpiresAt, room.inviteExpiresAt);
-  assert.equal(target.requireApproval, true);
+  assert.equal(target.view().requireApproval, true);
   assert.ok([...target.guests.values()].some(g => g.participantId === participant));
   const outsider = await join(secret());
   const pending = await until(() => outsider.messages.find(m => m.type === 'pending'));

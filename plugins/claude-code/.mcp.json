@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "co2": {
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/server/co2-agent-mcp.mjs"]
+    }
+  }
+}

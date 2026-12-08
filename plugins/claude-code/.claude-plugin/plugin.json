@@ -1,0 +1,14 @@
+{
+  "name": "co2",
+  "version": "0.4.0",
+  "description": "Join a Codex or Claude Code conversation shared through Codex Co²: read it and submit messages that the sharer confirms.",
+  "author": {
+    "name": "Codex Co²"
+  },
+  "license": "MIT",
+  "keywords": [
+    "codex",
+    "collaboration",
+    "mcp"
+  ]
+}

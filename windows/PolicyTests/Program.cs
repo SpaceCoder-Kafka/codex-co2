@@ -33,6 +33,34 @@ foreach (var raw in new[] { "http://127.0.0.1/", "http://localhost:31001/", "htt
 var valid = JsonSerializer.SerializeToElement(new { requestId = "copy-1", url = "https://synthetic.example/" + fragment });
 Check(Policy.CopyRequest(valid, out var id, out _) && id == "copy-1");
 Check(!Policy.CopyRequest(JsonSerializer.SerializeToElement(new { requestId = "copy-1", url = "https://synthetic.example/" + fragment, extra = true }), out _, out _));
+Check(Policy.ProjectLink("issues") == Policy.Repository + "/issues/new?template=bug_report.yml");
+Check(Policy.ProjectLink("https://untrusted.example/") is null);
+Check(Policy.DiagnosticsRequest(JsonSerializer.SerializeToElement(new { action = "collect", requestId = 1 }), out var diagnosticsId) && diagnosticsId == 1);
+foreach (var value in new object[] { 0, -1, 1_000_000_001, 1.5, true, "1" })
+    Check(!Policy.DiagnosticsRequest(JsonSerializer.SerializeToElement(new { action = "collect", requestId = value }), out _));
+Check(!Policy.DiagnosticsRequest(JsonSerializer.SerializeToElement(new { action = "collect", requestId = 1, path = "synthetic" }), out _));
+var diagnosticRuntime = Path.Combine(Path.GetTempPath(), "co2-native-diagnostics-" + Guid.NewGuid().ToString("N"), ".coop");
+try
+{
+    var exports = Path.Combine(diagnosticRuntime, "diagnostics", "exports");
+    Directory.CreateDirectory(exports);
+    var exportName = "Codex-Co2-diagnostics-20261205T010203Z-0123abcd.json";
+    File.WriteAllText(Path.Combine(exports, exportName), "{}");
+    Check(Policy.DiagnosticsFile(exportName, diagnosticRuntime, out var exported) && exported == Path.Combine(exports, exportName));
+    foreach (var name in new[] { "../" + exportName, "nested/" + exportName, exportName + "\n", exportName + ".tmp", "chosen.json",
+        "Codex-Co2-diagnostics-20261205T010203Z-ABCDEF01.json", "Codex-Co2-diagnostics-20261205T010204Z-0123abcd.json" })
+        Check(!Policy.DiagnosticsFile(name, diagnosticRuntime, out _));
+    if (!OperatingSystem.IsWindows())
+    {
+        var alias = "Codex-Co2-diagnostics-20261205T010205Z-0123abcd.json";
+        File.CreateSymbolicLink(Path.Combine(exports, alias), Path.Combine(exports, exportName));
+        Check(!Policy.DiagnosticsFile(alias, diagnosticRuntime, out _));
+        Directory.Move(exports, exports + ".original");
+        Directory.CreateSymbolicLink(exports, exports + ".original");
+        Check(!Policy.DiagnosticsFile(exportName, diagnosticRuntime, out _));
+    }
+}
+finally { Directory.Delete(Path.GetDirectoryName(diagnosticRuntime)!, true); }
 var runtime = Path.GetFullPath("synthetic runtime");
 var marketplace = Path.Combine(runtime, "desktop-app-plugin", ".agents", "plugins", "marketplace.json");
 var runtimeId = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(runtime)))[..12].ToLowerInvariant();

@@ -53,15 +53,18 @@ test('shutdown attempts all cleanup but never reports stopped when a resource ca
   assert.equal(phases.includes('stopped'), false);
 });
 
-test('host reloads its persisted sharing limit after service restart without starting public access', async t => {
+test('host reloads sharing limit and Agent approval after service restart without starting public access', async t => {
   const f = await fixture(t); await f.service.start();
-  assert.deepEqual(f.ownerOptions.managerSettings.get(), { shareLimit: 10 });
-  await f.ownerOptions.managerSettings.setShareLimit(null); await f.service.close();
+  assert.deepEqual(f.ownerOptions.managerSettings.get(), { shareLimit: 10, messageApproval: { visitor: false, agent: true } });
+  await f.ownerOptions.managerSettings.setShareLimit(null);
+  await f.ownerOptions.managerSettings.setMessageApproval('agent', false);
+  await f.service.close();
   let settings;
   const restarted = new SharingService(f.service.options, { ...f.service.dependencies,
     startOwner: async options => { settings = options.managerSettings.get(); return { url: 'http://127.0.0.1:1', revokeAll() {}, close: async () => {} }; } });
   f.services.push(restarted); await restarted.start();
-  assert.deepEqual(settings, { shareLimit: null }); assert.equal(f.counts.tunnel, 0);
+  assert.deepEqual(settings, { shareLimit: null, messageApproval: { visitor: false, agent: false } });
+  assert.equal(f.counts.tunnel, 0);
 });
 
 test('host wires private author evidence through service restart without opening a conversation or public relay', async t => {
@@ -80,6 +83,70 @@ test('failed public startup is retryable and does not prevent the local manageme
   await assert.rejects(f.ownerOptions.ensureRelay(), /offline/);
   assert.equal(f.service.status.phase, 'ready');
   assert.equal(await f.ownerOptions.ensureRelay(), 'https://synthetic.example'); assert.equal(f.counts.tunnel, 2);
+});
+
+test('first public startup rejects an exited tunnel despite a late successful health response; explicit rebuild retries', async t => {
+  const f = await fixture(t), children = [];
+  let entered, finishHealth;
+  const healthPending = new Promise(resolve => { entered = resolve; });
+  f.service.dependencies.startTunnel = async (_url, options) => {
+    const child = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null });
+    children.push(child); f.counts.tunnel++;
+    options.onSpawn(child);
+    return { child, url: 'https://synthetic.example', close: async () => {
+      f.calls.push('tunnel-close');
+      if (child.exitCode == null) { child.exitCode = 0; child.emit('exit', 0, null); }
+    } };
+  };
+  f.service.dependencies.checkHealth = () => new Promise(resolve => { finishHealth = resolve; entered(); });
+  await f.service.start();
+  const connecting = f.ownerOptions.ensureRelay();
+  const rejected = assert.rejects(connecting, { code: 'PUBLIC_TUNNEL_EXITED' });
+  await healthPending;
+  children[0].exitCode = 23; children[0].emit('exit', 23, null);
+  finishHealth({ ok: true });
+  await rejected;
+  assert.equal(f.service.connection.state, 'unavailable');
+  assert.equal(f.service.status.public, false);
+  assert.equal(f.service.tunnel, undefined);
+  assert.equal(f.counts.tunnel, 1, 'startup failure never silently creates a replacement');
+  assert.equal(f.calls.filter(call => call === 'tunnel-close').length, 1);
+  const report = JSON.parse(await fs.readFile((await f.service.collectDiagnostics()).path));
+  const events = report.events.filter(event => event.event === 'public-tunnel');
+  assert.ok(events.some(event => event.phase === 'failed' && event.exitCode === 23 && event.code === 'PUBLIC_TUNNEL_EXITED'));
+  assert.equal(events.some(event => event.phase === 'ready'), false, 'a dead tunnel cannot become ready');
+  f.service.dependencies.checkHealth = async () => ({ ok: true });
+  await f.ownerOptions.rebuildRelay();
+  assert.equal(f.counts.tunnel, 2);
+  assert.equal(f.service.connection.state, 'online');
+  assert.equal(f.service.tunnel.child, children[1]);
+});
+
+test('a tunnel already exited at handoff and an exit during DNS grace never enter health polling', { timeout: 6000 }, async t => {
+  for (const phase of ['handoff', 'dns-grace']) {
+    const f = await fixture(t);
+    f.service.options.quickTunnelDnsGraceMs = 10000;
+    const child = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null });
+    let spawned, probes = 0;
+    const started = new Promise(resolve => { spawned = resolve; });
+    f.service.dependencies.startTunnel = async (_url, options) => {
+      f.counts.tunnel++;
+      if (phase === 'handoff') child.exitCode = 23;
+      else options.onSpawn(child);
+      spawned();
+      return { child, url: 'https://synthetic.example', close: async () => { f.calls.push('tunnel-close'); } };
+    };
+    f.service.dependencies.checkHealth = async () => { probes++; return { ok: true }; };
+    await f.service.start();
+    const connecting = f.ownerOptions.ensureRelay();
+    const rejected = assert.rejects(connecting, { code: 'PUBLIC_TUNNEL_EXITED' });
+    await started;
+    if (phase === 'dns-grace') { child.exitCode = 23; child.emit('exit', 23, null); }
+    await rejected;
+    assert.equal(probes, 0, phase);
+    assert.equal(f.service.connection.state, 'unavailable', phase);
+    assert.equal(f.calls.filter(call => call === 'tunnel-close').length, 1, phase);
+  }
 });
 
 test('a fresh Quick Tunnel waits before its first DNS probe and closes when cancelled during that wait', async t => {
@@ -203,6 +270,113 @@ test('deferred retry shares an in-flight first handshake without restarting its 
   assert.equal(f.ownerOptions.getDesktopConnection(), null, 'a legacy attachment retains its existing metadata contract');
 });
 
+test('passive bridge checks retain the attachment and an explicit startup retry reaches its interactive action', async t => {
+  const f = await fixture(t); Object.assign(f.service.options, { attach: true, deferDesktop: true });
+  let finish, attaches = 0, checks = 0, reconnects = 0, closes = 0;
+  const info = { transport: 'desktop-app-tools', state: 'connect-required', connected: false };
+  f.service.dependencies.attachDesktop = async () => {
+    attaches++;
+    await new Promise(resolve => { finish = resolve; });
+    return { desktopInfo: info, listThreads: async () => [], checkConnection: async () => { checks++; },
+      reconnect: async () => { reconnects++; info.connected = true; info.state = 'connected'; },
+      close: async () => { closes++; } };
+  };
+  await f.service.start();
+  const initial = f.ownerOptions.listThreads({}, true), click = f.ownerOptions.reconnectDesktop();
+  finish(); await Promise.all([initial, click]);
+  assert.deepEqual([attaches, reconnects, closes], [1, 1, 0]);
+  info.connected = false; info.state = 'install-required';
+  await Promise.all([f.ownerOptions.listThreads({}, true), f.ownerOptions.listThreads({}, true)]);
+  assert.deepEqual([attaches, reconnects, checks, closes], [1, 1, 1, 0]);
+  assert.equal(f.ownerOptions.getDesktopConnection().state, 'install-required');
+  await f.service.close(); assert.equal(closes, 1);
+});
+
+test('catalog queries stay responsive during one shared interactive plugin update and close waits for it', async t => {
+  const f = await fixture(t); Object.assign(f.service.options, { attach: true, deferDesktop: true });
+  let finish, started, attaches = 0, checks = 0, reconnects = 0, closes = 0;
+  const updating = new Promise(resolve => { started = resolve; });
+  const released = new Promise(resolve => { finish = resolve; });
+  const queries = [], info = { transport: 'desktop-app-tools', state: 'update-required', connected: false };
+  const attachment = new EventEmitter();
+  Object.assign(attachment, {
+    desktopInfo: info,
+    listThreads: async options => { queries.push(options); return ['synthetic-catalog']; },
+    checkConnection: async () => { checks++; },
+    reconnect: async () => { reconnects++; info.state = 'installing'; started(); await released; },
+    close: async () => { closes++; },
+  });
+  f.service.dependencies.attachDesktop = async () => { attaches++; return attachment; };
+  await f.service.start();
+  assert.deepEqual(await f.ownerOptions.listThreads({}, true), ['synthetic-catalog']);
+  const first = f.ownerOptions.reconnectDesktop();
+  await updating;
+  const second = f.ownerOptions.reconnectDesktop();
+  try {
+    const catalog = await Promise.race([
+      Promise.all([f.ownerOptions.listThreads({ search: 'ordinary' }), f.ownerOptions.listThreads({ search: 'refresh' }, true)]),
+      new Promise(resolve => setImmediate(() => resolve('blocked'))),
+    ]);
+    assert.deepEqual(catalog, [['synthetic-catalog'], ['synthetic-catalog']]);
+    assert.deepEqual(queries, [{}, { search: 'ordinary' }, { search: 'refresh' }]);
+    assert.deepEqual([attaches, checks, reconnects], [1, 0, 1]);
+    let closed = false;
+    const closing = f.service.close().then(() => { closed = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(closed, false);
+    assert.equal(closes, 0);
+    finish(); await Promise.all([first, second, closing]);
+    assert.equal(closes, 1);
+    for (const event of ['connected', 'disconnected', 'closed', 'state-changed', 'diagnostic']) assert.equal(attachment.listenerCount(event), 0);
+    assert.equal(reconnects, 1, 'shutdown never replays the interactive update');
+  } finally { finish(); await Promise.allSettled([first, second]); }
+});
+
+test('manager open installs both guest plugins independently of each other and the Desktop connection', async t => {
+  const f = await fixture(t);
+  Object.assign(f.service.options, { attach: true, deferDesktop: true, hostPlugins: true, claudeCodeFallback: false, codexProvider: false });
+  const hub = Object.assign(new EventEmitter(), { providers: () => [], close() {} });
+  const claudeAttempts = [], codexAttempts = [];
+  f.service.dependencies.createHostHub = () => hub;
+  f.service.dependencies.attachDesktop = async () => { throw new Error('Codex offline'); };
+  const installer = attempts => options => new Promise((resolve, reject) => {
+    attempts.push({ options, resolve, reject });
+    options.signal.addEventListener('abort', reject, { once: true });
+  });
+  f.service.dependencies.ensureClaudeCodePlugin = installer(claudeAttempts);
+  f.service.dependencies.ensureCodexAgentPlugin = installer(codexAttempts);
+  await f.service.start();
+  const owner = f.ownerOptions;
+  const counts = () => [codexAttempts.length, claudeAttempts.length];
+  assert.deepEqual(counts(), [0, 0], 'background startup does not change any plugin');
+  const status = id => owner.getThreadSources().find(source => source.id === id)?.pluginStatus;
+  await assert.rejects(owner.listThreads({}, true), /Codex offline/);
+  for (const id of ['codex', 'claude-code']) assert.equal(status(id), 'checking');
+  for (const [attempt] of [codexAttempts, claudeAttempts]) {
+    assert.equal(attempt.options.runtimeDir, f.service.p.runtimeDir);
+    assert.equal(attempt.options.resourceRoot, f.root);
+  }
+  const claude = { source: 'claude-code' };
+  assert.deepEqual((await owner.listThreads(claude, true)).threads, []);
+  assert.deepEqual(counts(), [1, 1], 'another manager shares pending installations');
+  claudeAttempts[0].resolve({ status: 'installed' });
+  await f.service.pluginChecks.get('claude-code');
+  assert.equal(status('claude-code'), 'installed');
+  assert.equal(status('codex'), 'checking');
+  codexAttempts[0].reject(new Error('private CLI output'));
+  await f.service.pluginChecks.get('codex');
+  assert.equal(status('codex'), 'failed');
+  await owner.listThreads(claude);
+  assert.deepEqual(counts(), [1, 1], 'ordinary catalog queries do not start another installation');
+  await owner.listThreads(claude, true);
+  codexAttempts[1].resolve({ status: 'disabled' });
+  await f.service.pluginChecks.get('codex');
+  assert.equal(status('codex'), 'disabled');
+  await f.service.close();
+  assert.equal(claudeAttempts[1].options.signal.aborted, true);
+  assert.equal(f.counts.tunnel, 0);
+});
+
 test('Desktop lifecycle events notify every manager without resuming rooms or sending input', async t => {
   for (const deferred of [true, false]) {
     const f = await fixture(t); Object.assign(f.service.options, { attach: true, deferDesktop: deferred });
@@ -293,9 +467,13 @@ test('a retired tunnel exit cannot revoke replacement rooms; an unexpected curre
   assert.equal(f.service.connection.state, 'online');
   const revokes = f.calls.filter(v => v === 'revoke').length;
   children[0].emit('exit'); assert.equal(f.calls.filter(v => v === 'revoke').length, revokes);
-  children[1].emit('exit'); assert.equal(f.calls.filter(v => v === 'revoke').length, revokes + 1);
+  children[1].emit('exit', 23, 'SIGKILL'); assert.equal(f.calls.filter(v => v === 'revoke').length, revokes + 1);
   assert.equal(f.service.connection.state, 'stopped'); assert.equal(f.service.status.public, false);
   assert.equal(f.counts.tunnel, 2, 'a failed tunnel is not automatically replaced');
+  const report = JSON.parse(await fs.readFile((await f.service.collectDiagnostics()).path));
+  const exit = report.events.find(event => event.event === 'public-tunnel' && event.phase === 'stopped');
+  assert.equal(exit.exitCode, 23); assert.equal(exit.signal, 'SIGKILL');
+  assert.ok(report.events.some(event => event.event === 'public-tunnel' && event.operation === 'rebuild-relay'));
 });
 
 test('shutdown during a rebuild cannot create a replacement tunnel after cleanup', async t => {
@@ -337,4 +515,27 @@ test('recovery exists only with the running built-in relay and entry rebuild or 
   const standalone = new SharingService({ mode: 'relay' });
   assert.equal(external.recovery, undefined); assert.equal(standalone.recovery, undefined);
   await external.close(); await standalone.close();
+});
+
+test('manager diagnostics export safe persisted errors and reveal only the generated file', async t => {
+  const f = await fixture(t), revealed = [];
+  f.service.dependencies.revealDiagnosticFile = async file => { revealed.push(file); return true; };
+  await f.service.start();
+  f.ownerOptions.onDiagnostic({ event: 'operation-failure', operation: 'share', code: 'DESKTOP_APP_INCOMPATIBLE',
+    message: 'synthetic-private-content', threadId: 'synthetic-private-id', path: '/synthetic/private', inviteUrl: 'https://invalid/#k=synthetic-secret' });
+  const result = await f.ownerOptions.collectDiagnostics();
+  assert.equal(result.revealed, true);
+  assert.equal(result.path, undefined);
+  assert.match(result.fileName, /^Codex-Co2-diagnostics-\d{8}T\d{6}Z-[a-f0-9]{8}\.json$/);
+  assert.deepEqual(revealed, [path.join(await fs.realpath(f.service.p.runtimeDir), 'diagnostics/exports', result.fileName)]);
+  const report = JSON.parse(await fs.readFile(revealed[0], 'utf8'));
+  assert.equal(report.counts.byCode.DESKTOP_APP_INCOMPATIBLE, 1);
+  assert.equal(report.status.phase, 'ready');
+  assert.equal(report.privacy.automaticUpload, false);
+  assert.doesNotMatch(JSON.stringify(report), /synthetic-private|synthetic-secret|https:\/\//);
+  f.service.dependencies.revealDiagnosticFile = async () => { throw new Error('private native failure'); };
+  const saved = await f.ownerOptions.collectDiagnostics();
+  assert.equal(saved.revealed, false);
+  assert.ok(saved.fileName);
+  assert.equal(f.service.status.phase, 'ready');
 });

@@ -111,6 +111,35 @@ test('automatic LAN rejoin binds both proofs to the stored room, origin, authori
   assert.equal(second.getRestartAuthorization(proof, origin), null);
 });
 
+test('a provider-qualified LAN share restores only its original admitted visitor and session', supported, async t => {
+  const f = await fixture(t), first = await f.open();
+  const sessionId = randomUUID();
+  const source = f.room({ threadId: `claude-code:${sessionId}`, admissionScope: randomUUID() });
+  const other = f.room({ threadId: `test-provider:${sessionId}`, admissionScope: randomUUID() });
+  const visitor = secret(), removed = secret();
+  const member = personal => ({ hash: hash(personal), name: 'Synthetic visitor',
+    participantId: randomUUID(), expiresAt: f.now() + HOUR });
+  const admitted = member(visitor);
+  assert.equal(first.registerRoom(source), true);
+  assert.equal(first.registerRoom(other), true);
+  first.checkpointMembers(source.roomId, source.admissionScope, [admitted, member(removed)]);
+  first.revokeVisitor(source.threadId, hash(removed));
+  first.close({ preserve: true });
+
+  const data = await fs.readFile(f.file, 'utf8');
+  const snapshot = JSON.parse(data);
+  assert.deepEqual(snapshot.rooms.map(room => room.threadId), [source.threadId, other.threadId]);
+  assert.deepEqual(snapshot.rooms[0].members, [admitted]);
+  for (const proof of [source.inviteToken, visitor, removed]) assert.equal(data.includes(proof), false);
+  const reopened = await f.open();
+  const authorization = reopened.getRestartAuthorization({ ...source, sessionId: visitor }, origin);
+  assert.equal(authorization.threadId, source.threadId);
+  assert.equal(authorization.admissionScope, source.admissionScope);
+  assert.deepEqual(authorization.members, [admitted]);
+  assert.equal(reopened.getRestartAuthorization({ ...other, sessionId: visitor }, origin), null);
+  assert.equal(reopened.getRestartAuthorization({ ...source, sessionId: removed }, origin), null);
+});
+
 test('host startup restores only the latest eligible invitation per thread, including rooms with no visitors', supported, async t => {
   const f = await fixture(t), first = await f.open();
   const add = (threadId, extra) => {
@@ -274,7 +303,8 @@ test('an incomplete checkpoint disables all recovery instead of falling back to 
 
 test('private store rejects unsafe permissions, symlinks and malformed or oversized data', supported, async t => {
   const f = await fixture(t);
-  await fs.writeFile(f.file, '{}', { mode: 0o644 });
+  await fs.writeFile(f.file, '{}', { mode: 0o600 });
+  await fs.chmod(f.file, 0o644);
   assert.throws(() => openRecoveryStore(f.file), /停止恢复授权/);
   await fs.chmod(f.file, 0o600);
   await assert.rejects(f.open(), /损坏|格式/);
@@ -345,7 +375,8 @@ test('disabled-start cleanup refuses symlinks and unsafe files without following
   assert.throws(() => clearRecoveryStore(f.file), /停止恢复授权/);
   assert.equal(await fs.readFile(other, 'utf8'), 'synthetic-preserved-content');
   await fs.unlink(f.file);
-  await fs.writeFile(f.file, '{}', { mode: 0o644 });
+  await fs.writeFile(f.file, '{}', { mode: 0o600 });
+  await fs.chmod(f.file, 0o644);
   assert.throws(() => clearRecoveryStore(f.file), /停止恢复授权/);
   assert.equal(fsSync.existsSync(f.file), true);
   await fs.chmod(f.file, 0o600);

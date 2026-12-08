@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { publicSource } from './public-source.mjs';
+import { publicSource, verifyBundledClaudePlugin } from './public-source.mjs';
 import { readWebAssets } from '../lib/web-assets.mjs';
 import { WINDOWS, fileInventory, peArchitecture, sha256 } from './windows-distribution.mjs';
 import { assertProductionDependencies } from './production-dependencies.mjs';
@@ -63,9 +63,10 @@ if (Object.hasOwn(manifest.source.files, 'lib/web-assets.mjs')) {
   generatedWebFiles.add('resources/service/public/vendor/asset-manifest.json');
 }
 const bridgeSource = 'plugins/co2-desktop-bridge/server.mjs';
+verifyBundledClaudePlugin(manifest.source.files, files, 'resources/service/');
 if (Object.hasOwn(manifest.source.files, bridgeSource)
     && files['resources/service/' + bridgeSource] !== manifest.source.files[bridgeSource]) throw new Error('Missing Windows Desktop bridge plugin');
-for (const [relative, digest] of Object.entries(files).filter(([name]) => /^resources\/service\/(lib|owner|public|plugins)\//.test(name))) {
+for (const [relative, digest] of Object.entries(files).filter(([name]) => /^resources\/service\/(lib|owner|public|plugins|\.claude-plugin)\//.test(name))) {
   const name = relative === 'resources/service/owner/app-icon.png' ? 'macos/AppIcon.png' : relative.slice('resources/service/'.length);
   if (Object.hasOwn(manifest.source.files, name)
       ? manifest.source.files[name] !== digest : !generatedWebFiles.has(relative)) throw new Error(`Unreviewed Windows service source: ${name}`);

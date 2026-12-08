@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "co2": {
+      "command": "node",
+      "args": ["./server/co2-agent-mcp.mjs"],
+      "cwd": ".",
+      "env": { "CO2_AGENT_NAME": "Codex" },
+      "startup_timeout_sec": 15,
+      "tool_timeout_sec": 330
+    }
+  }
+}

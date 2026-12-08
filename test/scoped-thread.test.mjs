@@ -200,6 +200,21 @@ test('display-normalized question and plan replies retain guest attribution whil
   }
 });
 
+test('a display-only delivery does not look up native import receipts or reinterpret the body as an input card', async t => {
+  const rpc = new FakeRpc(), calls = [];
+  const text = 'PLEASE IMPLEMENT THIS PLAN:\n合成的展示正文';
+  rpc.thread.turns[0].items.push({ id: 'display-only', type: 'userMessage', displayOnly: true, content: [{ type: 'text', text }] });
+  const bridge = new ScopedThread({ rpc, threadId: THREAD, importAttachments: (role, value) => { calls.push([role, value]); return []; } });
+  t.after(() => bridge.close());
+  await bridge.start();
+  assert.ok(calls.some(([role]) => role === 'user'));
+  assert.ok(calls.every(([, value]) => value !== text));
+  const displayed = bridge.snapshot.items.find(item => item.id === 'display-only');
+  assert.equal(displayed.text, text);
+  assert.equal(displayed.presentation, undefined);
+  assert.equal(displayed.displayOnly, undefined);
+});
+
 test('live item and cumulative turn diffs share one card and old detail scope is revoked after updates and rollback', async t => {
   const { rpc, bridge } = await fixture(t);
   rpc.notification('turn/started', { threadId: THREAD, turn: { id: 'diff-turn', status: 'inProgress' } });
@@ -348,6 +363,98 @@ test('server approvals remain unanswered and only emit minimal owner metadata', 
   assert.deepEqual(pending, [{ type: 'approval-pending', kind: 'item/commandExecution/requestApproval' }]);
   assert.equal(snapshots.length, 0);
   assert.equal(rpc.answers.length, 0);
+});
+
+const nativeActive = (...activeFlags) => ({ type: 'active', activeFlags });
+
+async function approvalFixture(t, status = nativeActive(), localAppServer = true) {
+  const rpc = new FakeRpc();
+  rpc.localAppServer = localAppServer;
+  rpc.thread.status = status;
+  rpc.thread.turns[0].status = 'inProgress';
+  const bridge = new ScopedThread({ rpc, threadId: THREAD });
+  const approvals = [];
+  bridge.on('approval-state', value => approvals.push(value));
+  t.after(() => bridge.close());
+  await bridge.start();
+
+  const changeStatus = (next, threadId = THREAD) => {
+    if (threadId === THREAD) rpc.thread.status = next;
+    rpc.notification('thread/status/changed', { threadId, status: next });
+  };
+  const requestApproval = () => rpc.emit('serverRequest', {
+    id: 7, method: 'item/commandExecution/requestApproval', params: { threadId: THREAD, turnId: 'seed' },
+  });
+  const holdRead = () => {
+    const gate = Promise.withResolvers();
+    rpc.handler = method => {
+      if (method !== 'thread/read') return;
+      rpc.handler = undefined;
+      const response = { thread: structuredClone(rpc.thread) };
+      return gate.promise.then(() => response);
+    };
+    return gate.resolve;
+  };
+  return { rpc, bridge, approvals, changeStatus, requestApproval, holdRead };
+}
+
+test('native aggregate status clears approval while the selected turn is still running', async t => {
+  const { rpc, bridge, approvals, changeStatus, requestApproval } = await approvalFixture(t);
+  changeStatus(nativeActive('waitingOnApproval'), 'another-thread');
+  assert.deepEqual(approvals, []);
+
+  changeStatus(nativeActive('waitingOnApproval'));
+  requestApproval();
+  rpc.notification('serverRequest/resolved', { threadId: THREAD, requestId: 7 });
+  changeStatus(nativeActive(), 'another-thread');
+  changeStatus({ type: 'active' });
+  assert.deepEqual(approvals, [{ pending: true }]);
+
+  changeStatus(nativeActive('waitingOnUserInput'));
+  changeStatus({ type: 'idle' });
+  assert.deepEqual(approvals, [{ pending: true }, { pending: false }]);
+  assert.equal(bridge.snapshot.status, 'running');
+  assert.deepEqual(rpc.answers, []);
+});
+
+test('selected native reads seed approval when attaching during a request', async t => {
+  const { rpc, bridge, approvals } = await approvalFixture(t, nativeActive('waitingOnApproval'));
+  assert.deepEqual(approvals, [{ pending: true }]);
+  rpc.thread.status = nativeActive();
+  await bridge.refresh();
+  assert.deepEqual(approvals, [{ pending: true }, { pending: false }]);
+});
+
+test('an in-flight native read cannot undo a newer approval event or pending request', async t => {
+  const { bridge, approvals, changeStatus, requestApproval, holdRead } = await approvalFixture(t, nativeActive('waitingOnApproval'));
+  const releasePending = holdRead();
+  const stalePending = bridge.refresh();
+  changeStatus(nativeActive());
+  releasePending();
+  await stalePending;
+  assert.deepEqual(approvals, [{ pending: true }, { pending: false }]);
+
+  const releaseClear = holdRead();
+  const staleClear = bridge.refresh();
+  requestApproval();
+  releaseClear();
+  await staleClear;
+  assert.deepEqual(approvals, [{ pending: true }, { pending: false }, { pending: true }]);
+  changeStatus(nativeActive());
+  assert.deepEqual(approvals, [{ pending: true }, { pending: false }, { pending: true }, { pending: false }]);
+});
+
+test('the Desktop explicit approval notification remains authoritative over aggregate status', async t => {
+  const { rpc, bridge, approvals, changeStatus } = await approvalFixture(t, nativeActive(), false);
+  rpc.notification('thread/approval/changed', { threadId: THREAD, pending: true });
+  changeStatus(nativeActive());
+  await bridge.refresh();
+  assert.deepEqual(approvals, [{ pending: true }]);
+
+  rpc.notification('thread/approval/changed', { threadId: THREAD, pending: false });
+  changeStatus(nativeActive('waitingOnApproval'));
+  await bridge.refresh();
+  assert.deepEqual(approvals, [{ pending: true }, { pending: false }]);
 });
 
 test('approved inputs are scoped, preserve native busy semantics, and deduplicate UUIDs', async t => {
@@ -632,6 +739,147 @@ test('reconciled event overlays are released so a subsequent history rollback ca
   rpc.thread.turns.pop();
   await bridge.refresh();
   assert.equal(bridge.snapshot.items.some(item => item.id === answer.id), false);
+});
+
+test('persisted Codex turns with live plans do not fill the live buffer or survive rollback', async t => {
+  const { rpc, bridge } = await fixture(t);
+  const faults = [];
+  bridge.on('fault', fault => faults.push(fault));
+  for (let i = 0; i < 66; i++) {
+    const turnId = `planned-${i}`;
+    const answer = { id: `answer-${i}`, type: 'agentMessage', text: `Persisted answer ${i}` };
+    rpc.notification('turn/started', { threadId: THREAD, turn: { id: turnId } });
+    rpc.notification('turn/plan/updated', { threadId: THREAD, turnId, plan: [{ step: `Live step ${i}`, status: 'completed' }] });
+    rpc.notification('item/completed', { threadId: THREAD, turnId, item: answer });
+    rpc.notification('turn/completed', { threadId: THREAD, turn: { id: turnId, status: 'completed' } });
+    rpc.thread.turns.push({ id: turnId, status: 'completed', itemsView: 'full', items: [answer] });
+    if (bridge.snapshot.status === 'offline') break;
+    await bridge.refresh();
+  }
+  assert.deepEqual(faults, []);
+  assert.equal(bridge.snapshot.status, 'idle');
+  assert.equal(bridge._liveTurns.size, 0);
+  assert.equal(bridge._liveItems, 0);
+  assert.equal(bridge._retainedActivities.size, 64);
+  assert.equal(bridge.snapshot.historyDetailsOmitted, true);
+  const plan = bridge.snapshot.items.find(item => item.id === 'planned-65:plan');
+  assert.equal(JSON.parse((await bridge.readActivity(plan.detailId)).bytes).steps[0].step, 'Live step 65');
+
+  // A changed record with the same ID invalidates the attached activity.
+  rpc.thread.turns.at(-1).items[0].text = 'Replaced persisted answer';
+  await bridge.refresh();
+  assert.equal(bridge.snapshot.items.find(item => item.id === 'answer-65').text, 'Replaced persisted answer');
+  await assert.rejects(bridge.readActivity(plan.detailId), /Unavailable/);
+  rpc.notification('turn/plan/updated', { threadId: THREAD, turnId: 'planned-65', plan: [{ step: 'Late event', status: 'completed' }] });
+  await bridge.refresh();
+  assert.equal(bridge._liveTurns.size, 0);
+  assert.equal(bridge.snapshot.items.some(item => item.id === 'planned-65:plan'), false);
+
+  rpc.thread.turns.splice(-2);
+  await bridge.refresh();
+  rpc.notification('turn/started', { threadId: THREAD, turn: { id: 'planned-64' } });
+  rpc.notification('item/completed', { threadId: THREAD, turnId: 'planned-64',
+    item: { id: 'answer-64', type: 'agentMessage', text: 'Stale event for removed answer' } });
+  assert.equal(bridge.snapshot.items.some(item => ['planned-64:plan', 'answer-64', 'answer-65'].includes(item.id)), false);
+});
+
+test('a cumulative diff reconciles against complete matching native file edits', async t => {
+  const { rpc, bridge } = await fixture(t);
+  const turnId = 'live-cumulative';
+  const edit = { id: 'native-edit', type: 'fileChange', status: 'completed', changes: [{ path: 'fixture.txt', kind: 'update', diff: '-before\n+after' }] };
+  const diff = 'diff --git a/fixture.txt b/fixture.txt\n--- a/fixture.txt\n+++ b/fixture.txt\n@@ -1 +1 @@\n-before\n+after\n';
+  rpc.notification('turn/started', { threadId: THREAD, turn: { id: turnId } });
+  rpc.notification('item/completed', { threadId: THREAD, turnId, item: edit });
+  rpc.notification('turn/diff/updated', { threadId: THREAD, turnId, diff });
+  rpc.notification('turn/completed', { threadId: THREAD, turn: { id: turnId, status: 'completed' } });
+  const turn = { id: turnId, status: 'completed', itemsView: 'full', items: [{ ...edit, changes: [] }] };
+  rpc.thread.turns.push(turn);
+  await bridge.refresh();
+  assert.equal(bridge._liveTurns.size, 1, 'matching IDs alone do not acknowledge a stale file edit');
+  turn.items = [edit];
+  await bridge.refresh();
+  assert.equal(bridge._liveTurns.size, 0);
+  const card = bridge.snapshot.items.find(item => item.kind === 'diff');
+  assert.equal(JSON.parse((await bridge.readActivity(card.detailId)).bytes).files[0].diff, diff);
+
+  turn.items.push({ id: 'another-edit', type: 'fileChange', status: 'completed', changes: [{ path: 'added.txt', kind: 'add', diff: '+new' }] });
+  await bridge.refresh();
+  const updated = bridge.snapshot.items.find(item => item.kind === 'diff');
+  assert.deepEqual(JSON.parse((await bridge.readActivity(updated.detailId)).bytes).files.map(file => file.path), ['fixture.txt', 'added.txt']);
+  await assert.rejects(bridge.readActivity(card.detailId), /Unavailable/);
+
+  rpc.thread.turns.pop();
+  await bridge.refresh();
+  assert.equal(bridge.snapshot.items.some(item => item.kind === 'diff'), false);
+  await assert.rejects(bridge.readActivity(updated.detailId), /Unavailable/);
+});
+
+test('the pinned local Codex file update and its cumulative diff share one entry only with complete evidence', async t => {
+  const cases = [
+    { label: 'one complete edit', expected: 1 },
+    { label: 'more than one file edited', multiple: true },
+    { label: 'patch content differs', different: true, expected: 2 },
+    { label: 'unknown app-server version', version: '0.164.0', expected: 2 },
+    { label: 'abbreviated history', partial: true, expected: 2 },
+    { label: 'subscription starts mid-turn', resumed: true, expected: 2 },
+    { label: 'latest cumulative patch is empty', emptyAfter: true, expected: 2 },
+  ];
+  for (const spec of cases) await t.test(spec.label, async child => {
+    const rpc = new FakeRpc();
+    rpc.localAppServer = true;
+    rpc.initialization = { userAgent: `co2_fixture/${spec.version ?? '0.163.0'} (fixture)` };
+    Object.assign(rpc.thread, { cliVersion: '0.163.0', environments: [{ environmentId: 'local', cwd: '/fixture/repo/sub' }] });
+    const turnId = 'single-file-turn';
+    if (spec.resumed) rpc.thread.turns.push({ id: turnId, status: 'inProgress', items: [] });
+    const bridge = new ScopedThread({ rpc, threadId: THREAD });
+    child.after(() => bridge.close());
+    await bridge.start();
+
+    const patch = '@@ -1 +1 @@\n-before\n+after';
+    const change = (id, path) => ({ id, type: 'fileChange', status: 'completed', changes: [{ path, kind: { type: 'update' }, diff: patch }] });
+    const edits = [change('first-edit', '/fixture/repo/sub/file.txt')];
+    if (spec.multiple) edits.push(change('second-edit', '/fixture/repo/second/file.txt'));
+    const diff = 'diff --git a/sub/file.txt b/sub/file.txt\n--- a/sub/file.txt\n+++ b/sub/file.txt\n'
+      + (spec.different ? patch.replace('+after', '+different') : patch) + '\n';
+    if (!spec.resumed) rpc.notification('turn/started', { threadId: THREAD, turn: { id: turnId } });
+    for (const item of edits) rpc.notification('item/completed', { threadId: THREAD, turnId, item });
+    rpc.notification('turn/diff/updated', { threadId: THREAD, turnId, diff });
+    if (spec.emptyAfter) rpc.notification('turn/diff/updated', { threadId: THREAD, turnId, diff: '' });
+    rpc.notification('turn/completed', { threadId: THREAD, turn: { id: turnId, status: 'completed' } });
+    if (spec.resumed) rpc.thread.turns.pop();
+    rpc.thread.turns.push({ id: turnId, status: 'completed', itemsView: spec.partial ? 'summary' : 'full', items: edits });
+    await bridge.refresh();
+
+    const card = bridge.snapshot.items.find(item => item.kind === 'diff');
+    const files = JSON.parse((await bridge.readActivity(card.detailId)).bytes).files;
+    if (spec.multiple) assert.ok(edits.every(edit => files.some(file => file.path === edit.changes[0].path)));
+    else assert.equal(files.length, spec.expected);
+    if (spec.expected === 1) assert.deepEqual(files[0], { path: 'sub/file.txt', kind: 'update', diff });
+  });
+});
+
+test('full persisted diffs replace live previews and include edits missed by the subscription', async t => {
+  const { rpc, bridge } = await fixture(t);
+  const edit = (id, name, diff, status = 'completed') => ({ id, type: 'fileChange', status, changes: [{ path: name, kind: 'update', diff }] });
+  for (const cumulative of [false, true]) {
+    const turnId = `full-history-${cumulative}`;
+    const finalEdit = edit(`first-${turnId}`, 'first.txt', '-before\n+final');
+    rpc.notification('turn/started', { threadId: THREAD, turn: { id: turnId } });
+    rpc.notification('item/started', { threadId: THREAD, turnId, item: edit(finalEdit.id, 'first.txt', '+draft', 'inProgress') });
+    rpc.notification('item/completed', { threadId: THREAD, turnId, item: finalEdit });
+    if (cumulative) rpc.notification('turn/diff/updated', { threadId: THREAD, turnId,
+      diff: 'diff --git a/first.txt b/first.txt\n--- a/first.txt\n+++ b/first.txt\n@@ -1 +1 @@\n-before\n+final\n' });
+    rpc.notification('turn/completed', { threadId: THREAD, turn: { id: turnId, status: 'completed' } });
+    const items = [finalEdit];
+    if (cumulative) items.push(edit('missing-live-edit', 'second.txt', '+also changed'));
+    rpc.thread.turns.push({ id: turnId, status: 'completed', itemsView: 'full', items });
+    await bridge.refresh();
+    assert.equal(bridge._liveTurns.size, 0);
+    const card = bridge.snapshot.items.findLast(item => item.kind === 'diff');
+    const files = JSON.parse((await bridge.readActivity(card.detailId)).bytes).files;
+    assert.deepEqual(files.map(file => file.path), cumulative ? ['first.txt', 'second.txt'] : ['first.txt']);
+    assert.equal(files[0].diff, '-before\n+final');
+  }
 });
 
 test('unreconciled live overlays have a fixed memory budget and fail closed instead of dropping events', async t => {

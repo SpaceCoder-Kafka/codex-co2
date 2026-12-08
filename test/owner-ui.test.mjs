@@ -18,6 +18,7 @@ class Element {
   setAttribute(name, value) { this[name] = value; }
   getAttribute(name) { return this[name]; }
   removeAttribute(name) { delete this[name]; }
+  addEventListener(name, fn) { this[`on${name}`] = fn; }
   focus() { this.focused = true; if (this.document) this.document.activeElement = this; }
   showModal() { assert.ok(!this.open, 'a second modal must not be opened'); this.open = true; }
   close() { this.open = false; this.onclose?.(); }
@@ -25,7 +26,7 @@ class Element {
   select() { this.selected = true; }
   contains(node) { return this === node || this.children.some(c => c.contains(node)); }
 }
-function browser({ storage = new Map(), nativeLanguage, nativeCopy = 'success', browserClipboard, nativeUpdater = false, nativeBackground = false, backgroundState, appInfo, updateState } = {}) {
+function browser({ storage = new Map(), nativeLanguage, nativeCopy = 'success', browserClipboard, nativeUpdater = false, nativeBackground = false, backgroundState, appInfo, updateState, reducedMotion = false, nativeNotifications = false, nativeDiagnostics = false } = {}) {
   const elements = Object.fromEntries([...html.matchAll(/<(\w+)[^>]*\bid="([^"]+)"[^>]*>/g)].map(m => {
     const node = new Element(m[1]); node.id = m[2];
     for (const attr of m[0].matchAll(/([\w-]+)="([^"]*)"/g)) node.setAttribute(attr[1], attr[2]);
@@ -33,8 +34,8 @@ function browser({ storage = new Map(), nativeLanguage, nativeCopy = 'success', 
     return [m[2], node];
   }));
   elements.rooms.append(new Element());
-  const connection = new Element(), sent = [], copies = [], copyRequests = [], copyTimeouts = new Map(), preferences = [], updates = [], links = [], background = [];
-  let copyTimerSequence = 0;
+  const connection = new Element(), sent = [], copies = [], copyRequests = [], copyTimeouts = new Map(), tipTimeouts = new Map(), searchTimeouts = new Map(), preferences = [], updates = [], links = [], background = [], diagnostics = [];
+  let timerSequence = 0;
   let socket, redacted;
   class Socket {
     static OPEN = 1;
@@ -60,11 +61,12 @@ function browser({ storage = new Map(), nativeLanguage, nativeCopy = 'success', 
       return attribute ? all.filter(e => e.getAttribute(attribute) != null) : [];
     },
     createElement: tag => { const node = new Element(tag); node.document = document; return node; },
+    createElementNS: (_namespace, tag) => document.createElement(tag),
     addEventListener() {},
   };
   for (const node of Object.values(elements).flatMap(descendants)) node.document = document;
   const window = { Co2Messages: messages, co2Language: nativeLanguage, co2AppInfo: appInfo, co2UpdateState: updateState, co2BackgroundState: backgroundState,
-    innerWidth: 1024, innerHeight: 768, addEventListener() {}, open: (...args) => links.push(args), webkit: { messageHandlers: {
+    innerWidth: 1024, innerHeight: 768, addEventListener() {}, matchMedia: () => ({ matches: reducedMotion, addEventListener() {} }), open: (...args) => links.push(args), webkit: { messageHandlers: {
     copyInvite: { postMessage: value => {
       copyRequests.push(JSON.parse(JSON.stringify(value)));
       if (nativeCopy === 'throw') throw new Error('Synthetic native bridge failure');
@@ -75,16 +77,19 @@ function browser({ storage = new Map(), nativeLanguage, nativeCopy = 'success', 
   if (nativeCopy === false) delete window.webkit.messageHandlers.copyInvite;
   if (nativeUpdater) window.webkit.messageHandlers.appUpdates = { postMessage: value => updates.push(JSON.parse(JSON.stringify(value))) };
   if (nativeBackground) window.webkit.messageHandlers.backgroundService = { postMessage: value => background.push(JSON.parse(JSON.stringify(value))) };
+  if (nativeNotifications) window.webkit.messageHandlers.notificationSettings = { postMessage() {} };
+  if (nativeDiagnostics) window.webkit.messageHandlers.diagnosticLogs = { postMessage: value => diagnostics.push(JSON.parse(JSON.stringify(value))) };
   vm.runInNewContext(languageScript + '\n' + script, {
     document,
     WebSocket: Socket, URL, URLSearchParams, location: { hash: '#owner=synthetic-only', pathname: '/' },
     history: { replaceState(_state, _title, url) { redacted = url; } },
     window, navigator: browserClipboard ? { clipboard: browserClipboard } : {},
     setTimeout: (fn, delay) => {
-      if (delay !== 3000) return setTimeout(fn, delay);
-      const id = `synthetic-copy-${++copyTimerSequence}`; copyTimeouts.set(id, fn); return id;
+      const timers = delay === 3000 ? copyTimeouts : delay === 8000 ? tipTimeouts : delay === 200 ? searchTimeouts : null;
+      if (!timers) return setTimeout(fn, delay);
+      const id = `synthetic-timer-${++timerSequence}`; timers.set(id, fn); return id;
     },
-    clearTimeout: id => { if (!copyTimeouts.delete(id)) clearTimeout(id); },
+    clearTimeout: id => { if (!copyTimeouts.delete(id) && !tipTimeouts.delete(id) && !searchTimeouts.delete(id)) clearTimeout(id); },
     localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
   });
   socket.readyState = 1; socket.onopen();
@@ -93,7 +98,8 @@ function browser({ storage = new Map(), nativeLanguage, nativeCopy = 'success', 
   const nodes = () => [...descendants(elements.rooms), ...descendants(elements['room-policies'])];
   const click = text => { const b = nodes().find(e => e.tag === 'button' && e.textContent === text); assert.ok(b, `Missing ${text}`); b.onclick(); };
   const threadRows = () => descendants(elements.threads).filter(e => e.className === 'thread-row');
-  return { elements, socket, sent, copies, copyRequests, copyTimeouts, preferences, updates, links, background, receive, nodes, click, threadRows, window,
+  return { elements, socket, sent, copies, copyRequests, copyTimeouts, tipTimeouts, preferences, updates, links, background, diagnostics, receive, nodes, click, threadRows, window,
+    flushSearches() { for (const [id, fn] of [...searchTimeouts]) { searchTimeouts.delete(id); fn(); } },
     expireCopies() { for (const [id, fn] of [...copyTimeouts]) { copyTimeouts.delete(id); fn(); } },
     acknowledgeCopy(ok, request = copyRequests.at(-1)) { window.co2InviteCopyResult({ requestId: request.requestId, ok }); } };
 }
@@ -116,6 +122,219 @@ test('catalog failure replaces loading with an alert and a successful refresh cl
   page.receive({ type: 'error', operation: 'threads', message });
   assert.equal(page.threadRows().length, 1, 'Previously loaded rows survive a failed refresh');
   assert.equal(page.elements.threads.children[0].textContent, message);
+});
+const tab = (container, source) => container.children.find(child => child.dataset.source === source);
+function expectThreadRequest(message, expected) {
+  const { requestId, ...request } = message;
+  assert.ok(Number.isSafeInteger(requestId) && requestId > 0);
+  assert.deepEqual(request, { type: 'threads', ...expected });
+  return requestId;
+}
+test('Codex and Claude Code sessions use separate tabs with their own list, count and selection', () => {
+  const page = browser();
+  page.receive({ type: 'state', rooms: [], connection: { state: 'local' } });
+  assert.equal(page.elements['thread-sources'].hidden, true, 'no tabs without Claude Code');
+  page.receive({ type: 'threads', threads: [{ id: 'codex-1', name: 'Codex session', cwd: '/p' }], total: 7 });
+  page.receive({ type: 'state', rooms: [], connection: { state: 'local' }, threadSources: [{ id: 'codex', name: 'Codex' }, { id: 'claude-code', name: 'Claude Code' }] });
+  assert.equal(page.elements['thread-sources'].hidden, false);
+  assert.equal(tab(page.elements['thread-sources'], 'codex')['aria-selected'], 'true');
+  assert.equal(tab(page.elements['thread-sources'], 'claude-code').children[0].textContent, 'Claude Code', 'the tab shows the name the plugin reported');
+  assert.equal(page.elements['thread-count'].textContent, 7);
+
+  tab(page.elements['thread-sources'], 'claude-code').onclick();
+  expectThreadRequest(page.sent.at(-1), { search: '', source: 'claude-code' });
+  assert.equal(tab(page.elements['thread-sources'], 'claude-code')['aria-selected'], 'true');
+  assert.equal(page.threadRows().length, 0, 'the Codex rows are not reused');
+  page.receive({ type: 'threads', threads: [{ id: 'codex-late', name: 'Late Codex page' }] });
+  assert.equal(page.threadRows().length, 0, 'a late Codex reply does not fill the Claude Code tab');
+  page.receive({ type: 'threads', source: 'claude-code', attached: true, threads: [{ id: 'claude-code:1', name: 'Claude session', cwd: '/p', source: 'claude-code' }], total: 1 });
+  assert.equal(page.threadRows().length, 1);
+  assert.equal(page.threadRows()[0].dataset.threadId, 'claude-code:1');
+  assert.equal(page.elements['thread-count'].textContent, 1);
+  assert.equal(page.elements.notice.textContent, '会话列表已更新');
+  page.elements.refresh.onclick();
+  expectThreadRequest(page.sent.at(-1), { search: '', source: 'claude-code' });
+
+  tab(page.elements['thread-sources'], 'codex').onclick();
+  expectThreadRequest(page.sent.at(-1), { search: '' });
+  page.receive({ type: 'state', rooms: [], connection: { state: 'local' }, threadSources: [{ id: 'codex', name: 'Codex' }] });
+  assert.equal(page.elements['thread-sources'].hidden, true);
+});
+test('Claude plugin status updates in place and only explicit refresh retries installation', () => {
+  const page = browser(), e = page.elements;
+  const state = pluginStatus => page.receive({ type: 'state', rooms: [], threadSources: [
+    { id: 'claude-code', name: 'Claude Code', pluginStatus },
+  ] });
+  state('checking');
+  const hint = e['thread-hint'], codexHint = hint.textContent;
+  tab(e['thread-sources'], 'claude-code').onclick();
+  expectThreadRequest(page.sent.at(-1), { source: 'claude-code', search: '' });
+  assert.match(hint.textContent, /正在检查 Claude Code/);
+  const sends = page.sent.length;
+  for (const [status, text] of [
+    ['missing', /找不到 Claude Code 命令行/], ['disabled', /已停用/], ['conflict', /来源和版本/], ['manual', /更新 codex-co2 市场/],
+    ['failed', /刷新会话/], ['installed', /已安装。.*\/reload-plugins/], ['updated', /已更新。.*\/reload-plugins/],
+    ['ready', /Claude Code 的 co2 插件已安装并启用/],
+  ]) {
+    state(status);
+    assert.match(hint.textContent, text);
+  }
+  assert.equal(page.sent.length, sends, 'state broadcasts never launch another install');
+  e.refresh.onclick();
+  expectThreadRequest(page.sent.at(-1), { source: 'claude-code', search: '', verifyInstallation: true });
+  e['thread-search'].value = 'test'; e['thread-search'].oninput(); page.flushSearches();
+  const requestId = expectThreadRequest(page.sent.at(-1), { source: 'claude-code', search: 'test' });
+  page.receive({ type: 'threads', requestId, source: 'claude-code', search: 'test', threads: [], total: 2, nextCursor: 1 });
+  e['load-more'].onclick();
+  expectThreadRequest(page.sent.at(-1), { source: 'claude-code', search: 'test', cursor: 1 });
+  tab(e['thread-sources'], 'codex').onclick();
+  assert.equal(hint.textContent, codexHint);
+  state('failed');
+  assert.equal(hint.textContent, codexHint);
+});
+test('recent Claude sessions load more while unopened rows explain how to share and become available after refresh', () => {
+  const page = browser(), e = page.elements;
+  page.receive({ type: 'state', rooms: [], threadSources: [{ id: 'claude-code', name: 'Claude Code' }] });
+  tab(e['thread-sources'], 'claude-code').onclick();
+  const thread = { id: 'claude-code:recent', name: 'Recent unopened session', cwd: '/synthetic/project', available: false };
+  page.receive({ type: 'threads', requestId: page.sent.at(-1).requestId, source: 'claude-code', threads: [thread], nextCursor: 30 });
+  assert.ok(page.threadRows()[0].firstElementChild.children[1].children.some(node => node.textContent.includes('待打开')));
+  assert.match(e['thread-hint'].textContent, /请先在 Claude Desktop/);
+  assert.equal(e.share.disabled, true);
+  assert.equal(e['load-more'].hidden, false);
+  e['load-more'].onclick();
+  expectThreadRequest(page.sent.at(-1), { source: 'claude-code', search: '', cursor: 30 });
+  page.receive({ type: 'threads', requestId: page.sent.at(-1).requestId, source: 'claude-code', cursor: 30,
+    threads: [{ ...thread, id: 'claude-code:older', name: 'Older unopened session' }], total: 2, nextCursor: null });
+  assert.equal(page.threadRows().length, 2); assert.equal(e['load-more'].hidden, true);
+  e.refresh.onclick();
+  page.receive({ type: 'threads', requestId: page.sent.at(-1).requestId, source: 'claude-code', threads: [{ ...thread, available: true }], total: 1, nextCursor: null });
+  assert.equal(e.share.disabled, false); assert.match(e['thread-hint'].textContent, /最近会话按页加载/);
+  assert.ok(!page.sent.some(message => message.type === 'share'), 'listing and refresh never start sharing or open a native session');
+});
+test('Codex Agent setup failures can be retried from the Codex tab', () => {
+  const page = browser(), e = page.elements;
+  const state = pluginStatus => page.receive({ type: 'state', rooms: [],
+    threadSources: [{ id: 'codex', name: 'Codex', pluginStatus }] });
+  for (const [status, text] of [
+    ['checking', /正在检查 Codex/], ['disabled', /co2-agent 已停用/], ['conflict', /核对 co2-agent 的来源/],
+    ['external', /其他市场/], ['unavailable', /找不到 Codex Desktop/], ['failed', /co2-agent 自动安装未完成/],
+  ]) {
+    state(status);
+    assert.match(e['thread-hint'].textContent, text);
+  }
+  assert.equal(page.sent.filter(message => message.verifyInstallation).length, 1);
+  e.refresh.onclick();
+  expectThreadRequest(page.sent.at(-1), { search: '', verifyInstallation: true });
+  state('ready');
+  assert.match(e['thread-hint'].textContent, /Codex 的 co2-agent 插件已安装并启用/);
+  page.receive({ type: 'state', rooms: [], threadSources: [
+    { id: 'codex', name: 'Codex', pluginStatus: 'failed' }, { id: 'claude-code', name: 'Claude Code', pluginStatus: 'ready' },
+  ] });
+  assert.match(e['thread-hint'].textContent, /co2-agent 自动安装未完成/);
+  tab(e['thread-sources'], 'claude-code').onclick();
+  assert.match(e['thread-hint'].textContent, /Claude Code 的 co2 插件已安装并启用/);
+});
+test('source tabs retain their own search, loaded pages and selected session', () => {
+  const page = browser(), e = page.elements;
+  const codex = { id: 'codex-1', name: 'Codex Alpha' };
+  const secondCodex = { id: 'codex-2', name: 'Second Codex Alpha' };
+  const claude = { id: 'claude-code:1', name: 'Claude Beta' };
+  const reply = (requestId, fields) => page.receive({ type: 'threads', requestId, ...fields });
+  const selectSource = source => tab(e['thread-sources'], source).onclick();
+  page.receive({ type: 'state', rooms: [], threadSources: [{ id: 'claude-code', name: 'Claude Code' }] });
+  const initial = page.sent.at(-1).requestId;
+
+  e['thread-search'].value = 'alpha '; e['thread-search'].oninput();
+  selectSource('claude-code');
+  assert.equal(e['thread-search'].value, '');
+  const claudeInitial = expectThreadRequest(page.sent.at(-1), { source: 'claude-code', search: '' });
+  page.flushSearches();
+  const codexSearch = expectThreadRequest(page.sent.at(-1), { search: 'alpha' });
+  reply(claudeInitial, { source: 'claude-code', threads: [claude], total: 1 });
+  reply(codexSearch, { search: 'alpha', threads: [codex], total: 4, nextCursor: 1 });
+  reply(initial, { threads: [], total: 0 });
+  assert.equal(e['thread-count'].textContent, 1);
+  assert.equal(e['selected-title'].textContent, claude.name);
+
+  e['thread-search'].value = 'beta'; e['thread-search'].oninput(); page.flushSearches();
+  const claudeSearch = expectThreadRequest(page.sent.at(-1), { source: 'claude-code', search: 'beta' });
+  reply(claudeSearch, { source: 'claude-code', search: 'beta', threads: [claude], total: 1 });
+  selectSource('codex');
+  const codexRefresh = expectThreadRequest(page.sent.at(-1), { search: 'alpha' });
+  assert.equal(e['thread-search'].value, 'alpha ');
+  assert.equal(e['thread-count'].textContent, 4);
+  reply(codexRefresh, { search: 'alpha', threads: [codex], total: 4, nextCursor: 1 });
+  e['load-more'].onclick();
+  const codexPage = expectThreadRequest(page.sent.at(-1), { search: 'alpha', cursor: 1 });
+  selectSource('claude-code');
+  const claudeRefresh = expectThreadRequest(page.sent.at(-1), { source: 'claude-code', search: 'beta' });
+  assert.equal(e['thread-search'].value, 'beta');
+  reply(codexPage, { search: 'alpha', cursor: 1, threads: [secondCodex], total: 4, nextCursor: 2 });
+  assert.equal(e['selected-title'].textContent, claude.name);
+  page.receive({ type: 'error', operation: 'threads', requestId: claudeRefresh, message: 'Claude catalog temporarily unavailable' });
+  assert.equal(e.threads.children[0].textContent, 'Claude catalog temporarily unavailable');
+
+  selectSource('codex');
+  assert.equal(e['thread-search'].value, 'alpha ');
+  assert.equal(e['thread-count'].textContent, 4);
+  assert.equal(page.threadRows().length, 2);
+  page.threadRows()[1].firstElementChild.onclick();
+  selectSource('claude-code');
+  assert.equal(e['selected-title'].textContent, claude.name);
+  selectSource('codex');
+  assert.equal(e['selected-title'].textContent, secondCodex.name);
+  assert.equal(e['load-more'].hidden, false);
+  e['load-more'].onclick();
+  expectThreadRequest(page.sent.at(-1), { search: 'alpha', cursor: 2 });
+});
+test('a newer source refresh discards stale pages, responses and errors', () => {
+  const page = browser(), e = page.elements;
+  const fresh = { id: 'codex-new', name: 'Fresh' };
+  page.receive({ type: 'state', rooms: [], threadSources: [{ id: 'claude-code', name: 'Claude Code' }] });
+  page.receive({ type: 'threads', requestId: page.sent.at(-1).requestId, threads: [fresh], total: 3, nextCursor: 1 });
+  e['load-more'].onclick();
+  const pageRequest = expectThreadRequest(page.sent.at(-1), { search: '', cursor: 1 });
+  e.refresh.onclick();
+  const staleRefresh = expectThreadRequest(page.sent.at(-1), { search: '' });
+  e.refresh.onclick();
+  const currentRefresh = expectThreadRequest(page.sent.at(-1), { search: '' });
+  tab(e['thread-sources'], 'claude-code').onclick();
+  const claudeRequest = expectThreadRequest(page.sent.at(-1), { source: 'claude-code', search: '' });
+  tab(e['thread-sources'], 'codex').onclick();
+  page.receive({ type: 'threads', requestId: currentRefresh, threads: [fresh], total: 1 });
+  page.receive({ type: 'threads', requestId: pageRequest, cursor: 1, threads: [{ id: 'old-page', name: 'Old page' }], total: 3 });
+  page.receive({ type: 'threads', requestId: staleRefresh, threads: [], total: 0 });
+  page.receive({ type: 'error', operation: 'threads', requestId: staleRefresh, message: 'Stale Codex error' });
+  page.receive({ type: 'error', operation: 'threads', requestId: claudeRequest, message: 'Claude catalog is offline' });
+  assert.equal(e['selected-title'].textContent, fresh.name);
+  assert.equal(e['thread-count'].textContent, 1);
+  assert.equal(page.threadRows().length, 1);
+  assert.equal(e['load-more'].hidden, true);
+  assert.ok(e.threads.children.every(item => item.getAttribute('role') !== 'alert'));
+  tab(e['thread-sources'], 'claude-code').onclick();
+  assert.equal(e.threads.children[0].textContent, 'Claude catalog is offline');
+});
+test('shared rooms and share history split into Codex and Claude Code tabs without hiding pending decisions', () => {
+  const page = browser(), e = page.elements;
+  const codexRoom = { ...room(), roomId: 'codex-room', title: 'Codex share', threadId: 'codex-thread', guests: [], proposals: [] };
+  const claudeRoom = { ...room(), roomId: 'claude-room', title: 'Claude share', threadId: 'claude-code:1', source: 'claude-code' };
+  const history = [{ threadId: 'codex-past', title: 'Codex history', lastSharedAt: 1 }, { threadId: 'claude-code:2', title: 'Claude history', lastSharedAt: 2 }];
+  const titles = () => page.nodes().filter(n => ['h2', 'strong'].includes(n.tag)).map(n => n.textContent);
+  page.receive({ type: 'state', rooms: [codexRoom], connection: { state: 'local' }, history: [history[0]] });
+  assert.equal(e['room-sources'].hidden, true, 'no tabs while only Codex is involved');
+  page.receive({ type: 'state', rooms: [codexRoom, claudeRoom], connection: { state: 'local' }, history, threadSources: [{ id: 'codex', name: 'Codex' }, { id: 'claude-code', name: 'Claude Code' }] });
+  assert.equal(e['room-sources'].hidden, false);
+  assert.ok(titles().includes('Codex share') && titles().includes('Codex history'));
+  assert.ok(!titles().includes('Claude share') && !titles().includes('Claude history'));
+  assert.equal(e['room-count'].textContent, 1);
+  assert.ok(tab(e['room-sources'], 'claude-code').children.some(n => n.className === 'source-pending'), 'a pending guest in the other tab is flagged');
+  assert.equal(e['nav-pending'].textContent, 2, 'the navigation count still covers both sources');
+
+  tab(e['room-sources'], 'claude-code').onclick();
+  assert.equal(tab(e['room-sources'], 'claude-code')['aria-selected'], 'true');
+  assert.ok(titles().includes('Claude share') && titles().includes('Claude history'));
+  assert.ok(!titles().includes('Codex share') && !titles().includes('Codex history'));
 });
 const recoveryRequest = (overrides = {}) => ({ requestId: 'request-1', roomId: 'ended-room', threadId: 'synthetic-thread',
   title: '<script>synthetic old conversation</script>', name: '<img onerror=synthetic requester>',
@@ -143,6 +362,8 @@ test('Desktop reconnect is scoped to the new transport, allows a disconnected De
   page.receive(state);
   assert.equal(e['desktop-connection'].hidden, false);
   assert.equal(e['desktop-status'].textContent, 'Codex 未连接，共享已暂停');
+  assert.equal(e['reconnect-desktop'].hidden, false);
+  assert.equal(e['reconnect-desktop'].textContent, '重试');
   assert.equal(e['reconnect-desktop'].disabled, false);
   e['reconnect-desktop'].onclick(); e['reconnect-desktop'].onclick();
   assert.equal(page.sent.filter(m => m.type === 'reconnect-desktop').length, 1);
@@ -158,47 +379,158 @@ test('Desktop reconnect is scoped to the new transport, allows a disconnected De
   page.receive({ ...state, desktop: { ...state.desktop, connected: true } });
   page.receive({ type: 'desktop-result' });
   assert.equal(e['desktop-status'].textContent, 'Codex 已连接');
+  assert.equal(e['reconnect-desktop'].hidden, true);
+  e['reconnect-desktop'].onclick();
+  assert.equal(page.sent.filter(m => m.type === 'reconnect-desktop').length, 3);
   assert.equal(e.notice.textContent, 'Codex 已重新连接；已发送的消息不会重发。');
   assert.equal(page.sent.some(m => ['proposal', 'approve', 'share', 'reshare'].includes(m.type)), false);
   page.socket.close();
   assert.equal(e['reconnect-desktop'].disabled, true);
 });
 
-test('Desktop limitations and queued proposals are translated without claiming completion', () => {
+test('Desktop status, retry and queued proposals are translated without claiming completion', () => {
   const page = browser(), e = page.elements;
   const queuedRoom = room(); queuedRoom.proposals[0].status = 'queued';
-  const boundary = '{input}会话定时同步，Codex 忙时消息会排队。历史附件和消息署名可能不完整。';
-  for (const uploads of [undefined, false, true]) {
-    page.receive(lanState({ rooms: [queuedRoom], desktop: { transport: 'desktop-app-tools', connected: true, capabilities: { uploads } } }));
+  queuedRoom.proposals[0].preview = queuedRoom.proposals[0].text;
+  queuedRoom.proposals[0].text = '';
+  for (const connected of [true, false]) {
+    page.receive(lanState({ rooms: [queuedRoom], desktop: { transport: 'desktop-app-tools', connected } }));
     for (const language of ['zh-CN', 'zh-TW', 'en']) {
       e.language.value = language; e.language.onchange();
-      const input = uploads === true ? '支持附件的会话开始共享时默认允许上传。可在设置的“消息与审批”中按会话关闭。'
-        : uploads === false ? '当前连接仅支持文字消息。' : '';
-      assert.equal(e['desktop-boundary'].textContent, messages[language][boundary].replace('{input}', messages[language][input] ?? '').trimStart());
-      assert.equal(e['reconnect-desktop'].textContent, messages[language]['重新连接 Codex']);
+      assert.equal(e['desktop-status'].textContent, messages[language][connected ? 'Codex 已连接' : 'Codex 未连接，共享已暂停']);
+      assert.equal(e['reconnect-desktop'].hidden, connected);
+      assert.equal(e['reconnect-desktop'].textContent, messages[language]['重试']);
       assert.ok(page.nodes().some(n => n.dataset.state === 'queued' && n.textContent === messages[language]['已提交到 Codex 队列']));
+      assert.equal(page.nodes().find(n => n.className === 'proposal-preview').firstElementChild.textContent, queuedRoom.proposals[0].preview);
       assert.equal(page.nodes().some(n => n.textContent === messages[language]['提交结果不确定。请在 Codex 确认是否已执行；不会自动重试。']), false);
     }
   }
 });
 
+test('passive Desktop states present localized user actions without opening or retrying automatically', () => {
+  const page = browser(), e = page.elements;
+  const cases = [
+    ['install-required', '分享 Codex 会话需要安装桥接插件', '安装插件', false],
+    ['update-required', 'Co² 桥接插件需要更新', '更新插件', false],
+    ['connect-required', 'Codex 未连接，点击连接后继续', '连接 Codex', false],
+    ['disabled', 'Co² 桥接插件已停用，请在 Codex 中启用后检查连接', '检查连接', false],
+    ['unavailable', '无法检查 Codex 连接，请重试', '重试', false],
+    ['checking', '正在检查 Codex 连接…', '重试', true],
+    ['recovering', '正在后台恢复 Codex 连接…', '重试', true],
+    ['installing', '请在 Codex 中完成插件安装或更新', '重试', true],
+  ];
+  for (const [state, label, action, busy] of cases) {
+    page.receive(lanState({ desktop: { transport: 'desktop-app-tools', connected: false, state } }));
+    for (const language of ['zh-CN', 'zh-TW', 'en']) {
+      e.language.value = language; e.language.onchange();
+      assert.equal(e['desktop-status'].textContent, messages[language][label]);
+      assert.equal(e['reconnect-desktop'].textContent, messages[language][action]);
+      assert.equal(e['reconnect-desktop'].disabled, busy);
+      assert.equal(e['reconnect-desktop'].hidden, false);
+    }
+  }
+  assert.equal(page.sent.some(m => m.type === 'reconnect-desktop'), false);
+  page.receive(lanState({ desktop: { transport: 'desktop-app-tools', connected: false, state: 'connect-required' } }));
+  e['reconnect-desktop'].onclick(); e['reconnect-desktop'].onclick();
+  assert.equal(page.sent.filter(m => m.type === 'reconnect-desktop').length, 1);
+  page.receive(lanState({ desktop: { transport: 'desktop-app-tools', connected: true, state: 'connected' } }));
+  page.receive({ type: 'desktop-result', connected: true });
+  assert.equal(e.notice.textContent, messages.en['Codex 已连接；已停止的共享需重新分享，已发送的消息不会重发。']);
+  assert.equal(e['reconnect-desktop'].hidden, true);
+  assert.equal(page.sent.some(m => ['share', 'reshare', 'proposal', 'approve'].includes(m.type)), false);
+});
+
+test('pending proposal previews keep the complete input available before approval', () => {
+  const page = browser(), proposal = room().proposals[0];
+  proposal.preview = 'First line....';
+  proposal.text = 'First line\n<script>synthetic second line</script>';
+  page.receive(lanState({ rooms: [{ ...room(), proposals: [proposal] }] }));
+  const details = page.nodes().find(node => node.className === 'proposal-review');
+  assert.equal(details.open, false);
+  assert.equal(details.children[0].firstElementChild.firstElementChild.textContent, proposal.preview);
+  assert.equal(details.children[1].textContent, proposal.text);
+  assert.ok(page.nodes().some(node => node.textContent === '确认并交给 Agent'));
+});
+
+test('usage tips rotate only through available settings and pause for reading', () => {
+  const page = browser({ nativeBackground: true, nativeNotifications: true, backgroundState: { supported: true, enabled: true, status: 'running' } });
+  const e = page.elements;
+  const current = () => Object.values(e).find(node => node.dataset.current === 'true');
+  const tick = () => { assert.equal(page.tipTimeouts.size, 1); page.tipTimeouts.values().next().value(); };
+  page.receive(lanState({ desktop: { transport: 'desktop-app-tools', connected: true, capabilities: { uploads: true } } }));
+  assert.equal(current().id, 'usage-tip-approval');
+  tick();
+  assert.equal(current().id, 'usage-tip-uploads');
+  e['usage-tips'].onmouseenter();
+  assert.equal(page.tipTimeouts.size, 0);
+  e['usage-tip-next'].onclick();
+  assert.equal(current().id, 'usage-tip-network');
+  e['usage-tips'].onmouseleave();
+  e['usage-tips'].onfocusin();
+  assert.equal(page.tipTimeouts.size, 0);
+  e['usage-tips'].onfocusout({ relatedTarget: null });
+  tick();
+  assert.equal(current().id, 'usage-tip-background');
+  tick();
+  assert.equal(current().id, 'usage-tip-notification');
+  tick();
+  assert.equal(current().id, 'usage-tip-share-limit');
+  tick();
+  assert.equal(current().id, 'usage-tip-approval');
+  page.window.receiveCo2BackgroundState({ supported: true, enabled: true, status: 'foreground', foregroundOnly: true });
+  assert.equal(e['usage-tip-background'].hidden, true);
+  assert.equal(current().id, 'usage-tip-approval');
+  e['usage-tip-pause'].onclick();
+  assert.equal(e['usage-tip-pause'].getAttribute('aria-pressed'), 'true');
+  assert.equal(page.tipTimeouts.size, 0);
+  e['usage-tip-pause'].onclick();
+  e['tab-settings'].onclick();
+  assert.equal(e['usage-tips'].hidden, true);
+  assert.equal(page.tipTimeouts.size, 0);
+  e['tab-sessions'].onclick();
+  assert.equal(e['usage-tips'].hidden, false);
+  assert.equal(page.tipTimeouts.size, 1);
+  page.receive(lanState({ network: network({ configurable: false }) }));
+  assert.equal(e['usage-tip-uploads'].hidden, true);
+  assert.equal(e['usage-tip-network'].hidden, true);
+  tick();
+  assert.equal(current().id, 'usage-tip-notification');
+  tick();
+  assert.equal(current().id, 'usage-tip-share-limit');
+});
+
+test('reduced motion keeps tips manually accessible without automatic rotation', () => {
+  const page = browser({ reducedMotion: true }), e = page.elements;
+  page.receive(lanState());
+  assert.equal(e['usage-tip-controls'].hidden, false);
+  assert.equal(e['usage-tip-notification'].hidden, true);
+  assert.equal(e['usage-tip-pause'].hidden, true);
+  assert.equal(page.tipTimeouts.size, 0);
+  e['usage-tip-next'].onclick();
+  assert.equal(e['usage-tip-network'].getAttribute('aria-hidden'), 'false');
+  assert.equal(e['usage-tip-approval'].getAttribute('aria-hidden'), 'true');
+});
+
 test('both native reopen and first page load request installation verification', () => {
   const page = browser();
-  const startup = { type: 'threads', search: '', verifyInstallation: true };
-  assert.deepEqual(page.sent.at(-1), startup);
+  const startup = { search: '', verifyInstallation: true };
+  const first = expectThreadRequest(page.sent.at(-1), startup);
   page.window.co2ManagerOpened();
-  assert.deepEqual(page.sent.at(-1), startup);
+  assert.ok(expectThreadRequest(page.sent.at(-1), startup) > first);
   page.elements.refresh.onclick();
-  assert.deepEqual(page.sent.at(-1), { type: 'threads', search: '' });
+  expectThreadRequest(page.sent.at(-1), { search: '' });
 });
 
 test('a failed first Desktop connection retains an explicit retry before its transport is known', () => {
   const page = browser(), e = page.elements;
   const pending = lanState({ attached: true, desktop: { transport: null, connected: false, canReconnect: true } });
   page.receive(pending);
+  assert.equal(e['desktop-status'].textContent, '正在连接 Codex…');
+  assert.equal(e['reconnect-desktop'].hidden, true);
   page.receive({ type: 'error', operation: 'threads', message: 'desktop_bridge_connect_timeout' });
   assert.equal(e['desktop-connection'].hidden, false);
-  assert.equal(e['desktop-boundary'].hidden, true, 'do not claim a transport capability before connection');
+  assert.equal(e['usage-tip-uploads'].hidden, true, 'do not claim a transport capability before connection');
+  assert.equal(e['reconnect-desktop'].hidden, false);
   assert.equal(e['reconnect-desktop'].disabled, false);
   e['reconnect-desktop'].onclick();
   assert.equal(page.sent.at(-1).type, 'reconnect-desktop');
@@ -209,8 +541,8 @@ test('a failed first Desktop connection retains an explicit retry before its tra
   page.receive({ ...pending, desktop: { transport: 'desktop-app-tools', connected: true } });
   page.receive({ type: 'desktop-result', connected: true });
   assert.equal(e['desktop-status'].textContent, 'Codex 已连接');
-  assert.equal(e['desktop-boundary'].hidden, false);
-  assert.deepEqual(page.sent.at(-1), { type: 'threads', search: '' }, 'successful retry refreshes the previously failed catalog');
+  assert.equal(e['reconnect-desktop'].hidden, true);
+  expectThreadRequest(page.sent.at(-1), { search: '' });
   page.receive({ type: 'threads', attached: true, threads: [{ id: 'synthetic-thread', name: 'Recovered session' }] });
   assert.equal(page.threadRows().length, 1);
   assert.ok(e.threads.children.every(node => node.getAttribute('role') !== 'alert'));
@@ -226,23 +558,24 @@ test('a deferred retry that finds legacy Desktop refreshes its catalog without s
   page.receive(lanState({ attached: true, desktop: null }));
   page.receive({ type: 'desktop-result', connected: true });
   assert.equal(e['desktop-connection'].hidden, true);
-  assert.equal(e['desktop-boundary'].hidden, true);
+  assert.equal(e['usage-tip-uploads'].hidden, true);
   assert.equal(e.notice.textContent, 'Codex 已重新连接；已发送的消息不会重发。');
-  assert.deepEqual(page.sent.at(-1), { type: 'threads', search: '' });
+  expectThreadRequest(page.sent.at(-1), { search: '' });
 });
 
 test('Desktop handshake timeout explains retry in all manager languages without showing protocol codes', () => {
   const page = browser(), e = page.elements;
+  const guidance = 'Codex 尚未连接桥接。请在 Codex 插件管理中确认 Co² 已安装并启用，再回 Co² 点「重试」。';
   page.receive(lanState({ attached: true, desktop: { transport: null, connected: false, canReconnect: true } }));
   page.receive({ type: 'error', operation: 'threads', message: 'desktop_bridge_connect_timeout' });
   for (const language of ['zh-CN', 'zh-TW', 'en']) {
     e.language.value = language; e.language.onchange();
-    assert.equal(e.notice.textContent, messages[language]['Codex 尚未连接桥接。请在插件管理中检查 Co² 的安装和启用状态，再回 Co² 点「重新连接 Codex」。']);
-    assert.equal(e.threads.children[0].textContent, messages[language]['Codex 尚未连接桥接。请在插件管理中检查 Co² 的安装和启用状态，再回 Co² 点「重新连接 Codex」。']);
+    assert.equal(e.notice.textContent, messages[language][guidance]);
+    assert.equal(e.threads.children[0].textContent, messages[language][guidance]);
   }
   e['reconnect-desktop'].onclick();
   page.receive({ type: 'error', operation: 'reconnect-desktop', code: 'desktop_bridge_connect_timeout', message: 'opaque error' });
-  assert.equal(e.notice.textContent, messages.en['Codex 尚未连接桥接。请在插件管理中检查 Co² 的安装和启用状态，再回 Co² 点「重新连接 Codex」。']);
+  assert.equal(e.notice.textContent, messages.en[guidance]);
   assert.equal(e['reconnect-desktop'].disabled, false);
 });
 
@@ -260,7 +593,7 @@ test('a state-only Desktop recovery refreshes the failed catalog once across man
   assert.equal(page.sent.filter(m => m.type === 'threads').length, before + 1, 'state and action result share one refresh');
   page.receive({ type: 'threads', attached: true, threads: [{ id: 'synthetic-thread', name: 'Recovered session' }] });
   assert.ok(e.threads.children.every(node => node.getAttribute('role') !== 'alert'));
-  assert.equal(e.notice.textContent, '日常 Codex 会话列表已更新');
+  assert.equal(e.notice.textContent, '会话列表已更新');
   page.receive(offline);
   assert.equal(page.sent.filter(m => m.type === 'threads').length, before + 1, 'disconnect only updates state');
   page.receive(online);
@@ -275,7 +608,7 @@ test('an initial catalog request waiting for Desktop is reused by its connected 
   page.receive(lanState({ attached: true, desktop: { transport: 'desktop-app-tools', connected: true } }));
   assert.equal(page.sent.filter(m => m.type === 'threads').length, before);
   page.receive({ type: 'threads', attached: true, threads: [] });
-  assert.equal(page.elements.notice.textContent, '日常 Codex 会话列表已更新');
+  assert.equal(page.elements.notice.textContent, '会话列表已更新');
 });
 function chooseLifetime(page, value) {
   for (const option of ['1h', '1d', '7d', 'permanent']) page.elements[`invite-lifetime-${option}`].checked = option === value;
@@ -300,7 +633,7 @@ test('each intranet invitation lifetime requires confirmation and sends its exac
     e['invite-lifetime-confirm'].onclick(); e['invite-lifetime-confirm'].onclick(); e.share.onclick();
     assert.equal(e['invite-lifetime-dialog'].open, false);
     assert.deepEqual(page.sent.filter(m => m.type === 'share'), [{ type: 'share', threadId: 'synthetic-thread',
-      ownerName: 'A', requireApproval: false, inviteLifetime: lifetime }]);
+      ownerName: 'A', inviteLifetime: lifetime }]);
   }
 });
 
@@ -324,7 +657,7 @@ test('public share and history restore bypass the lifetime picker and omit intra
     history: [{ threadId: 'past', title: 'Synthetic history', lastSharedAt: 1 }] });
   page.receive({ type: 'threads', threads: [{ id: 'synthetic-thread', name: 'Synthetic session' }] });
   e['owner-name'].value = 'A'; e.share.onclick();
-  assert.deepEqual(page.sent.at(-1), { type: 'share', threadId: 'synthetic-thread', ownerName: 'A', requireApproval: false });
+  assert.deepEqual(page.sent.at(-1), { type: 'share', threadId: 'synthetic-thread', ownerName: 'A' });
   assert.ok(!e['invite-lifetime-dialog'].open);
   page.receive({ type: 'share-result', threadId: 'synthetic-thread' });
   page.click('重新分享并复制邀请');
@@ -686,6 +1019,74 @@ test('intranet repair uses intranet labels, preserves its address during languag
   e['rebuild-relay'].onclick(); assert.equal(page.sent.filter(m => m.type === 'rebuild-relay').length, before + 1);
 });
 
+test('updating an entry after Wi-Fi changes opens the current LAN choices without rebuilding the stale address', () => {
+  const oldAddress = '192.168.40.20';
+  const wifi = { name: 'en0', address: '192.168.61.198' }, vpn = { name: 'utun0', address: '10.5.0.20' };
+  for (const interfaces of [[], [wifi], [wifi, vpn]]) {
+    const page = browser(), e = page.elements, picker = e['lan-address'];
+    page.receive(lanState({ connection: { state: 'unavailable' } }));
+    e['rebuild-relay'].onclick(); // Even a previously armed rebuild must recheck the current addresses.
+    page.receive(lanState({ connection: { state: 'unavailable' },
+      network: network({ intranetOnly: true, lanAddress: oldAddress, interfaces }) }));
+    assert.equal(e['public-connection'].hidden, false);
+    let opened = 0;
+    picker.showPicker = () => {
+      assert.equal(e['panel-settings'].hidden, false);
+      assert.equal(picker.disabled, false); assert.equal(picker.focused, true);
+      opened++;
+    };
+    const before = page.sent.length;
+    e['rebuild-relay'].onclick();
+    assert.equal(opened, 1);
+    assert.equal(e['lan-address-row'].scrolledIntoView, true);
+    assert.equal(e['lan-address-row'].hidden, false);
+    assert.deepEqual(picker.children.map(option => option.value), ['', ...interfaces.map(item => item.address)]);
+    assert.equal(picker.value, '', 'a replacement must still be chosen explicitly');
+    assert.equal(e['save-network'].disabled, true);
+    assert.equal(e['rebuild-relay'].textContent, '更新内网入口…');
+    assert.equal(page.sent.length, before, 'navigation neither replaces invitations nor saves a new address');
+  }
+});
+
+test('WebViews without a working native picker expand LAN choices and save only the explicitly chosen replacement', () => {
+  for (const throws of [false, true]) {
+    const page = browser(), e = page.elements, picker = e['lan-address'];
+    const wifi = { name: 'en0', address: '192.168.61.198' };
+    page.receive(lanState({ connection: { state: 'unavailable' },
+      network: network({ intranetOnly: true, lanAddress: '192.168.40.20', interfaces: [wifi] }) }));
+    if (throws) picker.showPicker = () => { throw new Error('Synthetic unsupported picker'); };
+    const before = page.sent.length;
+    e['rebuild-relay'].onclick();
+    assert.equal(picker.getAttribute('size'), '2');
+    picker.onkeydown({ key: 'Escape' }); assert.equal(picker.getAttribute('size'), undefined);
+    e['rebuild-relay'].onclick(); picker.onblur(); assert.equal(picker.getAttribute('size'), undefined);
+    e['rebuild-relay'].onclick();
+    assert.equal(page.sent.length, before);
+    picker.value = wifi.address; picker.onchange();
+    assert.equal(picker.getAttribute('size'), undefined);
+    assert.equal(e['save-network'].disabled, false);
+    assert.equal(e['save-network'].textContent, '在新地址继续共享');
+    assert.equal(page.sent.length, before);
+    e['save-network'].onclick();
+    assert.deepEqual(page.sent.at(-1), { type: 'set-network-mode', intranetOnly: true, lanAddress: wifi.address });
+  }
+});
+
+test('entry repair reveals the LAN setting even when an unsaved public-mode draft hid it', () => {
+  const page = browser(), e = page.elements;
+  page.receive(lanState({ rooms: [], connection: { state: 'unavailable' },
+    network: network({ intranetOnly: true, lanAddress: '192.168.40.20', interfaces: [{ name: 'en0', address: '192.168.61.198' }] }) }));
+  e['intranet-only'].checked = false; e['intranet-only'].onchange();
+  assert.equal(e['lan-address-row'].hidden, true);
+  const before = page.sent.length;
+  e['rebuild-relay'].onclick();
+  assert.equal(e['intranet-only'].checked, true);
+  assert.equal(e['lan-address-row'].hidden, false);
+  assert.equal(e['panel-settings'].hidden, false);
+  assert.equal(e['lan-address'].getAttribute('size'), '2');
+  assert.equal(page.sent.length, before);
+});
+
 test('sharing limit settings validate drafts, save unlimited and link capacity errors directly to the setting', () => {
   const page = browser(), e = page.elements;
   page.receive({ type: 'state', settings: { shareLimit: 10 }, rooms: [] });
@@ -755,7 +1156,7 @@ test('empty threads disable sharing, names are validated, and disconnect disable
   page.elements['owner-name'].value = 'A\nB'; page.elements.share.onclick();
   assert.equal(page.sent.length, 2);
   page.elements['owner-name'].value = ' 小林 '; page.elements.share.onclick();
-  assert.deepEqual(page.sent.at(-1), { type: 'share', threadId: 'thread-1', ownerName: '小林', requireApproval: false });
+  assert.deepEqual(page.sent.at(-1), { type: 'share', threadId: 'thread-1', ownerName: '小林' });
   page.receive({ type: 'state', rooms: [room()] }); page.socket.close();
   assert.ok(page.nodes().filter(e => e.tag === 'button').every(e => e.disabled));
   assert.equal(page.elements.share.disabled, true);
@@ -766,12 +1167,12 @@ test('daily catalog context menu shares its selected thread directly without ID 
   page.receive({ type: 'threads', attached: true, total: 101, nextCursor: 100, threads: [{ id: 'first', name: '<script>标题</script>' }, { id: 'selected-id', name: '日常会话', cwd: '/synthetic/project' }] });
   assert.equal(page.sent.filter(m => m.type === 'approve' || m.type === 'share').length, 0);
   assert.equal(page.elements['thread-count'].textContent, 101);
-  page.elements['load-more'].onclick(); assert.deepEqual(page.sent.at(-1), { type: 'threads', search: '', cursor: 100 });
+  page.elements['load-more'].onclick(); expectThreadRequest(page.sent.at(-1), { search: '', cursor: 100 });
   page.threadRows()[1].oncontextmenu({ preventDefault() {}, clientX: 100, clientY: 200 });
   assert.equal(page.elements['thread-menu'].hidden, false);
   page.elements['owner-name'].value = 'A'; page.elements['menu-share'].onclick();
   assert.equal(page.elements['thread-menu'].hidden, true);
-  assert.deepEqual(page.sent.at(-1), { type: 'share', threadId: 'selected-id', ownerName: 'A', requireApproval: false });
+  assert.deepEqual(page.sent.at(-1), { type: 'share', threadId: 'selected-id', ownerName: 'A' });
   page.elements.share.onclick(); assert.equal(page.sent.filter(m => m.type === 'share').length, 1);
   page.receive({ type: 'share-result', threadId: 'selected-id' }); assert.equal(page.elements.share.disabled, false);
   page.receive({ type: 'threads', attached: true, cursor: 100, threads: [{ id: 'last', name: '下一页' }], nextCursor: null });
@@ -781,19 +1182,35 @@ test('daily catalog context menu shares its selected thread directly without ID 
 });
 
 
-test('owner chooses approval before sharing and toggles each room without approving pending messages', () => {
-  const page = browser();
-  page.receive({ type: 'threads', threads: [{ id: 'thread-1', name: '合成会话' }] });
-  page.elements['owner-name'].value = 'A'; page.elements['require-approval'].checked = true;
-  page.elements.share.onclick();
-  assert.deepEqual(page.sent.at(-1), { type: 'share', threadId: 'thread-1', ownerName: 'A', requireApproval: true });
-  const r = room(); r.requireApproval = false;
-  page.receive({ type: 'state', rooms: [r] }); page.click('消息审批：已关闭');
-  assert.deepEqual(page.sent.at(-1), { type: 'set-message-policy', roomId: r.roomId, requireApproval: true });
-  r.requireApproval = true; page.receive({ type: 'state', rooms: [r] }); page.click('消息审批：已开启');
-  assert.deepEqual(page.sent.at(-1), { type: 'set-message-policy', roomId: r.roomId, requireApproval: false });
+test('the manager saves visitor and Agent approval separately without approving existing messages', () => {
+  const page = browser(), e = page.elements;
+  const visitor = e['require-approval'], agent = e['require-agent-approval'];
+  const state = { type: 'state', rooms: [room()], settings: { shareLimit: 10, messageApproval: { visitor: false, agent: true } } };
+  page.receive(state);
+  assert.equal(e['require-approval-label'].textContent, '访客消息审批');
+  assert.match(e[visitor.getAttribute('aria-describedby')].textContent, /访客的新消息.+你确认/);
+  assert.match(e[agent.getAttribute('aria-describedby')].textContent, /协作 Agent 的新消息.+你确认/);
+  assert.deepEqual([visitor.checked, agent.checked], [false, true]);
+  assert.deepEqual([visitor.disabled, agent.disabled], [false, false]);
+
+  visitor.checked = true; visitor.onchange();
+  assert.deepEqual(page.sent.at(-1), { type: 'set-message-approval', role: 'visitor', required: true });
+  assert.ok(visitor.disabled && agent.disabled);
+  page.receive(state);
+  assert.deepEqual([visitor.checked, agent.checked], [true, true]);
+  page.receive({ type: 'message-approval-result', messageApproval: { visitor: true, agent: true } });
+
+  agent.checked = false; agent.onchange();
+  assert.deepEqual(page.sent.at(-1), { type: 'set-message-approval', role: 'agent', required: false });
+  page.receive({ type: 'error', operation: 'set-message-approval', message: 'Synthetic disk failure' });
+  assert.deepEqual([visitor.checked, agent.checked], [true, true]);
+  assert.deepEqual([visitor.disabled, agent.disabled], [false, false]);
+
+  agent.checked = false; agent.onchange();
+  page.receive({ type: 'message-approval-result', messageApproval: { visitor: true, agent: false } });
+  assert.deepEqual([visitor.checked, agent.checked], [true, false]);
   assert.equal(page.sent.some(m => m.type === 'approve'), false);
-  assert.ok(page.nodes().some(e => e.textContent === '确认并交给 Agent'));
+  assert.ok(page.nodes().some(node => node.textContent === '确认并交给 Agent'));
 });
 
 test('local attachment permission applies only to the chosen bridge room and follows the confirmed host state', () => {
@@ -806,6 +1223,7 @@ test('local attachment permission applies only to the chosen bridge room and fol
   state(r);
   const [toggle] = toggles();
   assert.equal(toggles().length, 1, 'no switch for a room that has not advertised this setting');
+  assert.ok(!page.nodes().some(n => n.className === 'upload-policy-title'));
   assert.equal(toggle.getAttribute('aria-pressed'), 'true');
   assert.equal(toggle.getAttribute('aria-label'), r.title + '：允许访客发送截图/附件');
   assert.ok(page.nodes().some(n => n.id === toggle.getAttribute('aria-describedby') && n.textContent.includes('截图和文件会保存到你的电脑')));
@@ -824,6 +1242,9 @@ test('local attachment permission applies only to the chosen bridge room and fol
   state({ ...r, state: 'offline' });
   assert.equal(toggles()[0].disabled, true);
   toggles()[0].onclick();
+  page.receive(lanState({ rooms: [r, { ...other, canConfigureDesktopUploads: true, desktopUploads: false }] }));
+  assert.deepEqual(page.nodes().filter(n => n.className === 'upload-policy-title').map(n => n.textContent.trim()),
+    [`· ${r.title}`, `· ${other.title}`]);
   state(r);
   page.socket.close();
   assert.equal(toggles()[0].disabled, true);
@@ -928,21 +1349,20 @@ test('automatic display name is editable, validated and never overwrites a manua
   assert.deepEqual(page.sent.map(m => m.type), ['auth', 'threads']);
 });
 
-test('profile validation opens settings, invitation completion opens shared rooms, policies stay in settings', () => {
+test('profile validation opens settings, invitation completion opens shared rooms, attachment policy stays in settings', () => {
   const page = browser(), e = page.elements;
   page.receive({ type: 'threads', threads: [{ id: 'one', name: '<synthetic>', cwd: '/test/project' }] });
   assert.equal(e['selected-title'].textContent, '<synthetic>');
   e.share.onclick(); assert.equal(e['panel-settings'].hidden, false);
   e['owner-name'].value = '小林'; e['owner-name'].oninput();
   assert.equal(e['profile-name'].textContent, '小林');
-  e['require-approval'].checked = true; e['require-approval'].onchange();
-  assert.ok(e['policy-summary'].textContent.includes('经你确认'));
+  e['require-approval'].checked = true;
   e.share.onclick(); page.receive({ type: 'share-result', threadId: 'one' });
   assert.equal(e['panel-shared'].hidden, false);
-  page.receive({ type: 'state', rooms: [room()] });
+  page.receive({ type: 'state', rooms: [{ ...room(), canConfigureDesktopUploads: true, desktopUploads: true }] });
   const walk = node => [node, ...node.children.flatMap(walk)];
-  assert.equal(walk(e.rooms).some(n => n.textContent === '消息审批：已关闭'), false);
-  assert.equal(walk(e['room-policies']).some(n => n.textContent === '消息审批：已关闭'), true);
+  assert.equal(walk(e.rooms).some(n => n.textContent === '允许访客发送截图/附件'), false);
+  assert.equal(walk(e['room-policies']).some(n => n.textContent === '允许访客发送截图/附件'), true);
   assert.equal(e['active-count'].textContent, 1);
   assert.equal(e['nav-pending'].textContent, 2);
   page.socket.close();
@@ -955,7 +1375,7 @@ test('language changes redraw UI while preserving user content, selection, colla
   // A real title matching a UI translation key must remain user content.
   page.receive({ type: 'threads', attached: true, threads: [{ id: 'one', name: '选择会话', cwd: '/test/project' }] });
   const r = room(); r.title = '设置'; r.proposals[0].text = '确认并交给 Agent';
-  page.receive({ type: 'state', rooms: [r] });
+  page.receive({ type: 'state', rooms: [r], settings: { shareLimit: 10, messageApproval: { visitor: true, agent: true } } });
   e.threads.children[0].firstElementChild.onclick();
   e['owner-name'].value = '自选名称'; e['owner-name'].oninput();
   e['require-approval'].checked = true;
@@ -997,15 +1417,32 @@ test('language choice remains available after disconnect without restoring execu
 test('history renders as inactive metadata; only a local click restores and copies a fresh invitation', () => {
   const page = browser({ nativeCopy: 'manual' }), saved = { threadId: 'old-thread', title: '<script>Saved title</script>', requireApproval: true,
     ownerName: 'A', lastSharedAt: Date.now() - 10000 };
-  page.receive({ type: 'state', rooms: [], history: [saved], connection: { state: 'not-started' } });
+  const state = { type: 'state', rooms: [], history: [saved, { ...saved, threadId: 'other-thread', title: 'Other session' }], connection: { state: 'not-started' } };
+  page.receive(state);
   assert.deepEqual(page.sent.map(m => m.type), ['auth', 'threads']);
   assert.ok(page.nodes().some(n => n.textContent === '未共享 · 旧邀请已失效'));
   assert.ok(!page.nodes().some(n => n.tag === 'input'));
   page.click('重新分享并复制邀请'); assert.deepEqual(page.sent.at(-1), { type: 'reshare', threadId: 'old-thread' });
+  const assertResharing = () => {
+    const active = page.nodes().filter(n => n.tag === 'button' && n.textContent === '正在重新分享…');
+    const waiting = page.nodes().filter(n => n.tag === 'button' && n.textContent === '请等待当前分享完成');
+    assert.equal(active.length, 1);
+    assert.equal(waiting.length, 1);
+    assert.ok(active[0].disabled && active[0].getAttribute('aria-busy') === 'true');
+    assert.ok(waiting[0].disabled && waiting[0].getAttribute('aria-busy') === 'false');
+  };
+  assertResharing();
+  page.receive({ ...state, connection: { state: 'connecting' }, networkBusy: true });
+  assertResharing();
+  page.receive({ ...state, connection: { state: 'unavailable' } });
+  page.receive({ type: 'error', operation: 'reshare', message: 'Synthetic entrance failure' });
+  assert.equal(page.nodes().filter(n => n.tag === 'button' && n.textContent === '重新分享并复制邀请' && !n.disabled).length, 2);
+  page.click('重新分享并复制邀请');
   const fresh = { ...room(), threadId: 'old-thread' };
-  page.receive({ type: 'state', rooms: [fresh], history: [saved], connection: { state: 'online' } });
+  page.receive({ ...state, rooms: [fresh], connection: { state: 'online' } });
   assert.equal(page.copies.length, 0);
   page.receive({ type: 'share-result', roomId: fresh.roomId, threadId: saved.threadId, restored: true });
+  assert.ok(page.nodes().some(n => n.tag === 'button' && n.textContent === '重新分享并复制邀请' && !n.disabled));
   assert.deepEqual(page.copies, [fresh.inviteUrl]);
   assert.equal(page.elements.notice.textContent, '正在复制邀请…');
   page.acknowledgeCopy(true);
@@ -1154,6 +1591,36 @@ test('in-app and native notification clicks locate the exact request without sen
   assert.equal(page.sent.length, 2);
 });
 
+test('tool approval attention and room notices name the selected host in each language', () => {
+  const waiting = { ...room(), guests: [], proposals: [], approvalPending: true };
+  const codex = { ...waiting, threadId: 'codex-thread' };
+  const claude = { ...waiting, roomId: 'room-2', threadId: 'claude-code:session',
+    source: 'claude-code', sourceName: 'Claude Code' };
+  const attention = [claude, codex].map(({ roomId }) => ({ id: `${roomId}:tool`, kind: 'tool', roomId, itemId: 'tool', count: 1 }));
+  const languages = {
+    'zh-CN': ['工具等待审批', '发起了工具审批，请在原生会话中处理。'],
+    'zh-TW': ['工具等待審批', '提出了工具審批，請在原生會話中處理。'],
+    en: ['tool approval required', 'needs a tool approval. Handle it in the native session.'],
+  };
+  for (const [nativeLanguage, [headline, detail]] of Object.entries(languages)) {
+    const page = browser({ nativeLanguage });
+    page.receive({ type: 'state', rooms: [codex, claude], attention });
+    const summary = page.elements['attention-summary'].textContent;
+    assert.ok(summary.endsWith(`Claude Code ${headline}`), summary);
+    assert.equal(page.elements['attention-toggle']['aria-label'], summary);
+    assert.deepEqual(page.elements['attention-list'].children.map(row => row.children[0].textContent),
+      [`Claude Code ${headline}`, `Codex ${headline}`]);
+
+    page.window.openCo2Attention(attention[0].id);
+    const notice = () => page.nodes().find(element => element.className === 'tool-notice');
+    assert.equal(notice().textContent, `Claude Code ${detail}`);
+    assert.equal(notice().focused, true);
+    page.window.openCo2Attention(attention[1].id);
+    assert.equal(notice().textContent, `Codex ${detail}`);
+    assert.deepEqual(page.sent.map(message => message.type), ['auth', 'threads']);
+  }
+});
+
 test('invitation recovery remains actionable without its ended room and notification clicks never approve', () => {
   const page = browser(), request = recoveryRequest();
   const item = { id: 'ended-room:invite-recovery', kind: 'invite-recovery', roomId: request.roomId,
@@ -1254,7 +1721,10 @@ test('acknowledging an ended share sends only its room decision and preserves sh
     const saved = { threadId: r.threadId, title: 'Synthetic history', ownerName: 'A', requireApproval: false, lastSharedAt: 1 };
     const attention = [{ id: `${r.roomId}:share-stopped`, kind: 'share-stopped', roomId: r.roomId, itemId: 'stopped', count: 1 }];
     page.receive({ type: 'state', rooms: [r], history: [saved], attention });
-    assert.ok(page.nodes().some(n => n.className === 'room'));
+    const heading = page.nodes().find(n => n.className === 'room-heading');
+    const title = page.nodes().find(n => n.tag === 'h2' && n.textContent === r.title);
+    assert.equal(title.children.find(n => n.dataset.state === 'revoked')?.textContent, '已停止');
+    assert.equal(heading.children.find(n => n.tag === 'button')?.textContent, '我知道了');
     assert.ok(page.nodes().some(n => n.tag === 'button' && n.textContent === '重新分享并复制邀请'));
     page.click('我知道了');
     assert.deepEqual(page.sent.slice(2), [{ type: 'dismiss-room', roomId: r.roomId }]);
@@ -1492,4 +1962,65 @@ test('background setting distinguishes system approval from running and stays hi
   page.window.receiveCo2BackgroundState({ supported: true, enabled: true, status: 'unavailable',
     registrationError: { domain: 'SyntheticRegistrationError', code: 7 } });
   assert.equal(page.elements['background-status'].textContent, `${messages.en['后台服务暂不可用']} (SyntheticRegistrationError: 7)`);
+});
+
+test('the Co² logo collects native diagnostics once and offers an explicit Issue link', () => {
+  const page = browser({ nativeDiagnostics: true, nativeUpdater: true });
+  const initialUpdates = page.updates.length;
+  page.elements['collect-diagnostics'].onclick();
+  assert.equal(page.elements['diagnostics-dialog'].open, true);
+  assert.equal(page.elements['collect-diagnostics'].disabled, true);
+  page.elements['collect-diagnostics'].onclick();
+  assert.deepEqual(page.diagnostics, [{ action: 'collect', requestId: 1 }]);
+  assert.equal(page.sent.some(message => message.type === 'collect-diagnostics'), false);
+  page.window.co2DiagnosticsResult({ requestId: 999, ok: true });
+  assert.equal(page.elements['collect-diagnostics'].disabled, true);
+  const fileName = 'Codex-Co2-diagnostics-20261205T010203Z-1234abcd.json';
+  page.window.co2DiagnosticsResult({ requestId: 1, ok: true, fileName, eventCount: 5, revealed: true });
+  assert.equal(page.elements['diagnostics-file'].textContent, fileName);
+  assert.equal(page.elements['collect-diagnostics'].disabled, false);
+  assert.match(page.elements['diagnostics-status'].textContent, /文件管理器/);
+  assert.equal(page.updates.length, initialUpdates, 'collecting never opens or uploads an Issue automatically');
+  page.elements['diagnostics-issue'].onclick();
+  assert.deepEqual(page.updates.at(-1), { action: 'openLink', link: 'issues' });
+  page.elements['diagnostics-close'].onclick();
+  assert.equal(page.elements['diagnostics-dialog'].open, false);
+});
+
+test('browser diagnostics use authenticated manager requests and handle failure and disconnect', () => {
+  const page = browser();
+  page.elements['collect-diagnostics'].onclick();
+  assert.deepEqual(page.sent.at(-1), { type: 'collect-diagnostics', requestId: 1 });
+  page.receive({ type: 'error', operation: 'collect-diagnostics', requestId: 1, message: 'never display private diagnostic output' });
+  assert.match(page.elements['diagnostics-status'].textContent, /日志收集失败/);
+  assert.equal(page.elements['collect-diagnostics'].disabled, false);
+  page.elements['diagnostics-retry'].onclick();
+  const fileName = 'Codex-Co2-diagnostics-20261205T010203Z-1234abcd.json';
+  page.receive({ type: 'diagnostics-result', requestId: 2, fileName, revealed: false });
+  assert.equal(page.elements['diagnostics-file'].textContent, fileName);
+  assert.match(page.elements['diagnostics-status'].textContent, /未能打开/);
+  page.elements['diagnostics-retry'].onclick(); page.socket.close();
+  assert.equal(page.elements['diagnostics-retry'].disabled, false);
+  assert.match(page.elements['diagnostics-status'].textContent, /日志收集失败/);
+  page.elements['diagnostics-close'].onclick();
+  assert.equal(page.elements['diagnostics-dialog'].open, false);
+});
+
+test('guest plugin readiness never obscures an unfinished host bridge upgrade', () => {
+  const page = browser(), e = page.elements;
+  page.receive(lanState({ desktop: { transport: 'desktop-app-tools', connected: false, state: 'update-required' },
+    threadSources: [{ id: 'codex', name: 'Codex', pluginStatus: 'ready' }] }));
+  assert.match(e['thread-hint'].textContent, /分享本机会话还需完成上方桥接连接/);
+  page.receive({ type: 'error', operation: 'reconnect-desktop', code: 'DESKTOP_BRIDGE_UPDATE_FAILED', message: 'provider_error' });
+  assert.equal(e.notice.textContent, '桥接插件更新未完成，请点「更新插件」重试。');
+  assert.equal(e['reconnect-desktop'].textContent, '更新插件');
+  assert.equal(e['reconnect-desktop'].disabled, false);
+  page.receive({ type: 'error', operation: 'threads', code: 'provider_timeout', message: 'provider_timeout' });
+  assert.doesNotMatch(e.notice.textContent, /provider_timeout/);
+});
+
+test('a limited-history share is visibly labelled in its owner card', () => {
+  const page = browser(), partial = room(); partial.historyTruncated = true;
+  page.receive(lanState({ rooms: [partial] }));
+  assert.ok(page.nodes().some(node => node.textContent === '当前仅显示部分历史记录。'));
 });

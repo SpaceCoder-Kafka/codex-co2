@@ -20,7 +20,7 @@
     <div class="page-shell">
       <header class="masthead">
         <div class="masthead-content reading-width">
-          <div class="heading"><h1 id="thread-title">共享会话</h1><span id="agent-status" class="agent-status" hidden>Agent 空闲</span></div>
+          <div class="heading"><h1 id="thread-title">共享会话</h1><span id="agent-status" class="agent-status" role="status" hidden>Agent 空闲</span></div>
           <button id="import-to-codex" class="button import-to-codex" type="button" aria-haspopup="dialog" aria-controls="codex-import-dialog" hidden>导入到我的 Codex</button>
           <div class="collaboration">
             <button id="collaboration-toggle" class="collaboration-toggle" type="button" aria-expanded="false" aria-controls="collaboration-panel">协作详情 <span aria-hidden="true">⌄</span></button>
@@ -76,6 +76,7 @@
       <main class="workspace">
         <div class="context-bar reading-width">
           <div id="notice" class="notice" role="status" hidden></div>
+          <p id="history-status" class="history-status" role="status" hidden></p>
           <section id="join-panel" class="join-card" aria-labelledby="join-title">
             <h2 id="join-title">加入这条会话</h2><p class="card-description">共享一条 Codex 会话，一起推进工作。</p>
             <form id="join-form"><label class="sr-only" for="display-name">显示名称</label><div class="join-row"><input id="display-name" name="display-name" type="text" maxlength="80" placeholder="你的显示名称" autocomplete="nickname" required aria-describedby="name-help"><button id="join-button" class="button button-primary" type="submit">申请加入</button></div><p id="name-help" class="field-help">最多 40 个字符，分享者确认后即可加入。</p><details class="recovery-entry"><summary>换浏览器或换域名？恢复已加入的身份</summary><p class="field-help">同一浏览器会自动读取这个网站保存的身份。使用相同的 .local 名称和端口时，分享电脑换 IP 后也能自动恢复。更换浏览器、网站地址或清理存储后，可以使用下方备份。</p><label for="import-recovery">选择此前保存的恢复文件</label><input id="import-recovery" type="file" accept=".json,application/json"><label for="recovery-input">或粘贴备用恢复凭据</label><input id="recovery-input" type="password" maxlength="43" autocomplete="off" placeholder="首次加入无需填写"><p class="field-help">首次加入不用填写。没有恢复文件或凭据也可以填写显示名称，由分享者重新确认加入。</p></details></form>

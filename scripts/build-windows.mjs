@@ -4,7 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { publicSource } from './public-source.mjs';
+import { copyServiceSources, publicSource, writeClaudePluginZip, writeLatestClaudeMarketplace } from './public-source.mjs';
+import { buildOrigin, describeBuildOrigin } from './build-origin.mjs';
 import { releaseNotes } from './release-notes.mjs';
 import { buildWeb } from './build-web.mjs';
 import { npmNotices } from './third-party-notices.mjs';
@@ -32,6 +33,8 @@ if (!path.isAbsolute(process.env.npm_execpath ?? '')) throw new Error('Build thr
 const source = await publicSource(root);
 const release = { ...JSON.parse(await fs.readFile(path.join(root, 'macos/release.json'), 'utf8')),
   version: JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8')).version };
+const origin = buildOrigin(root, release.version);
+console.log(describeBuildOrigin(origin));
 const installer = path.join(dist, windowsAssetName(release));
 const portable = path.join(dist, windowsAssetName(release, 'portable.zip'));
 for (const output of [app, installer, portable]) {
@@ -93,10 +96,9 @@ await fs.copyFile(cloudflared, path.join(runtime, 'cloudflared.exe'));
 await fs.writeFile(path.join(licenses, 'cloudflared-LICENSE'), await download(`https://raw.githubusercontent.com/cloudflare/cloudflared/${WINDOWS.cloudflaredVersion}/LICENSE`, path.join(cache, `cloudflared-${WINDOWS.cloudflaredVersion}-LICENSE`)));
 run(python, [path.join(root, 'scripts/collect-cloudflared-notices.py'), cloudflared, path.join(cache, 'go-license-modules'), path.join(licenses, 'cloudflared-modules')]);
 
-for (const [name, bytes] of source.contents) {
-  if (!['lib', 'owner', 'public', 'plugins'].includes(name.split('/')[0])) continue;
-  const target = path.join(service, name); await fs.mkdir(path.dirname(target), { recursive: true }); await fs.writeFile(target, bytes);
-}
+await copyServiceSources(source.contents, service);
+await writeClaudePluginZip(source, resources, dist);
+const latestClaudePlugin = await writeLatestClaudeMarketplace(source, root);
 await fs.mkdir(path.join(service, 'bin'));
 for (const file of ['desktop-service.mjs', 'receiver-import.mjs'])
   await fs.copyFile(path.join(root, 'bin', file), path.join(service, 'bin', file));
@@ -132,7 +134,7 @@ for (const [id, version] of [['microsoft.web.webview2', WINDOWS.webView2SDK], ['
 for (const file of ['CodexCo2.exe', 'resources/runtime/node.exe', 'resources/runtime/cloudflared.exe', 'WebView2Loader.dll'])
   if (peArchitecture(await fs.readFile(path.join(app, file))) !== 'x64') throw new Error(`Expected x64 native executable: ${file}`);
 await fs.writeFile(path.join(app, 'RELEASE.txt'), `Codex Co² ${release.version} (Build ${release.build}) — Windows x64 ${release.channel}.\nWindows 10 version 1809 (build 17763) or newer. Unsigned experimental package.\nRequires Microsoft Edge WebView2 Runtime and an already running compatible official Codex Desktop.\nNo Codex backend, credentials or conversations are included. Windows native acceptance remains pending.\nUpdates: download a new installer from ${'https://github.com/SpaceCoder-Kafka/codex-co2/releases'}; exit Co² before installing.\n`);
-await fs.writeFile(path.join(resources, 'manifest.json'), JSON.stringify({ formatVersion: 2, productionDependencies, name: 'Codex Co²', version: release.version, build: release.build, channel: release.channel,
+await fs.writeFile(path.join(resources, 'manifest.json'), JSON.stringify({ formatVersion: 2, productionDependencies, name: 'Codex Co²', version: release.version, build: release.build, channel: release.channel, buildOrigin: origin,
   platform: 'win32', architecture: 'x64', minimumWindowsBuild: WINDOWS.minimumBuild, signed: false, runtimeMode: 'desktop-attach',
   updater: { automatic: false }, webView2: { sdk: WINDOWS.webView2SDK, runtimeBundled: false },
   versions: { node: WINDOWS.nodeVersion, cloudflared: WINDOWS.cloudflaredVersion, dotnet: WINDOWS.dotnetRuntime },
@@ -156,5 +158,5 @@ for (const artifact of [installer, portable]) {
   await fs.writeFile(artifact + '.source.json', JSON.stringify({ sourceSHA256: source.sha256, files: source.files }, null, 2) + '\n');
 }
 await fs.writeFile(path.join(dist, 'RELEASE_NOTES.md'), await releaseNotes({ root, release }));
-console.log(`Built ${installer}\nBuilt ${portable}\nSource SHA-256: ${source.sha256}\nWindows native Desktop and clean-machine acceptance remain unverified.`);
+console.log(`Built ${installer}\nBuilt ${portable}\nSource SHA-256: ${source.sha256}\nWindows native Desktop and clean-machine acceptance remain unverified.\nClaude Code plugin ${latestClaudePlugin.version}: ${latestClaudePlugin.directory}\n${describeBuildOrigin(origin)}`);
 } finally { await fs.rm(packages, { recursive: true, force: true }); }

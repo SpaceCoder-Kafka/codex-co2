@@ -240,28 +240,36 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
   }
   function drawActivity(state, view) {
     const { button, figure, panel, overview } = view;
-    const readable = canRead(), expanded = !!state.expanded && readable, loading = ['queued', 'loading'].includes(state.status);
+    const summary = state.summary;
+    const warningOnly = state.invalidChanges && summary?.fileCount === 0;
+    const readable = canRead() && !warningOnly, expanded = !!state.expanded && readable, loading = ['queued', 'loading'].includes(state.status);
     const icon = document.createElement('span'); icon.className = 'activity-icon'; icon.setAttribute('aria-hidden', 'true');
     icon.textContent = ({ command: '›_', tool: '◇', diff: '±', plan: '☷' })[state.activityKind] || '◇';
     const title = document.createElement('span'); title.className = 'activity-title';
-    title.textContent = state.activityKind === 'diff' && state.summary ? '已编辑 ' + state.summary.fileCount + ' 个文件' : state.name;
+    title.textContent = summary && !warningOnly ? (state.invalidChanges ? '可查看 ' : '已编辑 ') + summary.fileCount + ' 个文件' : state.name;
     const status = document.createElement('span'); status.className = 'activity-status';
     status.textContent = loading ? '加载中…' : state.status === 'failed' ? '读取失败' : state.activityKind !== 'diff' && state.activityKind !== 'plan' && state.activityStatus ? activityStatus(state.activityStatus) : '';
     const chevron = document.createElement('span'); chevron.className = 'activity-chevron'; chevron.textContent = '›'; chevron.setAttribute('aria-hidden', 'true');
     button.replaceChildren(icon, title);
-    if (state.activityKind === 'diff' && state.summary) {
+    if (summary && !warningOnly) {
       const counts = document.createElement('span'); counts.className = 'activity-diff-counts';
       const added = document.createElement('span'); added.className = 'activity-file-added'; added.textContent = '+' + state.summary.added;
       const removed = document.createElement('span'); removed.className = 'activity-file-removed'; removed.textContent = '−' + state.summary.removed;
       counts.append(added, removed); button.append(counts);
     }
-    button.append(status, chevron);
+    let warning = '';
+    if (state.invalidChanges) {
+      warning = warningOnly ? '记录格式异常' : '部分记录格式异常';
+      const notice = document.createElement('span'); notice.className = 'activity-status activity-warning'; notice.textContent = warning;
+      button.append(notice);
+    }
+    if (!warningOnly) button.append(status, chevron);
     button.disabled = !readable; button.title = state.name;
     button.setAttribute('aria-expanded', String(expanded)); button.setAttribute('aria-busy', String(loading));
-    button.setAttribute('aria-label', state.name + '，' + (expanded ? '收起详情' : '展开详情'));
+    button.setAttribute('aria-label', [state.name, warning, warningOnly ? '' : expanded ? '收起详情' : '展开详情'].filter(Boolean).join('，'));
     figure.dataset.kind = state.activityKind || 'tool'; figure.dataset.status = state.activityStatus || 'unknown'; figure.dataset.expanded = String(expanded);
     overview.replaceChildren(); overview.hidden = expanded;
-    if (state.activityKind === 'diff' && state.summary) {
+    if (summary && !warningOnly) {
       figure.className = 'activity-card activity-diff-summary';
       const files = document.createElement('div'); files.className = 'activity-diff-files';
       for (const file of state.summary.files) {
@@ -371,18 +379,39 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
     while (queue.length) {
       const state = states.get(queue.shift()); if (!state || state.status !== 'queued') continue;
       state.original = state.kind !== 'image' && state.kind !== 'activity' && capabilities().includes('file-original');
-      active = { state, chunks: [], bytes: 0, mime: null, total: null }; state.status = 'loading'; draw(state);
-      timer = window.setTimeout(() => finish(false), state.kind === 'image' ? 20000 : 120000);
+      const ack = capabilities().includes('transfer-ack');
+      active = { state, chunks: [], bytes: 0, mime: null, total: null, ack, acked: 0, lastAck: 0, ackTimer: null }; state.status = 'loading'; draw(state);
+      armTimer();
       const request = state.kind === 'image' ? { type: 'image-request', imageId: state.id }
         : state.kind === 'activity' ? { type: 'activity-request', activityId: state.id }
         : { type: 'file-request', fileId: state.id, ...(state.original ? { representation: 'original' } : {}) };
+      // Hosts that announce transfer-ack pace the download by these acknowledgements.
+      if (ack) request.ack = true;
       if (!send(request)) finish(false);
       return;
     }
   }
+  // Times out on silence rather than on the whole download, so large originals can finish on slow links.
+  function armTimer() {
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => finish(false), active?.state.kind === 'image' ? 20000 : 60000);
+  }
+  // Every 8 chunks. On the relay's ack lane a 12 ms gap stays within its budget; otherwise
+  // acknowledgements share the 120-a-minute budget and wait at least 800 ms.
+  function acknowledge(transfer, type) {
+    if (!transfer.ack || transfer.ackTimer || transfer.chunks.length - transfer.acked < 8) return;
+    const ack = () => {
+      transfer.ackTimer = null;
+      if (active !== transfer) return;
+      transfer.acked = transfer.chunks.length; transfer.lastAck = Date.now();
+      send({ type: 'transfer-ack', [`${type}Id`]: transfer.state.id, index: transfer.chunks.length - 1 });
+    };
+    const wait = transfer.lastAck + (capabilities().includes('ack-lane') ? 12 : 800) - Date.now();
+    if (wait <= 0) ack(); else transfer.ackTimer = window.setTimeout(ack, wait);
+  }
   function finish(ok) {
     if (!active) return;
-    window.clearTimeout(timer); timer = null;
+    window.clearTimeout(timer); timer = null; window.clearTimeout(active.ackTimer);
     const { state, chunks, mime, bytes } = active; active = null;
     if (states.get(state.id) === state) {
       let url = null, text = null, cost = 0, data = null;
@@ -467,6 +496,7 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
           state.activityKind = ['tool', 'command', 'diff', 'plan'].includes(ref.activityKind) ? ref.activityKind : state.activityKind || 'tool';
           state.activityStatus = ['pending', 'running', 'completed', 'failed', 'declined', 'interrupted', 'unknown'].includes(ref.status) ? ref.status : state.activityStatus;
           state.summary = state.activityKind === 'diff' ? diffSummary(ref.summary) : null;
+          state.invalidChanges = state.activityKind === 'diff' && ref.invalidChanges === true;
           if (state.activityKind === 'plan' && typeof ref.preview === 'string') state.planPreview = ref.preview.slice(0, 1024);
         }
         const fileLink = kind !== 'activity' && (kind !== 'image' || link);
@@ -504,7 +534,7 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
         state.views.push({ button, label, figure, download, panel, notice, overview, displayName, link, attachment, previewImageId, card: attachment || card }); draw(state);
         button.addEventListener('click', event => {
           event.preventDefault(); event.stopPropagation?.();
-          if (states.get(state.id) !== state || !canRead()) return;
+          if (button.disabled || states.get(state.id) !== state || !canRead()) return;
           state.used = ++usageSerial;
           if (state.kind === 'activity') {
             if (!canRead()) return;
@@ -558,11 +588,13 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
       if (active.bytes > limit) { finish(false); return; }
       active.mime = payload.mime; active.total = payload.total;
       active.chunks.push(state.kind === 'image' ? payload.data : Uint8Array.from(decoded, c => c.charCodeAt(0)));
-      if (active.chunks.length === active.total) finish(true);
+      if (active.chunks.length === active.total) { finish(true); return; }
+      armTimer();
+      acknowledge(active, type);
     },
     pause() {
       invalidateFallbacks();
-      observer?.disconnect(); window.clearTimeout(timer); timer = null; active = null; queue.length = 0;
+      observer?.disconnect(); window.clearTimeout(timer); timer = null; window.clearTimeout(active?.ackTimer); active = null; queue.length = 0;
       for (const state of states.values()) {
         state.media?.pause(); state.wasPlaying = false; state.openWhenReady = false;
         if (state.preview && rich(state) || state.dispose) discardRich(state);

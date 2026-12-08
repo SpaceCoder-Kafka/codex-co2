@@ -286,6 +286,7 @@ let daemon = silent.foregroundDaemon!
 wait { silent.startupFailure != nil && silent.helper == nil }
 precondition(daemon.isRunning && silent.foregroundDaemon === daemon)
 precondition(silent.startupPanel!.isHidden == false)
+precondition(silent.startupFailure == "本地管理启动超时。请重新连接助手。")
 // A ready message already queued by the timed-out bridge must not erase the
 // failure or navigate after that bridge has been selected for termination.
 silent.receive(["type": "ready", "ownerUrl": "http://127.0.0.1:12345/"])
