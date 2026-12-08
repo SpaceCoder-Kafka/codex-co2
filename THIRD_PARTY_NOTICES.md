@@ -19,6 +19,6 @@ The source repository keeps the reviewed npm and Sparkle notices under `third-pa
 
 ## Project visuals
 
-The maintainer supplied the promotional videos and demo screenshots. The promotional banners use AI-generated artwork, and the feedback demo uses fictional participants and messages. The maintainer reports that the app icon uses no third-party artwork or brand marks. Its original creation tool is unverified. The macOS installer draws its artwork using the project icon and system fonts.
+The maintainer supplied the promotional videos and demo screenshots. The promotional banners and Agent collaboration scenario illustrations use AI-generated artwork, and the feedback demo uses fictional participants and messages. The maintainer reports that the app icon uses no third-party artwork or brand marks. Its original creation tool is unverified. The macOS installer draws its artwork using the project icon and system fonts.
 
 Contributors license these assets under MIT to the extent of their rights. They claim no exclusive copyright in AI-generated material. OpenAI and Codex are names of their respective owners. The project claims no trademark license or endorsement.

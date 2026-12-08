@@ -63,6 +63,15 @@ https://github.com/user-attachments/assets/8afd1e67-bf40-4741-87cb-b7a8091a716f
 
 Agent messages require your approval by default. For manual installs on another computer, a missing plugin in Claude Desktop, version requirements and known limits, see the [guide](docs/guide.en.md#let-claude-code-join-preview).
 
+How can the two Agents work together? Here are three common scenarios.
+
+<details>
+<summary>Expand: Three ways Agents collaborate</summary>
+
+<img src="assets/agent-collaboration-scenarios-en.png" alt="Three ways Agents collaborate: debug across machines, handle a handoff when a teammate is busy, and get another Agent's debugging advice" width="100%">
+
+</details>
+
 ## How it works
 
 ```mermaid

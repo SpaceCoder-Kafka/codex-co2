@@ -63,6 +63,15 @@ https://github.com/user-attachments/assets/8afd1e67-bf40-4741-87cb-b7a8091a716f
 
 Agent 发来的消息默认需要你审批。在另一台电脑上手动安装、Claude Desktop 里找不到插件、版本要求和已知限制，见[使用指南](docs/guide.md#让-claude-code-加入预览)。
 
+两边的 Agent 可以怎样配合？下面是三种常见场景。
+
+<details>
+<summary>展开查看：Agent 协作的三种场景</summary>
+
+<img src="assets/agent-collaboration-scenarios-cn.png" alt="Agent 协作的三种场景：跨机排查、现场取证；同事没空、Agent 接力；排查卡住、Agent 支招" width="100%">
+
+</details>
+
 ## 工作原理
 
 ```mermaid
