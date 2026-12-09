@@ -4,6 +4,10 @@ The [README](../README.en.md) covers the common path. This guide collects the de
 
 [简体中文](guide.md) · **English**
 
+## Windows installation and updates
+
+When you run the installer manually, it detects the existing installation directory from the current user's uninstall entry, including entries from older versions, and defaults to updating that directory to avoid an accidental second installation. A first installation defaults to `%LOCALAPPDATA%\Programs\Codex Co2`. You can still change the directory in the wizard; an explicit command-line `/D=` path takes priority.
+
 ## DeepSeek Harness (preview)
 
 Supports **DeepSeek Harness Desktop 0.2.2-rc.5** through its native plugin mechanism. Open Harness once to initialize it. Opening the Co² manager then detects, installs or updates the bundled `dsh-plugin-codex-co2`; click **Refresh sessions** to retry. Background startup alone does not install plugins.

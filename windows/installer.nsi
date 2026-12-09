@@ -29,6 +29,9 @@ Var UpdateMode
 Var UpdateMutex
 OutFile "${OUTPUT_FILE}"
 InstallDir "$LOCALAPPDATA\Programs\Codex Co2"
+; Reuse the quoted uninstall path written by all previous installers. NSIS
+; removes the executable name and still gives an explicit /D= path priority.
+InstallDirRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexCo2" "UninstallString"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 BrandingText "Codex Co² — Real-time collaboration for Codex"

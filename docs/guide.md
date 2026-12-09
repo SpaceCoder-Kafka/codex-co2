@@ -4,6 +4,10 @@
 
 **简体中文** · [English](guide.en.md)
 
+## Windows 安装与更新
+
+手动运行安装包时，安装器会从当前用户的卸载记录中识别已有安装目录（兼容旧版），默认在原目录更新，避免误装到另一个目录。首次安装默认使用 `%LOCALAPPDATA%\Programs\Codex Co2`；仍可在安装向导中修改目录，命令行显式指定的 `/D=` 路径优先。
+
 ## DeepSeek Harness（预览）
 
 支持 DeepSeek Harness Desktop **0.2.2-rc.5**，通过其原生插件机制接入。先打开一次 Harness 完成初始化，之后打开 Co² 管理页会自动检测、安装或更新随包的 `dsh-plugin-codex-co2`；点击「刷新会话」可重试。后台常驻启动不会安装插件。
