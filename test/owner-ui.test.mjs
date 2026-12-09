@@ -192,6 +192,24 @@ test('Claude plugin status updates in place and only explicit refresh retries in
   state('failed');
   assert.equal(hint.textContent, codexHint);
 });
+test('Harness installation states are distinct, localized, and only explicit refresh retries', () => {
+  for (const language of ['zh-CN', 'zh-TW', 'en']) {
+    const page = browser({ nativeLanguage: language }), e = page.elements;
+    const state = pluginStatus => page.receive({ type: 'state', rooms: [], threadSources: [
+      { id: 'deepseek-harness', name: 'DeepSeek Harness', pluginStatus },
+    ] });
+    state('checking'); tab(e['thread-sources'], 'deepseek-harness').onclick();
+    const count = page.sent.length, hints = new Set();
+    for (const status of ['checking', 'missing', 'initialize', 'incompatible', 'disabled', 'conflict', 'failed', 'installed', 'updated', 'ready']) {
+      state(status); assert.ok(e['thread-hint'].textContent); hints.add(e['thread-hint'].textContent);
+    }
+    assert.equal(hints.size, 10); assert.equal(page.sent.length, count);
+    if (language === 'en') assert.match(e['thread-hint'].textContent, /Harness plugin is installed/);
+    e.refresh.onclick();
+    expectThreadRequest(page.sent.at(-1), { source: 'deepseek-harness', search: '', verifyInstallation: true });
+  }
+});
+
 test('recent Claude sessions load more while unopened rows explain how to share and become available after refresh', () => {
   const page = browser(), e = page.elements;
   page.receive({ type: 'state', rooms: [], threadSources: [{ id: 'claude-code', name: 'Claude Code' }] });
@@ -400,7 +418,7 @@ test('Desktop status, retry and queued proposals are translated without claiming
       assert.equal(e['desktop-status'].textContent, messages[language][connected ? 'Codex 已连接' : 'Codex 未连接，共享已暂停']);
       assert.equal(e['reconnect-desktop'].hidden, connected);
       assert.equal(e['reconnect-desktop'].textContent, messages[language]['重试']);
-      assert.ok(page.nodes().some(n => n.dataset.state === 'queued' && n.textContent === messages[language]['已提交到 Codex 队列']));
+      assert.ok(page.nodes().some(n => n.dataset.state === 'queued' && n.textContent === messages[language]['已提交到 Agent 队列']));
       assert.equal(page.nodes().find(n => n.className === 'proposal-preview').firstElementChild.textContent, queuedRoom.proposals[0].preview);
       assert.equal(page.nodes().some(n => n.textContent === messages[language]['提交结果不确定。请在 Codex 确认是否已执行；不会自动重试。']), false);
     }

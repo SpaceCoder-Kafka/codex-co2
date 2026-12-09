@@ -17,7 +17,7 @@ const notice = (text, tone = 'ready', values = {}) => { noticeState = { text, to
 const send = data => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data)); };
 const el = (tag, text, cls) => { const node = document.createElement(tag); if (text != null) node.textContent = text; if (cls) node.className = cls; return node; };
 const button = (text, fn, cls) => { const b = el('button', t(text), cls); b.onclick = fn; return b; };
-const labels = { online: '共享中', offline: '连接中断', connecting: '正在连接', revoked: '已停止', pending: '待确认', admitted: '已加入', denied: '已拒绝', processing: '提交中', queued: '已提交到 Codex 队列', accepted: '已交给 Agent', rejected: '未采纳', failed: '未发送', unknown: '结果待核实' };
+const labels = { online: '共享中', offline: '连接中断', connecting: '正在连接', revoked: '已停止', pending: '待确认', admitted: '已加入', denied: '已拒绝', processing: '提交中', queued: '已提交到 Agent 队列', accepted: '已交给 Agent', rejected: '未采纳', failed: '未发送', unknown: '结果待核实' };
 const desktopErrors = new Map([
   ['desktop_bridge_connect_timeout', 'Codex 尚未连接桥接。请在 Codex 插件管理中确认 Co² 已安装并启用，再回 Co² 点「重试」。'],
   ['DESKTOP_BRIDGE_UPDATE_FAILED', '桥接插件更新未完成，请点「更新插件」重试。'],
@@ -1447,12 +1447,24 @@ const codexAgentHints = new Map([
   ['unavailable', '找不到 Codex Desktop 的插件安装工具。安装 Codex Desktop 后，点「刷新会话」重试。'],
   ['failed', 'co2-agent 自动安装未完成。点「刷新会话」重试。'],
 ]);
+const harnessPluginHints = new Map([
+  ['checking', '正在检查 DeepSeek Harness 的 Co² 插件…'],
+  ['ready', 'Harness 插件已安装。打开 Harness 并启用插件后，这里会列出已打开的顶层会话。'],
+  ['installed', 'Harness 插件已自动安装。请在 Harness 中打开要分享的会话；若插件已停用，请在插件页启用。'],
+  ['updated', 'Harness 插件已更新。若会话未出现，请检查 Harness 插件状态，再点「刷新会话」。'],
+  ['missing', '找不到 DeepSeek Harness 的随包安装工具。安装 Harness 后，点「刷新会话」重试。'],
+  ['initialize', '请先打开一次 DeepSeek Harness 完成初始化，再点「刷新会话」安装插件。'],
+  ['incompatible', '当前 Harness 版本与随包插件不兼容，未执行安装。请查看使用指南中的支持版本。'],
+  ['disabled', 'Harness 的 Co² 插件已停用，自动安装会保留此设置。请在 Harness 插件页启用后刷新。'],
+  ['conflict', 'Harness 中存在其他来源的 Co² 插件。请在 Harness 插件页核对来源后刷新。'],
+  ['failed', 'Harness 插件自动安装未完成。请检查 Harness 插件管理，再点「刷新会话」重试。'],
+]);
 function updateThreadHint() {
   const { threads, selectedId } = threadList();
   if (threads.find(thread => thread.id === selectedId)?.available === false) {
     $('#thread-hint').textContent = t('请先在 Claude Desktop 或命令行中打开这条会话，再刷新列表后分享。'); return;
   }
-  const hints = threadSource === 'codex' ? codexAgentHints : threadSource === 'claude-code' ? claudePluginHints : null;
+  const hints = threadSource === 'codex' ? codexAgentHints : threadSource === 'claude-code' ? claudePluginHints : threadSource === 'deepseek-harness' ? harnessPluginHints : null;
   if (threadSource === 'codex' && currentPluginStatus() === 'ready'
     && lastState?.desktop?.transport === 'desktop-app-tools' && lastState.desktop.connected !== true) {
     $('#thread-hint').textContent = t('加入共享的 co2-agent 插件已就绪；分享本机会话还需完成上方桥接连接。'); return;

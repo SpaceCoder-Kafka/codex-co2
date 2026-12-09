@@ -509,7 +509,7 @@
     "Codex 已连接": "Codex 已连接",
     "Codex 未连接，共享已暂停": "Codex 未连接，共享已暂停",
     "Codex 已重新连接；已发送的消息不会重发。": "Codex 已重新连接；已发送的消息不会重发。",
-    "已提交到 Codex 队列": "已提交到 Codex 队列",
+    "已提交到 Agent 队列": "已提交到 Agent 队列",
     "无法查询 Co² 本地桥接插件，请检查 Codex 的插件管理。": "无法查询 Co² 本地桥接插件，请检查 Codex 的插件管理。",
     "无法核实 Co² 桥接插件的本地来源。": "无法核实 Co² 桥接插件的本地来源。",
     "重试": "重试",
@@ -603,7 +603,17 @@
     "当前仅显示部分历史记录。": "当前仅显示部分历史记录。",
     "下载 {version}": "下载 {version}",
     "便携版可检查更新；安装新版本请前往 GitHub 下载。": "便携版可检查更新；安装新版本请前往 GitHub 下载。",
-    "最新版本要求更新的 Windows，请前往 GitHub 查看。": "最新版本要求更新的 Windows，请前往 GitHub 查看。"
+    "最新版本要求更新的 Windows，请前往 GitHub 查看。": "最新版本要求更新的 Windows，请前往 GitHub 查看。",
+    "正在检查 DeepSeek Harness 的 Co² 插件…": "正在检查 DeepSeek Harness 的 Co² 插件…",
+    "Harness 插件已安装。打开 Harness 并启用插件后，这里会列出已打开的顶层会话。": "Harness 插件已安装。打开 Harness 并启用插件后，这里会列出已打开的顶层会话。",
+    "Harness 插件已自动安装。请在 Harness 中打开要分享的会话；若插件已停用，请在插件页启用。": "Harness 插件已自动安装。请在 Harness 中打开要分享的会话；若插件已停用，请在插件页启用。",
+    "Harness 插件已更新。若会话未出现，请检查 Harness 插件状态，再点「刷新会话」。": "Harness 插件已更新。若会话未出现，请检查 Harness 插件状态，再点「刷新会话」。",
+    "找不到 DeepSeek Harness 的随包安装工具。安装 Harness 后，点「刷新会话」重试。": "找不到 DeepSeek Harness 的随包安装工具。安装 Harness 后，点「刷新会话」重试。",
+    "请先打开一次 DeepSeek Harness 完成初始化，再点「刷新会话」安装插件。": "请先打开一次 DeepSeek Harness 完成初始化，再点「刷新会话」安装插件。",
+    "当前 Harness 版本与随包插件不兼容，未执行安装。请查看使用指南中的支持版本。": "当前 Harness 版本与随包插件不兼容，未执行安装。请查看使用指南中的支持版本。",
+    "Harness 的 Co² 插件已停用，自动安装会保留此设置。请在 Harness 插件页启用后刷新。": "Harness 的 Co² 插件已停用，自动安装会保留此设置。请在 Harness 插件页启用后刷新。",
+    "Harness 中存在其他来源的 Co² 插件。请在 Harness 插件页核对来源后刷新。": "Harness 中存在其他来源的 Co² 插件。请在 Harness 插件页核对来源后刷新。",
+    "Harness 插件自动安装未完成。请检查 Harness 插件管理，再点「刷新会话」重试。": "Harness 插件自动安装未完成。请检查 Harness 插件管理，再点「刷新会话」重试。"
   },
   "zh-TW": {
     "正在检查 Codex 的 co2-agent 插件…": "正在檢查 Codex 的 co2-agent 外掛…",
@@ -1115,7 +1125,7 @@
     "Codex 已连接": "Codex 已連接",
     "Codex 未连接，共享已暂停": "Codex 未連接，共享已暫停",
     "Codex 已重新连接；已发送的消息不会重发。": "Codex 已重新連接；已傳送的訊息不會重傳。",
-    "已提交到 Codex 队列": "已提交至 Codex 佇列",
+    "已提交到 Agent 队列": "已提交至 Agent 佇列",
     "无法查询 Co² 本地桥接插件，请检查 Codex 的插件管理。": "無法查詢 Co² 本機橋接外掛程式，請檢查 Codex 的外掛程式管理。",
     "无法核实 Co² 桥接插件的本地来源。": "無法核實 Co² 橋接外掛程式的本機來源。",
     "重试": "重試",
@@ -1209,7 +1219,17 @@
     "当前仅显示部分历史记录。": "目前僅顯示部分歷史記錄。",
     "下载 {version}": "下載 {version}",
     "便携版可检查更新；安装新版本请前往 GitHub 下载。": "可攜版可檢查更新；安裝新版本請前往 GitHub 下載。",
-    "最新版本要求更新的 Windows，请前往 GitHub 查看。": "最新版本需要更新的 Windows，請前往 GitHub 查看。"
+    "最新版本要求更新的 Windows，请前往 GitHub 查看。": "最新版本需要更新的 Windows，請前往 GitHub 查看。",
+    "正在检查 DeepSeek Harness 的 Co² 插件…": "正在檢查 DeepSeek Harness 的 Co² 外掛…",
+    "Harness 插件已安装。打开 Harness 并启用插件后，这里会列出已打开的顶层会话。": "Harness 外掛已安裝。開啟 Harness 並啟用外掛後，這裡會列出已開啟的頂層對話。",
+    "Harness 插件已自动安装。请在 Harness 中打开要分享的会话；若插件已停用，请在插件页启用。": "Harness 外掛已自動安裝。請在 Harness 中開啟要分享的對話；若外掛已停用，請在外掛頁啟用。",
+    "Harness 插件已更新。若会话未出现，请检查 Harness 插件状态，再点「刷新会话」。": "Harness 外掛已更新。若對話未出現，請檢查 Harness 外掛狀態，再點「重新整理對話」。",
+    "找不到 DeepSeek Harness 的随包安装工具。安装 Harness 后，点「刷新会话」重试。": "找不到 DeepSeek Harness 隨附的安裝工具。安裝 Harness 後，點「重新整理對話」重試。",
+    "请先打开一次 DeepSeek Harness 完成初始化，再点「刷新会话」安装插件。": "請先開啟一次 DeepSeek Harness 完成初始化，再點「重新整理對話」安裝外掛。",
+    "当前 Harness 版本与随包插件不兼容，未执行安装。请查看使用指南中的支持版本。": "目前的 Harness 版本與隨附外掛不相容，未執行安裝。請查看使用指南中的支援版本。",
+    "Harness 的 Co² 插件已停用，自动安装会保留此设置。请在 Harness 插件页启用后刷新。": "Harness 的 Co² 外掛已停用，自動安裝會保留此設定。請在 Harness 外掛頁啟用後重新整理。",
+    "Harness 中存在其他来源的 Co² 插件。请在 Harness 插件页核对来源后刷新。": "Harness 中存在其他來源的 Co² 外掛。請在 Harness 外掛頁核對來源後重新整理。",
+    "Harness 插件自动安装未完成。请检查 Harness 插件管理，再点「刷新会话」重试。": "Harness 外掛自動安裝未完成。請檢查 Harness 外掛管理，再點「重新整理對話」重試。"
   },
   "en": {
     "正在检查 Codex 的 co2-agent 插件…": "Checking the co2-agent plugin for Codex…",
@@ -1721,7 +1741,7 @@
     "Codex 已连接": "Codex connected",
     "Codex 未连接，共享已暂停": "Codex disconnected; sharing paused",
     "Codex 已重新连接；已发送的消息不会重发。": "Codex reconnected. Previously sent messages will not be resent.",
-    "已提交到 Codex 队列": "Submitted to the Codex queue",
+    "已提交到 Agent 队列": "Submitted to the Agent queue",
     "无法查询 Co² 本地桥接插件，请检查 Codex 的插件管理。": "Could not check the local Co² bridge plugin. Check plugin management in Codex.",
     "无法核实 Co² 桥接插件的本地来源。": "Could not verify the local source of the Co² bridge plugin.",
     "重试": "Retry",
@@ -1815,6 +1835,16 @@
     "当前仅显示部分历史记录。": "Only part of the chat history is currently shown.",
     "下载 {version}": "Download {version}",
     "便携版可检查更新；安装新版本请前往 GitHub 下载。": "Portable builds can check for updates. Download the new version from GitHub to install it.",
-    "最新版本要求更新的 Windows，请前往 GitHub 查看。": "The latest version requires a newer Windows release. See GitHub for details."
+    "最新版本要求更新的 Windows，请前往 GitHub 查看。": "The latest version requires a newer Windows release. See GitHub for details.",
+    "正在检查 DeepSeek Harness 的 Co² 插件…": "Checking the Co² plugin for DeepSeek Harness…",
+    "Harness 插件已安装。打开 Harness 并启用插件后，这里会列出已打开的顶层会话。": "The Harness plugin is installed. Open Harness and enable the plugin to list its open top-level conversations here.",
+    "Harness 插件已自动安装。请在 Harness 中打开要分享的会话；若插件已停用，请在插件页启用。": "The Harness plugin was installed automatically. Open the conversation to share in Harness; if the plugin is disabled, enable it on the Plugins page.",
+    "Harness 插件已更新。若会话未出现，请检查 Harness 插件状态，再点「刷新会话」。": "The Harness plugin was updated. If conversations are missing, check the plugin in Harness, then click Refresh sessions.",
+    "找不到 DeepSeek Harness 的随包安装工具。安装 Harness 后，点「刷新会话」重试。": "The bundled DeepSeek Harness installer was not found. Install Harness, then click Refresh sessions.",
+    "请先打开一次 DeepSeek Harness 完成初始化，再点「刷新会话」安装插件。": "Open DeepSeek Harness once to initialize it, then click Refresh sessions to install the plugin.",
+    "当前 Harness 版本与随包插件不兼容，未执行安装。请查看使用指南中的支持版本。": "This Harness version is incompatible with the bundled plugin; nothing was installed. See supported versions in the guide.",
+    "Harness 的 Co² 插件已停用，自动安装会保留此设置。请在 Harness 插件页启用后刷新。": "The Co² bundle is disabled in Harness. Automatic installation preserves this setting. Enable it in Harness, then refresh.",
+    "Harness 中存在其他来源的 Co² 插件。请在 Harness 插件页核对来源后刷新。": "Harness has a Co² plugin from another source. Check its source on the Harness Plugins page, then refresh.",
+    "Harness 插件自动安装未完成。请检查 Harness 插件管理，再点「刷新会话」重试。": "Automatic Harness plugin installation did not finish. Check Harness plugin management, then click Refresh sessions."
   }
 }

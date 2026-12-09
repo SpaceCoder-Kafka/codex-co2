@@ -332,11 +332,11 @@ test('catalog queries stay responsive during one shared interactive plugin updat
   } finally { finish(); await Promise.allSettled([first, second]); }
 });
 
-test('manager open installs both guest plugins independently of each other and the Desktop connection', async t => {
+test('manager open installs all three Agent plugins independently of each other and the Desktop connection', async t => {
   const f = await fixture(t);
   Object.assign(f.service.options, { attach: true, deferDesktop: true, hostPlugins: true, claudeCodeFallback: false, codexProvider: false });
   const hub = Object.assign(new EventEmitter(), { providers: () => [], close() {} });
-  const claudeAttempts = [], codexAttempts = [];
+  const claudeAttempts = [], codexAttempts = [], harnessAttempts = [];
   f.service.dependencies.createHostHub = () => hub;
   f.service.dependencies.attachDesktop = async () => { throw new Error('Codex offline'); };
   const installer = attempts => options => new Promise((resolve, reject) => {
@@ -345,35 +345,41 @@ test('manager open installs both guest plugins independently of each other and t
   });
   f.service.dependencies.ensureClaudeCodePlugin = installer(claudeAttempts);
   f.service.dependencies.ensureCodexAgentPlugin = installer(codexAttempts);
+  f.service.dependencies.ensureDeepseekHarnessPlugin = installer(harnessAttempts);
   await f.service.start();
   const owner = f.ownerOptions;
-  const counts = () => [codexAttempts.length, claudeAttempts.length];
-  assert.deepEqual(counts(), [0, 0], 'background startup does not change any plugin');
+  const counts = () => [codexAttempts.length, claudeAttempts.length, harnessAttempts.length];
+  assert.deepEqual(counts(), [0, 0, 0], 'background startup does not change any plugin');
   const status = id => owner.getThreadSources().find(source => source.id === id)?.pluginStatus;
   await assert.rejects(owner.listThreads({}, true), /Codex offline/);
-  for (const id of ['codex', 'claude-code']) assert.equal(status(id), 'checking');
-  for (const [attempt] of [codexAttempts, claudeAttempts]) {
+  for (const id of ['codex', 'claude-code', 'deepseek-harness']) assert.equal(status(id), 'checking');
+  for (const [attempt] of [codexAttempts, claudeAttempts, harnessAttempts]) {
     assert.equal(attempt.options.runtimeDir, f.service.p.runtimeDir);
     assert.equal(attempt.options.resourceRoot, f.root);
   }
+  assert.equal(owner.getThreadSources().find(s => s.id === 'deepseek-harness').name, 'DeepSeek Harness');
   const claude = { source: 'claude-code' };
   assert.deepEqual((await owner.listThreads(claude, true)).threads, []);
-  assert.deepEqual(counts(), [1, 1], 'another manager shares pending installations');
+  assert.deepEqual(counts(), [1, 1, 1], 'another manager shares pending installations');
   claudeAttempts[0].resolve({ status: 'installed' });
   await f.service.pluginChecks.get('claude-code');
   assert.equal(status('claude-code'), 'installed');
   assert.equal(status('codex'), 'checking');
+  harnessAttempts[0].resolve({ status: 'incompatible' });
+  await f.service.pluginChecks.get('deepseek-harness');
+  assert.equal(status('deepseek-harness'), 'incompatible');
   codexAttempts[0].reject(new Error('private CLI output'));
   await f.service.pluginChecks.get('codex');
   assert.equal(status('codex'), 'failed');
   await owner.listThreads(claude);
-  assert.deepEqual(counts(), [1, 1], 'ordinary catalog queries do not start another installation');
+  assert.deepEqual(counts(), [1, 1, 1], 'ordinary catalog queries do not start another installation');
   await owner.listThreads(claude, true);
   codexAttempts[1].resolve({ status: 'disabled' });
   await f.service.pluginChecks.get('codex');
   assert.equal(status('codex'), 'disabled');
   await f.service.close();
   assert.equal(claudeAttempts[1].options.signal.aborted, true);
+  assert.equal(harnessAttempts[1].options.signal.aborted, true);
   assert.equal(f.counts.tunnel, 0);
 });
 

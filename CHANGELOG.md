@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.7.1
+
+- **Connect DeepSeek Harness Desktop.** Share loaded top-level Harness conversations or join Codex and other shared Agents through the native plugin. Opening the Co² manager detects, installs and updates the bundled plugin, preserving disabled settings and refusing incompatible versions or unrecognized sources.
+- **Keep native approvals with the host.** Harness plans, tool activity and pending approval state are visible through the existing host protocol. macOS bidirectional native messaging and plugin reload were verified with Harness 0.2.2-rc.5; Windows native acceptance and attachment/diff end-to-end acceptance remain pending.
 
 - **Update Windows from About.** Installed Windows builds check for new versions automatically, show download progress and install a verified update with one click. Co² asks before ending active shares and reopens after installation. Portable builds can check versions and open the download page.
 

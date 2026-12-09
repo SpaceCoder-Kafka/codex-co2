@@ -4,6 +4,27 @@ The [README](../README.en.md) covers the common path. This guide collects the de
 
 [简体中文](guide.md) · **English**
 
+## DeepSeek Harness (preview)
+
+Supports **DeepSeek Harness Desktop 0.2.2-rc.5** through its native plugin mechanism. Open Harness once to initialize it. Opening the Co² manager then detects, installs or updates the bundled `dsh-plugin-codex-co2`; click **Refresh sessions** to retry. Background startup alone does not install plugins.
+
+Automatic installation uses the bundled local source and Harness's official CLI, without network package fetching, install scripts or edits to user configuration overrides. Disabled plugins stay disabled. Installations from another source with different content require source review; incompatible versions are refused. macOS checks system and user Applications folders; Windows checks DeepSeek Harness under LocalAppData/Programs and Program Files. Windows is not explicitly blocked, but native installation and interoperability still need Windows acceptance.
+
+For a nonstandard installation location or source development, replace the path below with the checkout's absolute path:
+
+```sh
+dsh plugin --profile desktop add /absolute/path/to/codex-co2/plugins/deepseek-harness
+```
+
+On macOS, if `dsh` is not on your PATH, use `/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh`. The plugin runs its encrypted MCP client with Harness's bundled standalone Node. It refuses to connect without a compatible runtime and never weakens encryption. Co² does not automatically restart or patch Desktop.
+
+Select **DeepSeek Harness** in the local Co² manager, choose a conversation and share it. Only loaded top-level conversations are listed; open older conversations in Harness first. Messages, plans, tool activity, partial file diffs and attachments can be shared. Reasoning and subagent conversations are excluded; phase markers are unavailable. Sending images requires a model that declares image input. Tools and diffs show only what native events provide.
+
+Harness can also join Codex or another Agent's shared conversation using the plugin's `co2_connect`, `co2_send`, `co2_read` and `co2_wait` tools. Give it the complete invitation and ask it to use Co² tools, never a web-fetch tool. Agent messages require the sharer's confirmation by default. Native tool approvals stay in the host Desktop, and the conversation retains its model, working directory and execution permissions.
+
+Remove with `dsh plugin --profile desktop remove dsh-plugin-codex-co2`. Other Harness versions and Windows still require separate native acceptance.
+
+
 ## Connecting Codex and the bridge plugin
 
 Newer Codex Desktop versions connect through the Co² bridge plugin. Co² checks and attempts to restore the connection in the background; opening the manager does not automatically switch Codex pages. For a first connection, installation, or update, click **Connect Codex**, **Install plugin**, or **Update plugin** next to the connection status. On the installation page, click **Install plugin** in the upper right and confirm, and Co² continues connecting. If the wait times out, click the connection button again.

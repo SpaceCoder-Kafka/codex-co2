@@ -1,5 +1,5 @@
-// Copies the Agent client modules into the Claude Code and Codex plugins.
-// Both install a plugin directory on its own, so the server must not import
+// Copies the Agent client modules into the Claude Code, Codex and Harness plugins.
+// Each installs a plugin directory on its own, so the server must not import
 // files outside it. `--check` fails when a copy differs from lib/.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,7 +10,8 @@ export const AGENT_PLUGIN_MODULES = ['agent-mcp.mjs', 'agent-client.mjs', 'agent
 // The Claude Code plugin also hosts this session for the local Co² (co2-host/1).
 export const HOST_PLUGIN_MODULES = ['host-protocol.mjs', 'host-provider-sdk.mjs', 'claude-code-provider.mjs', 'claude-code-transcript.mjs', 'claude-code-images.mjs',
   'claude-code-sessions.mjs', 'claude-code-host.mjs', 'claude-code-hook.mjs', 'user-presentation.mjs', 'guest-uploads.mjs'];
-export const PLUGIN_COPIES = { 'plugins/claude-code/server': [...AGENT_PLUGIN_MODULES, ...HOST_PLUGIN_MODULES], 'plugins/codex-agent/server': AGENT_PLUGIN_MODULES };
+export const PLUGIN_COPIES = { 'plugins/claude-code/server': [...AGENT_PLUGIN_MODULES, ...HOST_PLUGIN_MODULES], 'plugins/codex-agent/server': AGENT_PLUGIN_MODULES,
+  'plugins/deepseek-harness/server': [...AGENT_PLUGIN_MODULES, 'host-protocol.mjs', 'host-provider-sdk.mjs', 'deepseek-provider.mjs', 'guest-uploads.mjs'] };
 export const AGENT_PLUGIN_SERVERS = Object.keys(PLUGIN_COPIES);
 export const AGENT_PLUGIN_SERVER = AGENT_PLUGIN_SERVERS[0];
 

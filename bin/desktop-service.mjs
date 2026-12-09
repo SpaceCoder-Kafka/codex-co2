@@ -6,6 +6,7 @@ import { execFile } from 'node:child_process';
 import { AppControl } from '../lib/app-control.mjs';
 import { SharingService } from '../lib/sharing-service.mjs';
 import { ensureClaudeCodePlugin } from '../lib/claude-plugin-install.mjs';
+import { ensureDeepseekHarnessPlugin } from '../lib/deepseek-plugin-install.mjs';
 import { ensureCodexAgentPlugin } from '../lib/desktop-app-launcher.mjs';
 import { RpcClient } from '../lib/rpc.mjs';
 import { processIdentity, binaryVersion } from '../lib/runtime.mjs';
@@ -95,7 +96,7 @@ const makeService = ({ persistentLan = false } = {}) => new SharingService({ mod
     },
   } : {}),
   intranetOnly: values['intranet-only'], lanAddress: values['lan-address'] }, {
-    ...(values.attach ? { ensureClaudeCodePlugin, ensureCodexAgentPlugin } : {}),
+    ...(values.attach ? { ensureClaudeCodePlugin, ensureCodexAgentPlugin, ensureDeepseekHarnessPlugin } : {}),
     ...(windows ? { startTunnel: checkedWindowsTunnel } : {}),
   });
 let loginRpc;

@@ -905,7 +905,7 @@ function renderSnapshot(payload) {
 const proposalLabels = {
   pending: '等待分享者确认',
   processing: '正在提交给 Agent',
-  queued: '已提交到 Codex 队列',
+  queued: '已提交到 Agent 队列',
   accepted: '已交给 Agent',
   rejected: '分享者未接受',
   failed: '提交失败',

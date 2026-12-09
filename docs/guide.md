@@ -4,6 +4,26 @@
 
 **简体中文** · [English](guide.en.md)
 
+## DeepSeek Harness（预览）
+
+支持 DeepSeek Harness Desktop **0.2.2-rc.5**，通过其原生插件机制接入。先打开一次 Harness 完成初始化，之后打开 Co² 管理页会自动检测、安装或更新随包的 `dsh-plugin-codex-co2`；点击「刷新会话」可重试。后台常驻启动不会安装插件。
+
+自动安装使用本地随包源码和 Harness 官方 CLI，不联网取包、不执行安装脚本、不修改用户配置覆盖层。已停用的插件不会被重新启用；其他来源且内容不匹配的安装会提示核对来源；版本不兼容时拒绝安装。macOS 探测系统及用户 Applications，Windows 探测 LocalAppData/Programs 和 Program Files 下的 DeepSeek Harness。Windows 未显式禁用，但原生安装与互通仍待 Windows 实机验收。
+
+非标准安装位置或源码开发场景，可手动运行以下命令，将路径替换为实际绝对路径：
+
+```sh
+dsh plugin --profile desktop add /absolute/path/to/codex-co2/plugins/deepseek-harness
+```
+
+macOS 尚未安装 `dsh` 命令时，可使用 `/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh`。插件使用 Harness 随包提供的独立 Node 运行加密 MCP 客户端；缺少兼容运行时就拒绝连接，不降低加密要求。Co² 不自动重启或修改 Desktop。
+
+在本地 Co² 管理页选择 **DeepSeek Harness**，选中会话后分享。目前仅列出已加载的顶层会话；旧会话先在 Harness 中打开。消息、计划、工具活动、部分文件差异与附件可共享，思考内容和子 Agent 对话不共享；阶段标记暂不支持。图片发送取决于当前模型是否声明支持图片输入，工具和差异只展示原生事件提供的内容。
+
+Harness 也可通过插件提供的 `co2_connect`、`co2_send`、`co2_read`、`co2_wait` 工具加入 Codex 或其他 Agent 的共享会话。把完整邀请链接交给它，要求使用 Co² 工具加入；不要让 Agent 用网页抓取工具打开邀请。Agent 消息默认需要分享者确认，原生工具审批始终留在宿主 Desktop，会话的模型、工作目录与执行权限不变。
+
+卸载：`dsh plugin --profile desktop remove dsh-plugin-codex-co2`。其他 Harness 版本及 Windows 尚需单独原生验收。
+
 ## 连接 Codex 与桥接插件
 
 最新版本的 Codex Desktop 需要通过 Co² 桥接插件接入。Co² 会检查并尝试在后台恢复连接；普通打开管理窗口不会自动切换 Codex 页面。需要首次连接、安装或更新时，点击连接状态旁的 **「连接 Codex」／「安装插件」／「更新插件」**。安装页面打开后，点右上角的 **「安装插件」（Install plugin）** 并确认，Co² 会继续连接。如果等待超时，可再次点击连接按钮。

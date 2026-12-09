@@ -475,7 +475,7 @@ test('the Codex plugin ships current copies, names the Agent Codex and starts fr
     await until(() => out.split('\n').filter(Boolean).length >= 2, 'stdio replies');
     const [init, list] = out.split('\n').filter(Boolean).map(line => JSON.parse(line));
     assert.equal(init.result.serverInfo.name, 'co2');
-    assert.match(init.result.instructions, /Codex or Claude Code conversation/);
+    assert.match(init.result.instructions, /Codex, Claude Code or DeepSeek Harness conversation/);
     assert.ok(list.result.tools.some(tool => tool.name === 'co2_wait'));
   } finally { child.kill(); fs.rmSync(home, { recursive: true, force: true }); }
 });

@@ -8,11 +8,13 @@ import { fileURLToPath } from 'node:url';
 import { capabilityMatrix } from '../lib/host-protocol.mjs';
 import { CODEX_CAPABILITIES, CODEX_NOTES } from '../lib/codex-provider.mjs';
 import { CLAUDE_CODE_CAPABILITIES, CLAUDE_CODE_NOTES, CLAUDE_CODE_SESSION_CAPABILITIES, CLAUDE_CODE_SESSION_NOTES } from '../lib/claude-code-provider.mjs';
+import { DEEPSEEK_CAPABILITIES, DEEPSEEK_NOTES } from '../lib/deepseek-provider.mjs';
 
 export const PROVIDERS = [
   { name: 'Codex', capabilities: CODEX_CAPABILITIES, notes: CODEX_NOTES },
   { name: 'Claude Code 插件', capabilities: CLAUDE_CODE_SESSION_CAPABILITIES, notes: CLAUDE_CODE_SESSION_NOTES },
   { name: 'Claude Code（Co² 内置后备）', capabilities: CLAUDE_CODE_CAPABILITIES, notes: CLAUDE_CODE_NOTES },
+  { name: 'DeepSeek Harness 插件', capabilities: DEEPSEEK_CAPABILITIES, notes: DEEPSEEK_NOTES },
 ];
 
 export const FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'docs', 'host-capabilities.md');

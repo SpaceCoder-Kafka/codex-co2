@@ -60,6 +60,7 @@ https://github.com/user-attachments/assets/8afd1e67-bf40-4741-87cb-b7a8091a716f
 | Let Claude Code join a share | Opening Co² installs the `co2` plugin automatically; give Claude Code the invitation link |
 | Let Codex join as an Agent | **Codex Co² Agent** installs automatically too; give Codex the invitation link |
 | Share a Claude Code session | Switch the conversation list to the **Claude Code** tab |
+| Connect DeepSeek Harness (preview) | Opening Co² installs the [Harness plugin](docs/guide.en.md#deepseek-harness-preview) to share conversations or join as an Agent |
 
 Agent messages require your approval by default. For manual installs on another computer, a missing plugin in Claude Desktop, version requirements and known limits, see the [guide](docs/guide.en.md#let-claude-code-join-preview).
 

@@ -60,6 +60,7 @@ https://github.com/user-attachments/assets/8afd1e67-bf40-4741-87cb-b7a8091a716f
 | 让 Claude Code 加入共享 | 打开 Co² 后会自动装好 `co2` 插件，把邀请链接交给 Claude Code |
 | 让 Codex 作为 Agent 加入 | 同样自动安装「Codex Co² Agent」，把邀请链接交给 Codex |
 | 分享 Claude Code 会话 | 在会话列表切到「Claude Code」标签 |
+| 与 DeepSeek Harness 互通（预览） | 打开 Co² 自动安装 [Harness 插件](docs/guide.md#deepseek-harness预览)，共享会话或作为 Agent 加入 |
 
 Agent 发来的消息默认需要你审批。在另一台电脑上手动安装、Claude Desktop 里找不到插件、版本要求和已知限制，见[使用指南](docs/guide.md#让-claude-code-加入预览)。
 
