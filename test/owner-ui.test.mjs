@@ -840,20 +840,21 @@ test('LAN invites are offered only for an online room on the current reachable g
   assert.equal(page.copyRequests.length, 2);
 });
 
-test('LAN invitations copy the current stable hostname by default and offer the exact numeric alternative', () => {
-  const page = browser(), guestOrigin = 'http://co2-lab.local:47830', fragment = '/#room=synthetic';
-  const shared = { ...room(), intranetOnly: true, inviteUrl: guestOrigin + fragment,
-    ipInviteUrl: 'http://192.168.40.20:47830' + fragment };
-  const networkState = network({ intranetOnly: true, lanAddress: '192.168.40.20', guestOrigin });
+test('LAN invitations copy one numeric entry with automatic hostname detection', () => {
+  const page = browser(), guestOrigin = 'http://192.168.40.20:47830', fragment = '/#room=synthetic';
+  const shared = { ...room(), intranetOnly: true, inviteUrl: guestOrigin + fragment };
+  const networkState = network({ intranetOnly: true, lanAddress: '192.168.40.20', guestOrigin, hostnameAvailable: true });
   page.receive(lanState({ rooms: [shared], network: networkState }));
   page.receive({ type: 'share-result', roomId: shared.roomId, restored: true });
-  page.click('复制 IP 邀请'); page.click('复制邀请');
-  assert.deepEqual(page.copies, [shared.inviteUrl, shared.ipInviteUrl, shared.inviteUrl]);
-  page.receive(lanState({ rooms: [{ ...shared, ipInviteUrl: 'http://192.168.40.21:47830' + fragment }], network: networkState }));
-  assert.ok(!page.nodes().some(node => node.textContent === '复制 IP 邀请'));
-  for (const origin of [null, 'http://other.local:47830', 'http://co2-lab.local:47831', 'http://192.168.40.20:47830']) {
+  assert.ok(page.nodes().some(n => n.textContent.includes('否则继续使用 IP')));
+  assert.ok(!page.nodes().some(n => n.textContent === '复制 IP 邀请'));
+  page.click('复制邀请');
+  assert.deepEqual(page.copies, [shared.inviteUrl, shared.inviteUrl]);
+  page.receive(lanState({ rooms: [shared], network: { ...networkState, hostnameAvailable: false } }));
+  assert.ok(page.nodes().some(n => n.textContent.includes('当前使用 IP 邀请')));
+  for (const origin of [null, 'http://other.local:47830', 'http://192.168.40.20:47831', 'http://192.168.40.21:47830']) {
     page.receive(lanState({ rooms: [shared], network: { ...networkState, guestOrigin: origin } }));
-    assert.ok(!page.nodes().some(node => node.textContent === '复制邀请' || node.textContent === '复制 IP 邀请'));
+    assert.ok(!page.nodes().some(node => node.textContent === '复制邀请'));
   }
 });
 
@@ -1199,6 +1200,50 @@ test('daily catalog context menu shares its selected thread directly without ID 
   assert.ok(!html.includes('attach-thread'));
 });
 
+
+test('visitor cards show device hints and prefer resolved LAN names only for automatic visitors', () => {
+  const page = browser(), r = room(), guest = r.guests[0];
+  const render = () => page.receive({ type: 'state', rooms: [r] });
+  const has = value => page.nodes().some(n => n.textContent === value);
+  guest.name = 'Taylor';
+  guest.device = { platform: 'macOS', browser: 'Chrome', address: '192.168.40.23', hostname: 'taylor-macbook' };
+  render();
+  assert.ok(has('Taylor') && has('taylor-macbook · macOS · Chrome · 192.168.40.23'));
+  Object.assign(guest, { name: 'Mac · Chrome', status: 'admitted', automatic: true });
+  render();
+  assert.ok(has('taylor-macbook') && has('macOS · Chrome · 192.168.40.23') && has('免审批加入'));
+  delete guest.device.hostname;
+  render();
+  assert.ok(has('Mac · Chrome') && has('192.168.40.23') && !has('taylor-macbook'));
+  delete guest.device.address;
+  render();
+  assert.ok(has('Mac · Chrome') && !has('192.168.40.23'));
+});
+
+test('visitor admission has an independent switch and a visible link warning', () => {
+  const page = browser(), toggle = page.elements['auto-admit-visitors'];
+  const r = room();
+  const state = { type: 'state', rooms: [r], settings: { autoAdmitVisitors: false, messageApproval: { visitor: false, agent: true } } };
+  page.receive(state);
+  assert.equal(toggle.checked, false);
+  toggle.checked = true; toggle.onchange();
+  assert.deepEqual(page.sent.at(-1), { type: 'set-auto-admit-visitors', enabled: true });
+  page.receive(state);
+  assert.equal(toggle.disabled, true);
+  assert.equal(toggle.checked, true);
+  page.receive({ type: 'error', operation: 'set-auto-admit-visitors', message: 'disk failure' });
+  assert.equal(toggle.checked, false);
+  assert.equal(toggle.disabled, false);
+  toggle.checked = true; toggle.onchange();
+  r.guests[0].automatic = true; r.guests[0].status = 'admitted';
+  page.receive({ ...state, settings: { ...state.settings, autoAdmitVisitors: true } });
+  page.receive({ type: 'visitor-admission-result', enabled: true });
+  assert.equal(toggle.disabled, false);
+  assert.ok(page.nodes().some(n => n.textContent === '免审批加入'));
+  assert.ok(page.nodes().some(n => n.textContent.includes('仅将邀请发给信任的人')));
+  assert.equal(page.elements['require-approval'].checked, false);
+  assert.equal(page.elements['require-agent-approval'].checked, true);
+});
 
 test('the manager saves visitor and Agent approval separately without approving existing messages', () => {
   const page = browser(), e = page.elements;

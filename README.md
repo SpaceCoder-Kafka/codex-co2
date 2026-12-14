@@ -30,7 +30,7 @@ brew tap SpaceCoder-Kafka/tap && brew install --cask SpaceCoder-Kafka/tap/codex-
 
 1. 打开 Co²，按提示连接 Codex（首次需安装桥接插件），选择一条会话。
 2. 生成邀请，私下发给同事。
-3. 批准同事加入。对方用浏览器打开即可，无需安装，也无需登录 Codex。
+3. 默认由你批准同事加入。对方用浏览器打开即可，无需安装，也无需登录 Codex。
 
 需要 DMG 或 Windows 版本？请从 [Releases](https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.7.0) 下载（macOS 包未经公证，Windows 包未签名，首次打开需确认）。连接、附件等细节见[使用指南](docs/guide.md)。
 
@@ -88,7 +88,7 @@ Co² 接入你已经打开的 Codex Desktop，不会重启、修补或替换它�
 
 - **同一个 Agent，同样的权限。** 协作者消息沿用会话已有的工具、沙箱和额度，请只邀请可信任的人。
 - **只共享一条会话。** 你的其他会话和 Codex 凭据都不会共享。
-- **控制权在你手里。** 每位协作者都需你批准；可以要求逐条审批消息，也可以随时撤销访问。工具审批仍在 Desktop 中处理。
+- **控制权在你手里。** 可选让浏览器访客凭邀请直接加入，也可以逐条审批消息、随时停止共享。工具审批仍在 Desktop 中处理。
 - **撤权只能阻止后续传输。** 无法收回对方已复制的内容。
 
 ## 了解更多

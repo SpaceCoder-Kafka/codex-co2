@@ -2,6 +2,8 @@
 // The visitor's personal credential is never part of the URL. The end-to-end
 // key `k` is read here and never sent to the relay.
 const fragment = new URLSearchParams(window.location.hash.slice(1));
+// The numeric fallback is a one-time landing route, not a different invitation.
+if (window.location.pathname === '/lan-ip') window.history.replaceState(null, '', '/' + window.location.hash);
 let roomId = fragment.get('room') || '';
 let inviteToken = fragment.get('invite') || '';
 let e2eeKey = fragment.get('k') || '';
@@ -65,7 +67,7 @@ const visitorKey = 'co2.visitor-identity';
 const identitiesKey = 'co2.visitor-identities';
 const validRecovery = value => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
 const newVisitorToken = () => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-let visitorToken = newVisitorToken(), savedVisitor = false;
+let visitorToken = newVisitorToken(), savedVisitor = false, joiningByLink = false;
 let recoveryRecord = null;
 let displayName = '';
 let lastRevision = null;
@@ -149,6 +151,24 @@ function validIdentity(saved) {
 }
 function sameIdentity(saved) {
   return scopeId ? saved.scopeId === scopeId : saved.roomId === roomId;
+}
+// A room-local browser identifier, separate from approved recovery records.
+// It cannot initiate a join by itself and is never used as a display label.
+function joinByLink() {
+  if (!validInvitation || terminal || invitationReloadPending || displayName || connecting || admitted
+    || ui['recovery-input'].value || ui['display-name'].value.trim()) return;
+  try {
+    const key = 'co2.link-visitors', now = Date.now();
+    const stored = JSON.parse(window.localStorage?.getItem(key) || '[]');
+    const records = Array.isArray(stored) ? stored.filter(r => validScope(r?.roomId) && validRecovery(r.token)
+      && Number.isSafeInteger(r.until) && r.until > now && r.until <= now + 86400000).slice(0, 50) : [];
+    visitorToken = records.find(r => r.roomId === roomId)?.token ?? visitorToken;
+    window.localStorage?.setItem(key, JSON.stringify([{ roomId, token: visitorToken, until: now + 86400000 },
+      ...records.filter(r => r.roomId !== roomId).slice(0, 49)]));
+  } catch { /* With storage disabled the identity lasts for this page only. */ }
+  joiningByLink = true;
+  displayName = '访客';
+  connect();
 }
 function storedIdentities() {
   try {
@@ -548,7 +568,7 @@ function useRecoveredInvitation(next, request) {
   recoveredInvitationPending = true;
   validInvitation = isValidInvitation(roomId, inviteToken, e2eeKey);
   terminal = false; connecting = false; admitted = false; hostOnline = false;
-  savedVisitor = false; visitorToken = request.visitorToken; displayName = request.name;
+  savedVisitor = false; joiningByLink = false; visitorToken = request.visitorToken; displayName = request.name;
   lastRevision = null; receivedSnapshot = false; policyKnown = false; requireApproval = true; desktopBridge = false;
   reconnectAttempts = 0;
   // A new grant starts a fresh conversation connection, never a replay queue.
@@ -1027,11 +1047,13 @@ function handleMessage(message) {
       connecting = false;
       admitted = false;
       const restoring = savedVisitor && message.approvalRequired !== true;
-      setStatus(restoring ? '正在恢复访问' : '等待分享者确认', 'pending');
+      const opening = joiningByLink && message.approvalRequired !== true;
+      setStatus(opening ? '正在加入' : restoring ? '正在恢复访问' : '等待分享者确认', 'pending');
       ui['join-panel'].hidden = true;
       ui['member-panel'].hidden = false;
-      ui['member-title'].textContent = restoring ? '正在核对访客身份' : '申请已送达';
-      ui['member-description'].textContent = restoring ? '有效授权会自动恢复。如果授权已失效，分享者会收到加入申请。' : '分享者确认后，你就能查看对话并提交建议。';
+      ui['member-title'].textContent = opening || restoring ? '正在核对访客身份' : '申请已送达';
+      ui['member-description'].textContent = opening ? '正在验证邀请并建立加密连接。'
+        : restoring ? '有效授权会自动恢复。如果授权已失效，分享者会收到加入申请。' : '分享者确认后，你就能查看对话并提交建议。';
       if (!receivedSnapshot) emptyState(ui['member-title'].textContent, ui['member-description'].textContent);
       updateControls();
       break;
@@ -1149,13 +1171,15 @@ function handleMessage(message) {
         invitationRecovery?.probe();
         return;
       }
-      if (payload.type === 'visitor-recovery' && Number.isSafeInteger(payload.expiresAt) && payload.expiresAt > Date.now()) {
-        savedVisitor = true;
+      if (payload.type === 'visitor-label' || payload.type === 'visitor-recovery') {
         if (typeof payload.name === 'string' && payload.name.trim() && [...payload.name].length <= 40
           && !/[\u0000-\u001f\u007f-\u009f]/u.test(payload.name)) {
           displayName = payload.name; ui['member-name'].textContent = displayName;
           ui['member-avatar'].textContent = [...displayName][0];
         }
+      }
+      if (payload.type === 'visitor-recovery' && Number.isSafeInteger(payload.expiresAt) && payload.expiresAt > Date.now()) {
+        savedVisitor = true; joiningByLink = false;
         // Only the host-confirmed scope is persisted. A URL identifier alone
         // never grants admission or extends the host's original expiry.
         recoveryRecord = { scopeId: validScope(payload.scopeId) ? payload.scopeId : '', roomId,
@@ -1264,7 +1288,7 @@ function connect() {
     lastActivity = Date.now();
     endSession();
     send({ type: 'join', roomId, inviteToken, e2ee: true, sessionId: visitorToken });
-    setStatus(savedVisitor ? '正在恢复访问' : '等待分享者确认', 'pending');
+    setStatus(joiningByLink ? '正在加入' : savedVisitor ? '正在恢复访问' : '等待分享者确认', 'pending');
   });
   current.addEventListener('message', (event) => {
     if (socket !== current || typeof event.data !== 'string') return;
@@ -1510,7 +1534,7 @@ invitationRecovery = window.createInviteRecovery?.({ invitation: validInvitation
   }, onUnavailable: () => {
     setTerminal('邀请不可恢复，请联系分享者发送新邀请。', '邀请不可恢复');
     ui['join-panel'].hidden = true;
-  }, onApproved: useRecoveredInvitation,
+  }, onApproved: useRecoveredInvitation, onAutoJoin: joinByLink,
 });
 if (!returningVisitor && invitationRecovery?.hasRequest) {
   terminal = true; ui['join-panel'].hidden = true;

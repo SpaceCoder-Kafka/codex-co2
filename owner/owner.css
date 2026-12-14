@@ -177,14 +177,6 @@ h2 > .badge[data-state="revoked"] { font-weight: 400; letter-spacing: normal; }
 .link { flex: 1; font-size: 11px; height: 36px; color: #888891; }
 .muted { color: #888891; font-size: 12px; line-height: 1.7; }
 .invite .muted { margin-top: 9px; font-size: 10px; }
-.alternate-invite { margin-top: 10px; }
-.alternate-invite > summary { max-width: 100%; white-space: normal; list-style: none; }
-.alternate-invite > summary::-webkit-details-marker { display: none; }
-.alternate-invite > summary::after { content: ""; flex: none; width: 5px; height: 5px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); }
-.alternate-invite[open] > summary::after { transform: translateY(-1px) rotate(45deg); }
-.alternate-invite-panel { display: grid; gap: 8px; margin-top: 6px; padding: 12px 14px; border-radius: 8px; background: var(--surface); }
-.alternate-invite-panel .link { background: white; }
-.alternate-invite-panel .muted { margin: 0; }
 .room-body { display: grid; grid-template-columns: minmax(170px, .8fr) minmax(0, 1.3fr); gap: 24px; border-top: 1px solid var(--border); padding-top: 20px; }
 .room[data-state="revoked"] .room-body { margin-top: 20px; }
 .group { min-width: 0; }
@@ -193,12 +185,14 @@ h2 > .badge[data-state="revoked"] { font-weight: 400; letter-spacing: normal; }
 .group-empty { font-size: 12px; line-height: 1.8; color: #96969f; padding: 8px 0; }
 .card-heading { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .card-heading strong { font-size: 12px; font-weight: 550; overflow-wrap: anywhere; }
-.guest { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 0; border-bottom: 1px solid var(--border); }
+.guest { display: grid; grid-template-columns: 29px minmax(0, 1fr); align-items: center; gap: 9px; padding: 12px 0; border-bottom: 1px solid var(--border); }
 .guest:first-of-type { padding-top: 0; }
 .guest:last-child { border-bottom: 0; }
+.guest .card-heading { flex-wrap: wrap; row-gap: 3px; }
+.guest .card-heading .muted { flex-basis: 100%; font-size: 11px; overflow-wrap: anywhere; }
 .guest .badge { background: transparent; padding: 0; }
 .row { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
-.guest .row { margin-left: 38px; }
+.guest .row { grid-column: 2; }
 .guest .row button { min-height: 28px; padding: 5px 10px; font-size: 10px; }
 .avatar { width: 29px; height: 29px; border-radius: 9px; background: #eeeef2; color: #777; display: grid; place-items: center; font-size: 11px; flex-shrink: 0; }
 .proposal { padding: 15px; border-radius: 10px; background: var(--surface); margin-bottom: 10px; }
@@ -242,7 +236,7 @@ h2 > .badge[data-state="revoked"] { font-weight: 400; letter-spacing: normal; }
 .switch:checked::before { transform: translateX(14px); }
 .switch:disabled { opacity: .45; cursor: default; }
 .settings-note { margin-top: 24px; padding: 12px 14px; border-radius: 8px; background: var(--surface); font-size: 11px; color: #888891; }
-.agent-policy-row { margin-top: 16px; }
+.settings-row + .settings-row { margin-top: 16px; }
 .room-policies { border-top: 1px solid var(--border); margin-top: 20px; padding-top: 16px; }
 .room-policies:empty { display: none; }
 .policy-row { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 12px 0; }

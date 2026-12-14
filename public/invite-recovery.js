@@ -37,7 +37,7 @@
     } catch { return null; }
   };
 
-  window.createInviteRecovery = ({ invitation, e2ee, returningVisitor = false, getName, newToken, newRequestId, onRecoverable, onUnavailable, onApproved }) => {
+  window.createInviteRecovery = ({ invitation, e2ee, returningVisitor = false, getName, newToken, newRequestId, onRecoverable, onUnavailable, onApproved, onAutoJoin }) => {
     const ids = ['invite-recovery-panel', 'invite-recovery-title', 'invite-recovery-description', 'invite-recovery-form',
       'invite-recovery-name', 'invite-recovery-button', 'invite-recovery-feedback', 'invite-recovery-storage'];
     const ui = Object.fromEntries(ids.map(id => [id.replace('invite-recovery-', ''), document.getElementById(id)]));
@@ -158,6 +158,7 @@
       } else {
         // Healthy and temporarily disconnected shares retain their normal join/reconnect behavior.
         ui.panel.hidden = true; stop();
+        if (message.status === 'active' && message.autoAdmitVisitors === true) onAutoJoin?.();
       }
     };
     function connect() {

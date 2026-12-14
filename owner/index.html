@@ -145,12 +145,19 @@
             <div class="settings-heading"><h2 data-i18n="消息与审批">消息与审批</h2></div>
             <div class="settings-row">
               <div>
+                <label for="auto-admit-visitors" data-i18n="允许访客免审批加入">允许访客免审批加入</label>
+                <p id="auto-admit-hint" class="muted" data-i18n="适用于所有共享。任何持有效邀请的人都能用浏览器直接加入并按下方规则发消息。关闭后，免审批加入的访客会断开。">适用于所有共享。任何持有效邀请的人都能用浏览器直接加入并按下方规则发消息。关闭后，免审批加入的访客会断开。</p>
+              </div>
+              <input id="auto-admit-visitors" class="switch" type="checkbox" role="switch" aria-describedby="auto-admit-hint" disabled>
+            </div>
+            <div class="settings-row">
+              <div>
                 <label id="require-approval-label" for="require-approval" data-i18n="访客消息审批">访客消息审批</label>
                 <p id="approval-hint" class="muted" data-i18n="开启后，访客的新消息须经你确认才会交给 Codex。关闭时直接接收。">开启后，访客的新消息须经你确认才会交给 Codex。关闭时直接接收。</p>
               </div>
               <input id="require-approval" class="switch" type="checkbox" role="switch" aria-describedby="approval-hint" disabled>
             </div>
-            <div class="settings-row agent-policy-row">
+            <div class="settings-row">
               <div>
                 <label for="require-agent-approval" data-i18n="Agent 消息审批">Agent 消息审批</label>
                 <p id="agent-approval-hint" class="muted" data-i18n="开启后，协作 Agent 的新消息须经你确认才会交给 Codex。关闭时直接接收。">开启后，协作 Agent 的新消息须经你确认才会交给 Codex。关闭时直接接收。</p>

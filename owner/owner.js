@@ -5,7 +5,7 @@ let connectionAction = '', rebuildArmed = false;
 let desktopReconnectBusy = false;
 let desktopRefreshRequested = false;
 let shareLimitDirty = false, shareLimitSaving = false, shareLimitStatus = '', shareLimitAlert = null;
-let pendingMessageApproval = null;
+let pendingMessageApproval = null, pendingAdmission = null;
 let networkDraft = null, networkDirty = false, networkSaving = false, networkStatus = '';
 let nameHint = '用于新共享会话中的消息署名，1–40 个字符。';
 let noticeState = { text: '正在连接…', tone: 'ready', values: {} };
@@ -417,6 +417,18 @@ $('#save-share-limit').onclick = () => {
   shareLimitDirty = true; shareLimitSaving = true; shareLimitStatus = '正在保存…'; renderShareLimit();
   send({ type: 'set-share-limit', shareLimit });
 };
+const admissionSwitch = $('#auto-admit-visitors');
+function renderAdmission() {
+  const enabled = lastState?.settings?.autoAdmitVisitors;
+  admissionSwitch.checked = pendingAdmission ?? (enabled === true);
+  admissionSwitch.disabled = typeof enabled !== 'boolean' || disconnected || pendingAdmission !== null || ws.readyState !== WebSocket.OPEN;
+}
+admissionSwitch.onchange = () => {
+  if (admissionSwitch.disabled) { renderAdmission(); return; }
+  pendingAdmission = admissionSwitch.checked;
+  renderAdmission();
+  send({ type: 'set-auto-admit-visitors', enabled: pendingAdmission });
+};
 const messageApprovalSwitches = { visitor: $('#require-approval'), agent: $('#require-agent-approval') };
 function renderMessageApproval(policy = lastState?.settings?.messageApproval) {
   for (const [role, control] of Object.entries(messageApprovalSwitches)) {
@@ -733,7 +745,7 @@ function currentLanInvite(room, state) {
   try {
     const url = new URL(room.inviteUrl);
     if (url.protocol !== 'http:' || url.username || url.password || !url.port || url.pathname !== '/' || url.search || !url.hash) return false;
-    return Object.hasOwn(network, 'guestOrigin') ? url.origin === network.guestOrigin : url.hostname === network.lanAddress;
+    return url.hostname === network.lanAddress && (!Object.hasOwn(network, 'guestOrigin') || url.origin === network.guestOrigin);
   } catch { return false; }
 }
 function copyInvite(url) {
@@ -1008,7 +1020,7 @@ const disableDisconnectedControls = () => {
   });
 };
 ws.onclose = () => {
-  disconnected = true; pendingShare = null; pendingMessageApproval = null;
+  disconnected = true; pendingShare = null; pendingMessageApproval = null; pendingAdmission = null;
   for (const list of threadLists.values()) { clearTimeout(list.searchTimer); list.searchTimer = null; list.request = null; }
   pendingThreadRequests.clear();
   closeMenu(); cancelInviteLifetime(); notice('本地助手已断开，请从菜单栏重新连接。', 'error');
@@ -1073,14 +1085,21 @@ const agentTag = () => { const tag = el('span', 'Agent', 'badge'); tag.dataset.s
 function guestCard(room, guest) {
   const card = el('div', null, 'card guest'), heading = el('div', null, 'card-heading');
   attentionTargets.set(`${room.roomId}:guest:${guest.id}`, card);
-  const avatar = el('span', [...guest.name][0], 'avatar'); avatar.setAttribute('aria-hidden', 'true');
-  heading.append(avatar, el('strong', guest.name), ...(guest.agent ? [agentTag()] : []), badge(guest.status));
+  const { hostname, address, platform, browser } = guest.device ?? {};
+  const name = guest.automatic && hostname ? hostname : guest.name;
+  const details = [!guest.automatic && hostname, ...(!guest.automatic || hostname ? [platform, browser] : []), address]
+    .filter(Boolean).join(' · ');
+  const avatar = el('span', [...name][0], 'avatar'); avatar.setAttribute('aria-hidden', 'true');
+  const status = badge(guest.status);
+  if (guest.automatic) status.textContent = t('免审批加入');
+  heading.append(el('strong', name), ...(guest.agent ? [agentTag()] : []), status);
+  if (details) heading.append(el('span', details, 'muted'));
   const row = el('div', null, 'row');
   if (guest.status === 'pending') row.append(
     button('允许加入', () => send({ type: 'admit', roomId: room.roomId, guestId: guest.id }), 'primary'),
     button('拒绝', () => send({ type: 'deny', roomId: room.roomId, guestId: guest.id })));
   else row.append(button('移除访客', () => send({ type: 'remove-guest', roomId: room.roomId, guestId: guest.id }), 'danger'));
-  card.append(heading, row); return card;
+  card.append(avatar, heading, row); return card;
 }
 // Older WebKit supports the standard ellipsis but needs a separate four-dot marker.
 const proposalPreviewObserver = window.CSS?.supports('text-overflow', '"...."') || !window.ResizeObserver
@@ -1142,6 +1161,7 @@ ws.onmessage = event => {
     if (['check-connection', 'rebuild-relay'].includes(m.operation)) connectionAction = '';
     if (m.operation === 'reconnect-desktop') desktopReconnectBusy = false;
     if (m.operation === 'set-message-approval') pendingMessageApproval = null;
+    if (m.operation === 'set-auto-admit-visitors') pendingAdmission = null;
     if (m.operation === 'set-network-mode') { networkSaving = false; networkStatus = '访问范围未能保存，请重试。'; }
     if (lastState) renderRooms(lastState);
     if (m.operation === 'set-share-limit') { shareLimitSaving = false; shareLimitStatus = '共享上限未能保存，请重试。'; }
@@ -1156,6 +1176,11 @@ ws.onmessage = event => {
   if (m.type === 'settings-result') {
     shareLimitDirty = false; shareLimitSaving = false; shareLimitAlert = null; shareLimitStatus = '共享上限已保存';
     renderShareLimit(m.settings); notice('共享上限已保存'); return;
+  }
+  if (m.type === 'visitor-admission-result') {
+    pendingAdmission = null;
+    if (lastState) lastState.settings = { ...lastState.settings, autoAdmitVisitors: m.enabled };
+    renderAdmission(); notice('访客加入设置已保存'); return;
   }
   if (m.type === 'message-approval-result') {
     pendingMessageApproval = null;
@@ -1307,6 +1332,7 @@ function renderRooms(m) {
   }
   updateShare();
   renderShareLimit(m.settings);
+  renderAdmission();
   renderMessageApproval(m.settings?.messageApproval);
   attentionTargets.clear(); renderAttention(m);
   renderConnection(m);
@@ -1382,20 +1408,13 @@ function renderRooms(m) {
         }
       }
       invite.append(row);
-      let alternateInvite;
-      if (room.intranetOnly === true && lanReady && room.ipInviteUrl) {
-        const numeric = new URL(room.inviteUrl);
-        numeric.hostname = m.network.lanAddress;
-        if (numeric.href === room.ipInviteUrl && numeric.href !== room.inviteUrl) {
-          invite.append(el('p', t('邀请会打开当前地址，再回到保存访客身份的页面。同一浏览器可沿用已有批准。'), 'muted'));
-          alternateInvite = el('details', null, 'alternate-invite');
-          const panel = el('div', null, 'alternate-invite-panel'), ipRow = el('div', null, 'invite-row');
-          ipRow.append(inviteInput(room.roomId + ':ip', room.ipInviteUrl), button('复制 IP 邀请', () => copyInvite(room.ipInviteUrl)));
-          panel.append(ipRow, el('p', t('数字 IP 改变后，访客需导入原身份或重新申请。'), 'muted'));
-          alternateInvite.append(el('summary', t('主机名打不开？用 IP 邀请'), 'button primary'), panel);
-        }
-      } else if (room.intranetOnly === true && lanReady && m.network.guestOrigin) {
-        invite.append(el('p', t('数字 IP 改变后，访客需导入原身份或重新申请。'), 'muted'));
+      if (lanReady && m.settings?.autoAdmitVisitors) {
+        invite.append(el('p', t('已开启免审批加入。仅将邀请发给信任的人。'), 'muted'));
+      }
+      if (room.intranetOnly === true && lanReady && m.network.guestOrigin) {
+        invite.append(el('p', m.network.hostnameAvailable
+          ? t('邀请先通过 IP 打开。访客浏览器能连接主机名时会自动切换，否则继续使用 IP。')
+          : t('当前使用 IP 邀请。地址变更后，访客可能需要导入原身份或重新申请。'), 'muted'));
       }
       if (room.intranetOnly === true) {
         invite.append(el('p', room.inviteExpiresAt === null
@@ -1403,7 +1422,6 @@ function renderRooms(m) {
           : t('有效至 {time} · 到期后自动结束共享', { time: new Date(room.inviteExpiresAt).toLocaleString(i18n.language) }), 'muted'));
         if (m.network?.restartRecoverySupported === false) invite.append(el('p', t(restartInviteHint), 'muted'));
         else if (room.inviteExpiresAt === null) invite.append(el('p', t('不设固定到期时间；停止共享会撤销邀请。重启恢复取决于后台运行设置及原地址是否可用。'), 'muted'));
-        if (alternateInvite) invite.append(alternateInvite);
       } else {
         invite.append(el('p', t('有效至 {time} · 包含本会话中已展示的文本记录', { time: new Date(room.expiresAt).toLocaleTimeString(i18n.language) }), 'muted'));
         if (room.renewalSupported === true) invite.append(el('p', t('连接正常时自动续期'), 'muted'));

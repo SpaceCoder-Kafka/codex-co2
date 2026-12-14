@@ -530,6 +530,36 @@ test('recoverable expired invitation offers a request only after server verifica
   assert.equal(page.elements['send-button'].disabled, true);
 });
 
+test('an active link can start a sealed join without typing, with a distinct per-room browser identity', () => {
+  const persistentStorage = new Map();
+  const visit = (options = {}) => {
+    const page = browser({ inviteRecovery: true, persistentStorage, ...options });
+    const probe = page.sockets[0]; probe.open();
+    probe.receive({ type: 'recovery-status', status: 'active', autoAdmitVisitors: true });
+    const guest = page.sockets[1]; guest.open(); guest.receive({ type: 'pending', guestId: 'fresh' });
+    assert.deepEqual(guest.identity, { type: 'identity', name: '访客' });
+    assert.equal(guest.join.name, undefined);
+    assert.equal(page.elements['proposal-text'].disabled, true);
+    guest.receive({ type: 'admitted', guestId: 'fresh' });
+    guest.receive({ type: 'data', payload: { type: 'visitor-label', name: 'Mac · Chrome' } });
+    assert.equal(page.elements['member-name'].textContent, 'Mac · Chrome');
+    assert.equal(page.elements['open-backup'].disabled, true);
+    return guest.join.sessionId;
+  };
+  const id = visit();
+  assert.equal(visit(), id);
+  assert.notEqual(visit({ invitation: '#room=other-room&invite=' + 'x'.repeat(43) }), id);
+  assert.notEqual(visit({ persistentStorage: new Map() }), id);
+  assert.notEqual(visit({ storageBlocked: true }), id);
+  assert.equal(persistentStorage.has('co2.visitor-identities'), false);
+  for (const secret of [KEY, 'x'.repeat(43)]) assert.equal(JSON.stringify([...persistentStorage]).includes(secret), false);
+  for (const message of [{ status: 'active' }, { status: 'active', autoAdmitVisitors: 'true' }, { status: 'temporarily-offline', autoAdmitVisitors: true }]) {
+    const page = browser({ inviteRecovery: true, persistentStorage });
+    page.sockets[0].open(); page.sockets[0].receive({ type: 'recovery-status', ...message });
+    assert.equal(page.sockets.length, 1, 'a browser identifier does not carry approval');
+  }
+});
+
 test('the original link tries the saved admission before probing for manual recovery', () => {
   const persistentStorage = new Map();
   const first = browser({ persistentStorage, inviteRecovery: true });

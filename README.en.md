@@ -30,7 +30,7 @@ brew tap SpaceCoder-Kafka/tap && brew install --cask SpaceCoder-Kafka/tap/codex-
 
 1. Open Co², connect Codex when prompted (the first time installs the bridge plugin), and pick a conversation.
 2. Generate an invitation and send it privately.
-3. Approve your teammate. They join in a browser with no install and no Codex login.
+3. By default, you approve your teammate’s request to join. They use a browser with no install and no Codex login.
 
 Prefer a DMG or Windows build? Download from [Releases](https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.7.0) (macOS packages are unnotarized and Windows builds unsigned, so confirm on first launch). See the [guide](docs/guide.en.md) for connection, attachment and other details.
 
@@ -88,7 +88,7 @@ Co² attaches to the Codex Desktop you already have open. It doesn't restart, pa
 
 - **Same Agent, same permissions.** Guest messages use the conversation's existing tools, sandbox and usage allowance. Invite only people you trust.
 - **One conversation only.** Your other conversations and Codex credentials are never shared.
-- **You stay in control.** You approve each guest, can require approval for every message, and can revoke access at any time. Tool approvals stay in Desktop.
+- **You stay in control.** You can let browser visitors join directly by invitation, review individual messages, and stop sharing at any time. Tool approvals stay in Desktop.
 - **Revoking stops new delivery.** It can't erase what a guest already copied.
 
 ## Learn more

@@ -37,6 +37,16 @@ After the connection recovers, restart any stopped shares to continue. Sent mess
 
 ![Codex bridge plugin page with the Install plugin button in the upper right](../assets/install-bridge-plugin.png)
 
+## LAN invitations and visitor admission
+
+When you enable intranet-only sharing, Co² checks the selected private IP address and available hostname. Copy one link. It opens by IP first. If the visitor’s browser confirms within two seconds that the hostname reaches the same service, it switches automatically. Otherwise it stays on the IP address. Use a trusted network because the LAN page loads over HTTP. If neither address works, check the firewall and connectivity between devices. LAN mode never switches to public sharing.
+
+**Settings → Messages and approvals → Let visitors join without approval** is off by default and applies to all current and future shares. When enabled, anyone with a complete, valid link can open the conversation in a browser and send messages and attachments under the existing rules. Visitor messages go through directly by default. Enable **Visitor message review** to review each one. Agent clients still need approval to join. Pending requests still need a decision. Turning the switch off disconnects visitors who joined without approval and preserves manual approvals.
+
+The visitor list keeps names entered by hand. For visitors who join without approval, Co² uses browser information to label messages, for example “Mac · Chrome”. In intranet-only mode, the host also sees the source IP in the manager. If the system can resolve the visitor’s hostname, the list uses it as the heading for visitors who joined without approval. Message labels omit the hostname and IP. Device details can be identical or inaccurate and cannot verify a person’s identity.
+
+Clearing storage, changing browsers, or switching between IP and hostname may require importing a saved identity or requesting access again. A removed visitor can still use the link in another browser. Stop sharing to invalidate the link.
+
 ## Guest attachments
 
 On macOS and Windows, new shares that use the bridge plugin allow guest attachments by default when the conversation supports them. Guests can paste screenshots, select or drop files, and send them with or without a message. Files are stored on the host’s computer. To accept only text for a share, turn off **Allow guests to send screenshots and attachments** under **Settings → Messages and approvals**.
@@ -57,7 +67,7 @@ If you only use Claude Code to join from another computer, you can install the p
 /plugin install co2@codex-co2
 ```
 
-Then give Claude Code the invitation link, for example "Use co2 to connect to this shared conversation: <invitation link>". It joins through the plugin and never opens the web page. After you admit it in Co², it can read the conversation. Agent messages carry an **Agent** tag. Under **Settings → Messages and approvals**, the two switches apply to all shares. Browser guest messages reach Codex directly by default, and Agent messages require approval by default. Any messages already awaiting approval still need an explicit decision.
+Then give Claude Code the invitation link, for example "Use co2 to connect to this shared conversation: <invitation link>". It joins through the plugin and never opens the web page. After you admit it in Co², it can read the conversation. Agent messages carry an **Agent** tag. Under **Settings → Messages and approvals**, both message review switches apply to all shares. Browser guest messages reach Codex directly by default, and Agent messages require approval by default. Any messages already awaiting approval still need an explicit decision.
 
 ## Let Codex join as an Agent (preview)
 

@@ -53,7 +53,7 @@ test('persisted LAN mode survives restart without public access, and host transp
   assert.equal(f.counts.health, 1); assert.equal(f.counts.tunnel, 0);
 });
 
-test('only a verified hostname is offered alongside the numeric LAN origin, including after DNS catches up', async t => {
+test('the numeric invitation uses hostname detection only after both local names pass their probes', async t => {
   const address = '192.168.40.2', numeric = 'http://' + address + ':35001', hostname = 'co2-lab.local';
   const entryHostname = 'v4-c0a82802.' + hostname, entryOrigin = 'http://' + entryHostname + ':35001';
   let available = false, aliasHealthy = false, entryHealthy = false, closed = 0;
@@ -73,16 +73,21 @@ test('only a verified hostname is offered alongside the numeric LAN origin, incl
   } });
   await f.service.start(); await f.service.ensureRelay();
   assert.equal(f.ownerOptions.getNetwork().guestOrigin, numeric);
+  assert.equal(f.ownerOptions.getNetwork().hostnameAvailable, false);
   available = true; await f.service.checkConnection();
   assert.equal(f.ownerOptions.getNetwork().guestOrigin, numeric);
+  assert.equal(f.ownerOptions.getNetwork().hostnameAvailable, false);
   aliasHealthy = true; await f.service.checkConnection();
   assert.equal(f.ownerOptions.getNetwork().guestOrigin, numeric);
+  assert.equal(f.ownerOptions.getNetwork().hostnameAvailable, false);
   entryHealthy = true; await f.service.checkConnection();
-  assert.equal(f.ownerOptions.getNetwork().guestOrigin, entryOrigin);
+  assert.equal(f.ownerOptions.getNetwork().guestOrigin, numeric);
+  assert.equal(f.ownerOptions.getNetwork().hostnameAvailable, true);
   assert.equal(f.ownerOptions.getInviteOrigin(), numeric);
   assert.deepEqual(probes.slice(-2), [alias, entryOrigin]);
   available = false; await f.service.checkConnection();
   assert.equal(f.ownerOptions.getNetwork().guestOrigin, numeric);
+  assert.equal(f.ownerOptions.getNetwork().hostnameAvailable, false);
   assert.equal(closed, 1);
   assert.equal(f.relays.length, 1);
   assert.equal(f.counts.tunnel, 0);
@@ -107,7 +112,9 @@ test('enabling LAN closes the old public transport, selects a current address an
   assert.equal(f.service.monitor, null); assert.equal(f.service.tunnel, null);
   assert.equal(f.service.getNetwork().lanAddress, '192.168.40.2');
   const file = path.join(f.runtimeDir, 'lan-sharing.json');
-  assert.deepEqual(JSON.parse(await fs.readFile(file, 'utf8')), { version: 1, intranetOnly: true, lanAddress: '192.168.40.2' });
+  assert.equal(f.relays.length, 2, 'saving the setting starts verification before any share');
+  assert.equal(f.service.connection.state, 'local');
+  assert.deepEqual(JSON.parse(await fs.readFile(file, 'utf8')), { version: 2, intranetOnly: true, lanAddress: '192.168.40.2', lanPort: 35001 });
   assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
   assert.equal((await fs.stat(f.runtimeDir)).mode & 0o777, 0o700);
   await f.ownerOptions.ensureRelay();
