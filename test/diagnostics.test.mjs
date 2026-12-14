@@ -174,7 +174,8 @@ test('invalid paths, arbitrary metadata and hostile input do not break recording
     message: '诊断日志收集失败，请检查本地目录权限后重试。' });
   const { runtimeDir } = await fixture(t);
   const store = await openDiagnostics({ runtimeDir, appInfo: { version: 'NEVER_EXPORT_METADATA', build: 'NEVER_EXPORT_METADATA',
-    channel: 'NEVER_EXPORT_METADATA', path: 'NEVER_EXPORT_METADATA' } });
+    channel: 'NEVER_EXPORT_METADATA', path: 'NEVER_EXPORT_METADATA',
+    codexDesktopVersion: '1.2.3/NEVER_EXPORT_METADATA', codexCliVersion: '0.1.0-NEVER_EXPORT_METADATA' } });
   t.after(() => store.close());
   store.record({ event: 'connection-state', state: 'unavailable', failures: 2 });
   const context = { connection: 'NEVER_EXPORT_METADATA', transport: 'NEVER_EXPORT_METADATA',
@@ -183,8 +184,32 @@ test('invalid paths, arbitrary metadata and hostile input do not break recording
   const raw = await fs.readFile((await store.collect(context)).path, 'utf8'), report = JSON.parse(raw);
   assert.doesNotMatch(raw, /NEVER_EXPORT_METADATA/);
   assert.deepEqual(report.app, { name: 'Codex Co²', version: null, build: null, channel: 'source' });
+  assert.equal(report.environment.codexDesktopVersion, undefined);
+  assert.equal(report.environment.codexCliVersion, undefined);
   assert.deepEqual(report.status, { desktopConnected: true, intranetOnly: false });
   assert.equal(report.events[0].failures, 2);
+});
+
+test('plugin diagnostics reject raw output, unknown categories and invalid counts in memory and on restart', async t => {
+  const { runtimeDir, store, journal } = await fixture(t);
+  const secret = 'PRIVATE_PLUGIN_DATA';
+  const unsafe = { plugin: secret, operation: 'share', reason: secret, marketplaceScope: secret,
+    issueCount: -1, missingManifests: 999999, exitCode: 999, phase: 'export', stderr: secret, stdout: secret, url: secret };
+  store.record({ event: 'plugin-failure', code: 'DESKTOP_MARKETPLACE_LIST_FAILED', ...unsafe });
+  store.record({ event: 'snapshot', plugin: 'co2-agent', reason: 'timeout', marketplaceScope: 'other-co2', exitCode: 1 });
+  await store.close();
+  const persisted = JSON.parse(await fs.readFile(journal, 'utf8'));
+  assert.doesNotMatch(JSON.stringify(persisted), /PRIVATE_PLUGIN_DATA|marketplaceScope|exitCode|issueCount|missingManifests/);
+  Object.assign(persisted.events[0], unsafe);
+  await fs.writeFile(journal, JSON.stringify(persisted));
+  const restored = await openDiagnostics({ runtimeDir, appInfo: { codexDesktopVersion: '26.1204.51411', codexCliVersion: '0.176.0-alpha.10' } });
+  t.after(() => restored.close());
+  const report = JSON.parse(await fs.readFile((await restored.collect()).path, 'utf8'));
+  assert.equal(report.environment.codexDesktopVersion, '26.1204.51411');
+  assert.equal(report.environment.codexCliVersion, '0.176.0-alpha.10');
+  assert.deepEqual(Object.keys(report.events[0]).sort(), ['at', 'code', 'event', 'scenario']);
+  assert.deepEqual(Object.keys(report.events[1]).sort(), ['at', 'event', 'scenario']);
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE_PLUGIN_DATA/);
 });
 
 test('bridge upgrade failures keep their defined code and stage without raw installer output', async t => {
@@ -196,6 +221,20 @@ test('bridge upgrade failures keep their defined code and stage without raw inst
   assert.equal(report.events[0].phase, 'upgrade');
   assert.equal(report.events[0].scenario, 'desktop-connection');
   assert.doesNotMatch(JSON.stringify(report), /NEVER_EXPORT_UPGRADE_OUTPUT/);
+});
+
+test('legacy plugin failures survive a restart without guessing a plugin, command or cause', async t => {
+  const { runtimeDir, store, journal } = await fixture(t);
+  await store.close();
+  const legacy = { at: '2026-12-01T00:00:00.000Z', event: 'plugin-failure', code: 'DESKTOP_BRIDGE_OPERATION_FAILED',
+    phase: 'installation', scenario: 'desktop-connection' };
+  await fs.writeFile(journal, JSON.stringify({ formatVersion: 1, events: [legacy] }), { mode: 0o600 });
+  const restored = await openDiagnostics({ runtimeDir });
+  t.after(() => restored.close());
+  restored.record({ event: 'plugin-check', plugin: 'co2-agent', status: 'ready' });
+  const report = JSON.parse(await fs.readFile((await restored.collect()).path, 'utf8'));
+  assert.deepEqual(report.events[0], legacy);
+  assert.equal(report.events[1].status, 'ready');
 });
 
 test('read diagnostics retain only bounded page parameters and fixed recovery categories', async t => {

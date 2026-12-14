@@ -204,7 +204,10 @@ test('failed bridge upgrades preserve their update action and structural failure
   assert.equal(connection.getInfo().state, 'update-required');
   assert.equal(connection.connected, false);
   assert.throws(() => connection.readPage('synthetic-selected', {}), { code: 'DESKTOP_APP_DISCONNECTED' });
-  assert.deepEqual(diagnostics, [{ event: 'plugin-failure', code: 'DESKTOP_BRIDGE_UPDATE_FAILED', phase: 'upgrade' }]);
+  assert.equal(diagnostics.length, 1);
+  const { durationMs, ...failure } = diagnostics[0];
+  assert.ok(Number.isInteger(durationMs) && durationMs >= 0);
+  assert.deepEqual(failure, { event: 'plugin-failure', plugin: 'co2-desktop-bridge', code: 'DESKTOP_BRIDGE_UPDATE_FAILED', phase: 'upgrade' });
   assert.doesNotMatch(JSON.stringify(diagnostics), /private installation output/);
   launcher.ensureInstalled = async () => { state.installs++; state.installation = 'ready'; };
   await connection.reconnect();

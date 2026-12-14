@@ -83,6 +83,7 @@
   "lib/migration.mjs",
   "lib/network.mjs",
   "lib/platform.mjs",
+  "lib/plugin-diagnostics.mjs",
   "lib/public-health.mjs",
   "lib/receiver-import.mjs",
   "lib/recovery-store.mjs",

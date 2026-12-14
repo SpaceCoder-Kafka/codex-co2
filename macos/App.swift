@@ -628,10 +628,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
               !exiting, !changingRuntime, !serviceStopRequested, !updates.installationAuthorized else { return }
         let daemon = Process(); daemon.executableURL = resources.appendingPathComponent("runtime/node")
         daemon.arguments = BackgroundConfiguration.arguments(resources: resources, runtime: activeRuntime, mode: "--daemon") + ["--foreground"]
-        if let official = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.openai.codex") {
+        let official = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.openai.codex")
+        if let official {
             daemon.arguments?.append(contentsOf: ["--desktop-app", official.path])
         }
-        daemon.environment = BackgroundConfiguration.environment(resources: resources)
+        daemon.environment = BackgroundConfiguration.environment(resources: resources, desktop: official)
         daemon.currentDirectoryURL = resources
         daemon.standardInput = FileHandle.nullDevice; daemon.standardOutput = FileHandle.nullDevice; daemon.standardError = FileHandle.nullDevice
         daemon.terminationHandler = { [weak self] process in

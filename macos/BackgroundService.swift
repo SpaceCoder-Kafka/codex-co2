@@ -435,7 +435,7 @@ struct BackgroundConfiguration {
            let enabled = data["enabled"] as? Bool { return (action, enabled) }
         return nil
     }
-    static func environment(resources: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser,
+    static func environment(resources: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser, desktop: URL? = nil,
                             source: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
         var clean = ["PATH": resources.appendingPathComponent("runtime").path + ":/usr/bin:/bin:/usr/sbin:/sbin",
                      "HOME": home.path, "LANG": source["LANG"] ?? "en_US.UTF-8"]
@@ -446,6 +446,19 @@ struct BackgroundConfiguration {
             for (key, field) in [("CO2_DIAGNOSTICS_VERSION", "CFBundleShortVersionString"),
                                  ("CO2_DIAGNOSTICS_BUILD", "CFBundleVersion"), ("CO2_DIAGNOSTICS_CHANNEL", "Co2UpdateChannel")] {
                 if let value = bundle.object(forInfoDictionaryKey: field) as? String { clean[key] = value }
+            }
+        }
+        // Use the same Desktop as --desktop-app. Only read its package metadata,
+        // without launching a CLI or inheriting version strings from the shell.
+        if let desktop, let bundle = Bundle(url: desktop), bundle.bundleIdentifier == "com.openai.codex" {
+            clean["CO2_DIAGNOSTICS_DESKTOP_VERSION"] = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+            let package = desktop.resolvingSymlinksInPath().appendingPathComponent("Contents/Resources/codex-cli/codex-package.json")
+            if package.resolvingSymlinksInPath().path == package.path,
+               let info = try? package.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+               info.isRegularFile == true, (info.fileSize ?? Int.max) <= 4096,
+               let data = try? Data(contentsOf: package),
+               let metadata = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                clean["CO2_DIAGNOSTICS_CLI_VERSION"] = metadata["version"] as? String
             }
         }
         return clean
@@ -465,11 +478,12 @@ struct BackgroundConfiguration {
             let selected = try runtime(arguments: [])
             let binary = resources.appendingPathComponent("runtime/node").path
             var arguments = [binary] + self.arguments(resources: resources, runtime: selected, mode: "--daemon")
-            if let official = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.openai.codex") {
+            let official = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.openai.codex")
+            if let official {
                 arguments.append(contentsOf: ["--desktop-app", official.path])
             }
             let argv = arguments.map { strdup($0) } + [nil]
-            let env = environment(resources: resources).sorted { $0.key < $1.key }.map { strdup("\($0.key)=\($0.value)") } + [nil]
+            let env = environment(resources: resources, desktop: official).sorted { $0.key < $1.key }.map { strdup("\($0.key)=\($0.value)") } + [nil]
             defer { argv.forEach { free($0) }; env.forEach { free($0) } }
             // Replace the LaunchAgent executable. There is no GUI parent and no
             // inherited pipe whose EOF could end the sharing service.

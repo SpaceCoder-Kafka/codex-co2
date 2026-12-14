@@ -7,6 +7,9 @@ import { SharingService, runtimePaths } from '../lib/sharing-service.mjs';
 import { paths, prepare, writeJson } from '../lib/runtime.mjs';
 import { randomUUID } from 'node:crypto';
 import { secret } from '../lib/host.mjs';
+import { createDesktopAppLauncher, ensureCodexAgentPlugin } from '../lib/desktop-app-launcher.mjs';
+import { createDesktopAppConnection } from '../lib/desktop-app-connection.mjs';
+import { openDiagnostics } from '../lib/diagnostics.mjs';
 
 async function fixture(t, failures = 0) {
   const root = await fs.mkdtemp('/tmp/co2-service-');
@@ -378,9 +381,73 @@ test('manager open installs all three Agent plugins independently of each other 
   await f.service.pluginChecks.get('codex');
   assert.equal(status('codex'), 'disabled');
   await f.service.close();
+  const journal = await fs.readFile(path.join(f.service.p.runtimeDir, 'diagnostics/events.json'), 'utf8');
+  const checks = JSON.parse(journal).events.filter(e => e.plugin);
+  assert.deepEqual(checks.map(e => [e.plugin, e.status ?? e.code]), [
+    ['claude-code', 'installed'], ['deepseek-harness', 'incompatible'],
+    ['co2-agent', 'AGENT_PLUGIN_INSTALL_FAILED'], ['co2-agent', 'disabled'],
+  ]);
+  assert.doesNotMatch(journal, /private CLI output/);
   assert.equal(claudeAttempts[1].options.signal.aborted, true);
   assert.equal(harnessAttempts[1].options.signal.aborted, true);
   assert.equal(f.counts.tunnel, 0);
+});
+
+test('a stale Co² marketplace identifies both affected plugins without exporting CLI output', async t => {
+  const f = await fixture(t);
+  Object.assign(f.service.options, { attach: true, deferDesktop: true, hostPlugins: true, claudeCodeFallback: false,
+    codexProvider: false, resourceRoot: path.resolve(import.meta.dirname, '..') });
+  const commands = [];
+  const options = {
+    executables: { cliPath: '/synthetic/codex', nodePath: '/synthetic/node' }, codexHome: path.join(f.root, 'synthetic'),
+    openUrl: () => assert.fail('must not navigate after an unsuccessful marketplace query'),
+    execute: async (_file, args) => {
+      commands.push(args);
+      if (args[1] === 'list') return { stdout: '{"installed":[],"available":[]}' };
+      assert.deepEqual(args, ['plugin', 'marketplace', 'list', '--json']);
+      throw Object.assign(new Error('NEVER_EXPORT_PRIVATE_COMMAND'), { code: 1,
+        stderr: 'Error: failed to load marketplace(s):\n- `codex-co2-local-0123456789ab` at /NEVER_EXPORT_OLD_PATH: marketplace root does not contain a supported manifest\n' });
+    },
+  };
+  f.service.dependencies.createHostHub = () => Object.assign(new EventEmitter(), { providers: () => [], close() {} });
+  f.service.dependencies.ensureCodexAgentPlugin = config => ensureCodexAgentPlugin({ ...config, ...options });
+  f.service.dependencies.attachDesktop = async config => {
+    const launcher = await createDesktopAppLauncher({ ...config, ...options });
+    const bridge = Object.assign(new EventEmitter(), { connected: false, close() {} });
+    const connection = createDesktopAppConnection({ bridge, launcher });
+    await connection.check();
+    Object.defineProperty(connection, 'desktopInfo', { get: connection.getInfo });
+    connection.listThreads = async () => [];
+    return connection;
+  };
+  await f.service.start();
+  await f.ownerOptions.listThreads({}, true);
+  await f.service.pluginChecks.get('codex');
+  await assert.rejects(f.ownerOptions.reconnectDesktop(), { code: 'DESKTOP_BRIDGE_OPERATION_FAILED' });
+  assert.equal(f.service.pluginStatuses.get('codex'), 'failed');
+  assert.equal(commands.filter(args => args[1] === 'marketplace').length, 2);
+  assert.equal(commands.some(args => args.includes('add') || args.includes('remove')), false);
+  const { runtimeDir } = f.service.p;
+  await f.service.close();
+  const restored = await openDiagnostics({ runtimeDir });
+  t.after(() => restored.close());
+  const raw = await fs.readFile((await restored.collect()).path, 'utf8');
+  const report = JSON.parse(raw);
+  const failures = report.events.filter(event => event.event === 'plugin-failure');
+  assert.deepEqual(failures.map(e => [e.plugin, e.phase]), [['co2-agent', 'auto-install'], ['co2-desktop-bridge', 'installation']]);
+  assert.equal(report.counts.byCode.DESKTOP_MARKETPLACE_MANIFEST_MISSING, 2);
+  for (const event of failures) {
+    assert.equal(event.operation, 'marketplace-list');
+    assert.equal(event.reason, 'manifest-missing');
+    assert.equal(event.marketplaceScope, 'other-co2');
+    assert.equal(event.exitCode, 1);
+    assert.ok(Number.isInteger(event.durationMs) && event.durationMs >= 0);
+    assert.equal(event.issueCount, 1);
+    assert.equal(event.missingManifests, 1);
+  }
+  for (const bytes of [raw, await fs.readFile(path.join(runtimeDir, 'diagnostics/events.json'), 'utf8')]) {
+    assert.doesNotMatch(bytes, /NEVER_EXPORT|codex-co2-local-|supported manifest|0123456789ab/);
+  }
 });
 
 test('Desktop lifecycle events notify every manager without resuming rooms or sending input', async t => {

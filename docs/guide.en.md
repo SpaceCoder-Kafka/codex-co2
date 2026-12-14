@@ -88,3 +88,5 @@ For what each host supports, see the [host capability matrix](host-capabilities.
 ## Collecting diagnostic logs
 
 Click **Co²** in the upper-left corner of the manager to collect diagnostic logs and select the generated file in your file manager. Logs include versions, connection status and recent errors, excluding conversation content, credentials and invitation links. Send the file to a maintainer or use **Report an issue** to attach it to an Issue. Co² does not upload it automatically.
+
+If **Install plugin** does not open the Codex installation page, collect logs after retrying. Each `plugin-failure` identifies the bridge or automatic Agent installation and records the failed step, reason category and exit code when available. If `marketplace-list` shows both `manifest-missing` and `other-co2`, check whether another local Co² marketplace still has a readable manifest. Logs omit marketplace names, paths and raw command output. On macOS, they also include the Codex Desktop and bundled CLI versions when available from the app bundle.

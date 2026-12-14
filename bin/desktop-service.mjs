@@ -77,7 +77,8 @@ const appPath = values['desktop-app'] ?? '/Applications/ChatGPT.app';
 let service, control;
 const makeService = ({ persistentLan = false } = {}) => new SharingService({ mode: 'host', resourceRoot: values['resource-root'], runtimeDir: values['runtime-dir'],
   ...(process.env.CO2_DIAGNOSTICS_VERSION ? { diagnosticsAppInfo: { version: process.env.CO2_DIAGNOSTICS_VERSION,
-    build: process.env.CO2_DIAGNOSTICS_BUILD, channel: process.env.CO2_DIAGNOSTICS_CHANNEL } } : {}),
+    build: process.env.CO2_DIAGNOSTICS_BUILD, channel: process.env.CO2_DIAGNOSTICS_CHANNEL,
+    codexDesktopVersion: process.env.CO2_DIAGNOSTICS_DESKTOP_VERSION, codexCliVersion: process.env.CO2_DIAGNOSTICS_CLI_VERSION } } : {}),
   cliPath: values.cli, cloudflaredPath: values.cloudflared, lazyPublic: true, appPath, attach: values.attach,
   // Host plugins (co2-host/1) connect on every platform.
   ...(values.attach ? { hostPlugins: true } : {}),

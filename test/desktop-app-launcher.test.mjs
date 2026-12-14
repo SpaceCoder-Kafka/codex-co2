@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createDesktopAppLauncher, ensureCodexAgentPlugin } from '../lib/desktop-app-launcher.mjs';
+import { pluginFailure } from '../lib/plugin-diagnostics.mjs';
 
 const resourceRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
@@ -170,6 +171,61 @@ test('manager requires the scoped receipt and installed record and can retry a f
   state.skipInstall = false;
   assert.deepEqual(await ensureCodexAgentPlugin(options), { status: 'ready' });
 });
+test('plugin diagnostics distinguish the current, other and mixed marketplace errors without exporting names', async t => {
+  const { options } = await agentFixture(t);
+  let stderr;
+  const launcher = await createDesktopAppLauncher({ ...options, execute: async () => {
+    throw Object.assign(new Error('PRIVATE'), { code: 1, stderr });
+  } });
+  const current = launcher.pluginId.split('@')[1];
+  const missing = name => '- `' + name + '` at /PRIVATE/file: marketplace root does not contain a supported manifest';
+  for (const [rows, scope, missingCount] of [
+    [[missing(current)], 'current-co2', 1],
+    [[missing('PRIVATE')], 'other', 1],
+    [[missing(current), '- `PRIVATE` at /PRIVATE: invalid JSON'], 'mixed', 1],
+    [['- `PRIVATE` at /PRIVATE: invalid JSON'], 'other', 0],
+  ]) {
+    stderr = 'Error: failed to load configured marketplace snapshot(s):\r\n' + rows.join('\r\n');
+    await assert.rejects(launcher.checkInstallation(), error => {
+      const event = pluginFailure(error, 'co2-desktop-bridge', error.code, 'checking');
+      assert.equal(event.operation, 'plugin-list');
+      assert.equal(event.reason, missingCount ? 'manifest-missing' : 'marketplace-load-failed');
+      assert.equal(event.issueCount, rows.length);
+      assert.equal(event.missingManifests, missingCount);
+      assert.equal(event.marketplaceScope, scope);
+      assert.doesNotMatch(JSON.stringify([event, error]), /PRIVATE|codex-co2-local-/);
+      return true;
+    });
+  }
+});
+
+test('bridge diagnostics separate list, registration and native navigation failures', async t => {
+  const { options } = await agentFixture(t);
+  for (const [operation, cause, reason] of [
+    ['marketplace-list', { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', killed: true }, 'output-limit'],
+    ['marketplace-list', { killed: true }, 'timeout'],
+    ['marketplace-list', { code: 2, stderr: 'unexpected argument PRIVATE' }, 'unsupported-command'],
+    ['marketplace-add', { code: 1, stderr: 'permission denied PRIVATE' }, 'permission-denied'],
+    ['marketplace-add', null, 'invalid-response'],
+    ['open-plugin-detail', { code: 'ENOENT' }, 'system-error'],
+  ]) {
+    const reject = () => { throw Object.assign(new Error('PRIVATE'), cause); };
+    const launcher = await createDesktopAppLauncher({ ...options, openUrl: reject, execute: async (_, args) => {
+      if (args[1] === 'list') return { stdout: '{"installed":[]}' };
+      if (operation === 'marketplace-' + args[2]) return cause ? reject() : { stdout: 'PRIVATE' };
+      if (args[2] === 'list') return { stdout: '{"marketplaces":[]}' };
+      return { stdout: JSON.stringify({ marketplaceName: launcher.pluginId.split('@')[1], installedRoot: args[3] }) };
+    } });
+    await assert.rejects(launcher.ensureInstalled(), error => {
+      const event = pluginFailure(error, 'co2-desktop-bridge', error.code, 'installation');
+      assert.equal(event.operation, operation);
+      assert.equal(event.reason, reason);
+      assert.doesNotMatch(JSON.stringify([event, error]), /PRIVATE|codex-co2-local-/);
+      return true;
+    });
+  }
+});
+
 test('queue wake requests background delivery while opening the bridge and explicit thread stay interactive', async () => {
   const calls = [];
   const launcher = await createDesktopAppLauncher({ runtimeDir: '/synthetic/runtime', resourceRoot,
