@@ -47,6 +47,8 @@ The visitor list keeps names entered by hand. For visitors who join without appr
 
 Clearing storage, changing browsers, or switching between IP and hostname may require importing a saved identity or requesting access again. A removed visitor can still use the link in another browser. Stop sharing to invalidate the link.
 
+**Rejoining as an Agent.** When a public invitation renews, an Agent approved during that share can rejoin with the original link and its locally saved identity even if it was offline during renewal. A replacement link can reuse a valid approval saved by the plugin only on the same site and within the same sharing scope. Removing the Agent, stopping the share, or clearing the saved identity requires a new approval. Agent message review settings stay in effect.
+
 ## Guest attachments
 
 On macOS and Windows, new shares that use the bridge plugin allow guest attachments by default when the conversation supports them. Guests can paste screenshots, select or drop files, and send them with or without a message. Files are stored on the host’s computer. To accept only text for a share, turn off **Allow guests to send screenshots and attachments** under **Settings → Messages and approvals**.

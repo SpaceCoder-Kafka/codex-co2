@@ -299,6 +299,13 @@ export class AgentClient extends EventEmitter {
   }
   #payload(payload) {
     switch (payload.type) {
+      case 'visitor-recovery':
+        // Only the admitted, sealed channel can confirm a reusable scope.
+        if (typeof payload.scopeId === 'string' && SCOPE.test(payload.scopeId)
+          && Number.isSafeInteger(payload.expiresAt) && payload.expiresAt > Date.now() && payload.expiresAt <= Date.now() + 86400000) {
+          this.emit('recovery', { scopeId: payload.scopeId, expiresAt: payload.expiresAt });
+        }
+        return;
       case 'snapshot':
         if (!Array.isArray(payload.items) || !['idle', 'running', 'offline'].includes(payload.status)) return;
         if (typeof payload.revision === 'number' && typeof this.snapshot?.revision === 'number' && payload.revision < this.snapshot.revision) return;

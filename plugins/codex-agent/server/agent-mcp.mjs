@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { AgentClient, parseInvite, readableItems, newSessionToken, OPEN_PROPOSAL_STATES, PROPOSAL_LABELS, repliedAfter, repliesAfter, hostAgentName } from './agent-client.mjs';
+import { AgentClient, agentGuestOrigin, parseInvite, readableItems, newSessionToken, OPEN_PROPOSAL_STATES, PROPOSAL_LABELS, repliedAfter, repliesAfter, hostAgentName } from './agent-client.mjs';
 import { createConnectionProtection } from './agent-connection-protection.mjs';
 
 const lastDispatched = client => [...client.proposals.values()].filter(p => ['queued', 'accepted'].includes(p.status)).at(-1);
@@ -57,7 +57,7 @@ const INSTRUCTIONS = [
 const connectionParam = { type: 'string', description: 'Room ID returned by co2_connect. Defaults to the most recent connection.' };
 export const TOOLS = [
   { name: 'co2_connect', title: '连接 Co² 共享会话',
-    description: 'Join a shared Codex, Claude Code or DeepSeek Harness conversation with a Co² invitation link and wait briefly for the sharer to admit this Agent. Reconnecting with the same link resumes an earlier approval.',
+    description: 'Join a shared Codex, Claude Code or DeepSeek Harness conversation with a Co² invitation link and wait briefly for the sharer to admit this Agent. A saved identity can resume a valid approval on the same site and sharing scope.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['invite'], properties: {
       invite: { type: 'string', description: 'The full Co² invitation link, including the part after #.' },
       name: { type: 'string', description: 'Display name the sharer sees, 1–40 characters. Defaults to CO2_AGENT_NAME, otherwise "Claude Code".' },
@@ -106,13 +106,16 @@ const invalidStore = () => new StoreError('invalid');
 const roomOf = saved => { try { return parseInvite(saved?.invite).roomId; } catch { return null; } };
 const sameFile = (a, b) => a.dev === b.dev && a.ino === b.ino;
 
-function checkedConnections(records) {
+function checkedConnections(records, legacy = false) {
   if (!Array.isArray(records) || records.length > MAX_SAVED_CONNECTIONS) throw invalidStore();
-  for (const entry of records) {
-    if (!entry || Object.keys(entry).length !== 3 || !roomOf(entry) || typeof entry.name !== 'string' || !entry.name.trim() || [...entry.name.trim()].length > 40
+  return records.map(entry => {
+    const recovery = entry?.recovery;
+    if (!entry || Object.keys(entry).length !== (recovery ? 4 : 3) || !roomOf(entry) || typeof entry.name !== 'string' || !entry.name.trim() || [...entry.name.trim()].length > 40
       || typeof entry.sessionId !== 'string' || !/^[A-Za-z0-9_-]{16,256}$/.test(entry.sessionId)) throw invalidStore();
-  }
-  return records.map(({ invite, name, sessionId }) => ({ invite, name, sessionId }));
+    if (recovery && (legacy || Object.keys(recovery).length !== 2 || !recovery.scopeId
+      || recovery.scopeId !== parseInvite(entry.invite).scope || !Number.isSafeInteger(recovery.expiresAt))) throw invalidStore();
+    return { invite: entry.invite, name: entry.name, sessionId: entry.sessionId, ...(recovery && { recovery }) };
+  });
 }
 
 // The system vault seals registered invitations and approval identities. A
@@ -124,7 +127,7 @@ export class ConnectionStore {
     this.lock = path.join(this.dir, 'connections.lock');
     this.protection = protection;
     this.temporary = new Map();
-    this.forgotten = new Set();
+    this.forgotten = new Map();
     this.problem = null;
   }
   get warning() { return this.problem ? STORE_MESSAGES[this.problem] : ''; }
@@ -167,7 +170,7 @@ export class ConnectionStore {
     if (this.cached?.bytes.equals(file.bytes)) return { records: this.cached.records, legacy: false };
     let data;
     try { data = JSON.parse(file.bytes.toString('utf8')); } catch { throw invalidStore(); }
-    if (data?.version === 1 && Object.keys(data).length === 2) return { records: checkedConnections(data.connections), legacy: true };
+    if (data?.version === 1 && Object.keys(data).length === 2) return { records: checkedConnections(data.connections, true), legacy: true };
     if (data?.version !== 2 || Object.keys(data).length !== 2 || typeof data.sealed !== 'string') throw invalidStore();
     let plain;
     try { plain = this.protectedBy().open(data.sealed); } catch { throw new StoreError('unavailable'); }
@@ -238,13 +241,25 @@ export class ConnectionStore {
     } finally { if (!committed) fs.unlinkSync(temp); }
   }
 
+  // A replacement invitation can share an identity with an older room.
+  // Resolve aliases under the write lock, including on retries after a locked vault.
+  withoutForgotten(records) {
+    if (!this.forgotten.size) return records;
+    const sessions = new Set(this.forgotten.values());
+    for (const entry of records) if (this.forgotten.has(roomOf(entry))) sessions.add(entry.sessionId);
+    for (const [id, entry] of this.temporary) {
+      if (this.forgotten.has(id) || sessions.has(entry.sessionId)) this.temporary.delete(id);
+    }
+    return records.filter(entry => !sessions.has(entry.sessionId));
+  }
+
   loadDurable() {
     if (!this.directory()) return [];
     const value = this.decode(this.read());
     if (!value.legacy && !this.forgotten.size) return value.records;
     return this.locked(dir => {
       const current = this.decode(this.read());
-      const remaining = current.records.filter(record => !this.forgotten.has(roomOf(record)));
+      const remaining = this.withoutForgotten(current.records);
       if (current.legacy || remaining.length !== current.records.length) this.write(remaining, dir, current.legacy);
       this.forgotten.clear();
       return remaining;
@@ -271,7 +286,7 @@ export class ConnectionStore {
         const { records, legacy } = this.decode(this.read());
         // An older, unsaved connection may have been forgotten by another
         // process. Persist only the room the caller is explicitly saving now.
-        const retained = records.filter(record => roomOf(record) !== id && !this.forgotten.has(roomOf(record)));
+        const retained = this.withoutForgotten(records).filter(record => roomOf(record) !== id);
         this.write([...retained, connection].slice(-MAX_SAVED_CONNECTIONS), dir, legacy);
       });
       this.temporary.delete(id);
@@ -280,13 +295,32 @@ export class ConnectionStore {
     } catch (error) { this.problem = error.kind ?? 'invalid'; }
   }
 
-  forget(id) {
-    this.temporary.delete(id);
-    this.forgotten.add(id);
+  confirm(id, sessionId, recovery) {
+    // A renewal notification must not recreate a forgotten or replaced record.
+    const matches = entry => roomOf(entry) === id && entry.sessionId === sessionId && parseInvite(entry.invite).scope === recovery.scopeId;
+    if (this.forgotten.has(id)) return;
+    const local = this.temporary.get(id);
+    if (local) {
+      if (matches(local)) this.temporary.set(id, { ...local, recovery });
+      return;
+    }
+    try {
+      this.locked(dir => {
+        const { records, legacy } = this.decode(this.read());
+        const current = records.find(matches);
+        if (!current || current.recovery?.expiresAt === recovery.expiresAt) return;
+        this.write(records.map(entry => entry === current ? { ...entry, recovery } : entry), dir, legacy);
+      });
+    } catch (error) { this.problem = error.kind ?? 'invalid'; }
+  }
+
+  forget(id, sessionId = this.temporary.get(id)?.sessionId) {
+    this.forgotten.set(id, sessionId);
+    this.withoutForgotten([]);
     try {
       if (this.directory()) this.locked(dir => {
         const { records, legacy } = this.decode(this.read());
-        const remaining = records.filter(record => !this.forgotten.has(roomOf(record)));
+        const remaining = this.withoutForgotten(records);
         if (legacy || remaining.length !== records.length) this.write(remaining, dir, legacy);
       });
       this.forgotten.clear();
@@ -361,7 +395,8 @@ export function createAgentMcp({ stateDir = defaultStateDir(), defaultName = pro
   let latest = null;
 
   const warning = () => store.warning ? `\n${store.warning}` : '';
-  const remember = client => store.remember({ invite: client.inviteText, name: client.name, sessionId: client.sessionId });
+  const remember = client => store.remember({ invite: client.inviteText, name: client.name, sessionId: client.sessionId,
+    ...(client.recovery && { recovery: client.recovery }) });
   const clientFor = async roomId => {
     const saved = store.load();
     const id = roomId ?? latest ?? roomOf(saved.at(-1));
@@ -370,7 +405,7 @@ export function createAgentMcp({ stateDir = defaultStateDir(), defaultName = pro
     if (!client) {
       const record = saved.find(entry => roomOf(entry) === id);
       if (!record) throw new ToolError(`找不到连接 ${id}。请先用 co2_connect 连接。` + warning());
-      client = make(record.invite, record.name, record.sessionId);
+      client = make(record.invite, record.name, record.sessionId, record.recovery);
     }
     if (['idle', 'ended'].includes(client.state) && !['denied', 'revoked', 'expired'].includes(client.endReason)) {
       await client.connect().catch(() => {});
@@ -379,9 +414,15 @@ export function createAgentMcp({ stateDir = defaultStateDir(), defaultName = pro
     latest = id;
     return client;
   };
-  const make = (inviteText, name, sessionId) => {
+  const make = (inviteText, name, sessionId, recovery) => {
     const client = new AgentClient({ invite: inviteText, name, sessionId, WebSocketImpl });
     client.inviteText = inviteText;
+    client.recovery = recovery;
+    client.on('recovery', confirmed => {
+      if (confirmed.scopeId !== client.invite.scope || clients.get(client.invite.roomId) !== client) return;
+      client.recovery = confirmed;
+      store.confirm(client.invite.roomId, sessionId, confirmed);
+    });
     clients.set(client.invite.roomId, client);
     return client;
   };
@@ -421,14 +462,25 @@ export function createAgentMcp({ stateDir = defaultStateDir(), defaultName = pro
     async co2_connect({ invite, name = defaultName, wait_seconds = 20 }) {
       let parsed;
       try { parsed = parseInvite(invite); } catch (error) { throw new ToolError(error.message); }
+      const sameRoom = other => agentGuestOrigin(other.origin) === agentGuestOrigin(parsed.origin)
+        && other.inviteToken === parsed.inviteToken && other.key === parsed.key;
       const existing = clients.get(parsed.roomId);
+      if (existing && !sameRoom(existing.invite)) throw new ToolError('邀请与已有连接不匹配，请核对完整链接。');
       if (existing && existing.state !== 'ended') {
         latest = parsed.roomId;
         if (store.warning) remember(existing);
         return describe(existing);
       }
-      const saved = store.load().find(entry => roomOf(entry) === parsed.roomId);
-      const client = make(invite.trim(), name, saved?.sessionId ?? newSessionToken());
+      const records = store.load();
+      const saved = records.find(entry => roomOf(entry) === parsed.roomId);
+      if (saved && !sameRoom(parseInvite(saved.invite))) throw new ToolError('邀请与已保存的连接不匹配，请核对完整链接。');
+      // Same-room reconnects work even for legacy records and Agents that
+      // missed a renewal. Only a confirmed, live scope can span room IDs.
+      const scoped = !saved && parsed.scope && records.findLast(entry => entry.recovery?.scopeId === parsed.scope
+        && entry.recovery.expiresAt > Date.now() && entry.recovery.expiresAt <= Date.now() + 86400000
+        && parseInvite(entry.invite).origin === parsed.origin);
+      const client = make(invite.trim(), name, saved?.sessionId ?? scoped?.sessionId ?? newSessionToken(),
+        saved?.recovery?.scopeId === parsed.scope ? saved?.recovery : undefined);
       latest = parsed.roomId;
       remember(client);
       try { await client.connect(); } catch { /* Reported through the state below. */ }
@@ -498,11 +550,15 @@ export function createAgentMcp({ stateDir = defaultStateDir(), defaultName = pro
     async co2_disconnect({ connection, forget = false }) {
       const id = connection ?? latest ?? roomOf(store.load().at(-1));
       if (!id) throw new ToolError('没有可以断开的连接。' + warning());
-      clients.get(id)?.close();
-      clients.delete(id);
-      if (latest === id) latest = null;
-      if (forget && !store.forget(id)) throw new ToolError('已断开，但本机保存的邀请和授权尚未删除。' + warning());
-      return (forget ? '已断开，并删除了本机保存的邀请和授权。' : '已断开。以后用同一邀请连接时，仍会恢复之前的授权。') + warning();
+      const sessionId = clients.get(id)?.sessionId ?? (forget && store.load().find(entry => roomOf(entry) === id)?.sessionId);
+      for (const [key, client] of clients) {
+        if (key !== id && !(forget && client.sessionId === sessionId)) continue;
+        client.close();
+        clients.delete(key);
+        if (latest === key) latest = null;
+      }
+      if (forget && !store.forget(id, sessionId)) throw new ToolError('已断开，但本机保存的邀请和授权尚未删除。' + warning());
+      return (forget ? '已断开，并删除了本机保存的邀请和授权。' : '已断开。授权有效时，可用同一邀请恢复访问。') + warning();
     },
   };
 
