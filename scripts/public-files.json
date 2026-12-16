@@ -233,6 +233,7 @@
   "test/protocol.integration.test.mjs",
   "test/public-health.test.mjs",
   "test/public-source.test.mjs",
+  "test/public-tunnel.test.mjs",
   "test/receiver-shell.test.mjs",
   "test/recovery-persistence.test.mjs",
   "test/recovery-relay.test.mjs",

@@ -76,6 +76,44 @@ async function admit(relay, host, credentials) {
   return { guest, guestId };
 }
 
+test('a forwarded guest port never accepts host registration, and its probe cannot join a room', async t => {
+  const registrationSecret = secret();
+  const relay = await startRelay({ registrationSecret, tunnelGuestsOnly: true });
+  t.after(() => relay.close());
+  const origin = 'https://synthetic.example', local = { url: relay.registrationUrl, registrationSecret };
+  assert.notEqual(local.url, relay.url);
+  assert.match(local.url, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.throws(() => relay.setAllowedOrigins([relay.url]), /HTTPS/);
+  assert.throws(() => relay.setAllowedOrigins([origin, 'https://other.example']), /HTTPS/);
+  relay.setAllowedOrigins([origin]);
+  await assert.rejects(connect(relay, '/host'), /403/);
+  await assert.rejects(connect(relay, '/guest'), /403/);
+  await assert.rejects(connect(local, '/guest', origin), /403/);
+  await assert.rejects(connect(local, '/host', origin), /403/);
+  assert.equal((await fetch(local.url + '/health')).status, 403);
+  const wrongHost = new WebSocket(local.url.replace('http:', 'ws:') + '/host', { headers: { Host: 'synthetic.example' } });
+  await assert.rejects(once(wrongHost, 'open'), /403/);
+  const { host } = await register(local, { e2ee: true });
+  const probe = await connect(relay, '/guest', origin);
+  const closed = once(probe.ws, 'close');
+  probe.send({ type: 'probe' });
+  const id = relay.guestProbeId;
+  assert.deepEqual(await probe.next('probe'), { type: 'probe', id });
+  await closed;
+  assert.deepEqual(host.messages, []);
+  const pending = await connect(relay, '/guest', origin);
+  const retired = once(pending.ws, 'close');
+  relay.setAllowedOrigins(['https://next.example']);
+  await retired;
+  assert.notEqual(relay.guestProbeId, id);
+  await assert.rejects(connect(relay, '/guest', origin), /403/);
+  relay.setAllowedOrigins([]);
+  assert.equal(relay.guestProbeId, undefined);
+  await assert.rejects(connect(relay, '/guest', 'https://next.example'), /403/);
+  assert.equal(host.ws.readyState, WebSocket.OPEN);
+  host.ws.close();
+});
+
 test('relay serves only fixed public assets and never emits CORS permissions', async t => {
   const relay = await fixture(t);
   const page = await fetch(relay.url);

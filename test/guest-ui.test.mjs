@@ -1420,6 +1420,27 @@ test('drafts survive reopening the same invitation in a tab but never cross room
   same.elements['proposal-form'].trigger('submit'); assert.equal(socket.sent.filter(m => m.type === 'proposal').length, 1);
 });
 
+test('a stalled guest handshake reconnects, while a completed handshake can wait for owner approval', () => {
+  const page = browser();
+  page.elements['display-name'].value = 'Synthetic guest';
+  page.elements['join-form'].trigger('submit');
+  const first = page.sockets.at(-1);
+  first.open();
+  page.tick(30000);
+  assert.equal(first.readyState, 3);
+  page.tick(1000);
+  const next = page.sockets.at(-1);
+  assert.notEqual(next, first);
+  next.open();
+  next.receive({ type: 'pending', guestId: 'synthetic-guest' });
+  page.tick(60000);
+  assert.equal(page.sockets.length, 2);
+  assert.equal(next.readyState, 1);
+  assert.equal(next.url, first.url);
+  assert.deepEqual(next.sent.map(m => m.type), ['join']);
+  assert.equal(page.elements['send-button'].disabled, true);
+});
+
 test('wake detects a half-open browser connection, retries the same URL and sends no proposal', () => {
   const page = browser(), first = page.join({ heartbeat: true }); snapshot(first, 1, [], 'idle');
   page.tick(25000); assert.deepEqual(first.sent.at(-1), { type: 'ping' }); first.receive({ type: 'pong' });

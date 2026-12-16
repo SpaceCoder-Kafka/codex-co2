@@ -669,6 +669,34 @@ test('cancel and Escape generate no invitation, restore focus and reset the next
   assert.equal(page.sent.some(m => m.type === 'share'), false);
 });
 
+test('public invite progress follows tunnel and health stages, then releases the share button on timeout', () => {
+  const page = browser(), e = page.elements, state = { type: 'state', rooms: [], network: network() };
+  page.receive(state);
+  page.receive({ type: 'threads', threads: [{ id: 'synthetic-thread', name: 'Synthetic session' }] });
+  e['owner-name'].value = 'A'; e.share.onclick();
+  page.receive({ ...state, networkBusy: true, connection: { state: 'connecting', stage: 'tunnel' } });
+  assert.equal(e.share.textContent, '正在建立公网入口…');
+  page.receive({ ...state, networkBusy: true, connection: { state: 'connecting', stage: 'health', timeoutMs: 30000 } });
+  assert.equal(e.share.textContent, '正在检查公网连接…');
+  assert.match(e.notice.textContent, /最多等待 30 秒/);
+  assert.equal(e.share.disabled, true);
+  e.language.value = 'en'; e.language.onchange();
+  assert.match(e.notice.textContent, /30 seconds/);
+  page.receive({ ...state, connection: { state: 'unavailable' } });
+  page.receive({ type: 'error', operation: 'share', message: '公网入口检查超时，请检查网络或切换网络后重试。' });
+  assert.match(e.notice.textContent, /timed out/);
+  assert.equal(e.share.disabled, false);
+  assert.equal(e['check-connection'].disabled, false);
+  assert.equal(page.copies.length, 0);
+  assert.equal(page.sent.filter(m => m.type === 'share').length, 1);
+  e.language.value = 'zh-CN'; e.language.onchange();
+  e.share.onclick();
+  page.receive({ ...state, networkBusy: true, connection: { state: 'online', stage: 'recheck' } });
+  assert.equal(e.share.textContent, '正在检查公网连接…');
+  page.receive({ ...state, networkBusy: true, connection: { state: 'online' } });
+  assert.equal(e.share.textContent, '正在生成邀请…');
+});
+
 test('public share and history restore bypass the lifetime picker and omit intranet fields', () => {
   const page = browser(), e = page.elements;
   page.receive({ type: 'state', rooms: [], network: network(),
@@ -1579,6 +1607,11 @@ test('connection checks show progress and a result even when reachability remain
   assert.equal(e['check-connection'].disabled, false);
   assert.equal(e.notice.textContent, '检查完成，公网入口仍不可用，请检查网络或重建入口。');
   assert.equal(restore().disabled, false);
+  e['check-connection'].onclick();
+  const message = '公网入口可访问，但访客连接未通过验证。请检查网络是否允许 WebSocket。';
+  page.receive({ ...state, connection: { state: 'unavailable', reason: 'websocket', message } });
+  page.receive({ type: 'connection-result' });
+  assert.equal(e.notice.textContent, message);
   e['check-connection'].onclick();
   page.receive({ ...state, connection: { state: 'online' } });
   page.receive({ type: 'connection-result' });

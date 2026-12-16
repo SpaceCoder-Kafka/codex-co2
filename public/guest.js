@@ -255,7 +255,7 @@ function stopHeartbeat() {
 }
 function checkHeartbeat() {
   if (terminal || socket?.readyState !== WebSocket.OPEN) return;
-  if (Date.now() - lastActivity > 75000) { socket.close(); return; }
+  if (Date.now() - lastActivity > 75000) { detachSocket(); disconnect(); return; }
   send({ type: 'ping' });
 }
 
@@ -1062,6 +1062,7 @@ function handleMessage(message) {
       if (!handshake) return;
       try { session = handshake.accept(message.payload); handshake = null; }
       catch { e2eeFailed(); return; }
+      clearConnectionTimer(); // Waiting for the owner's decision has no connection deadline.
       // The display name reaches the host only inside the sealed channel.
       send({ type: 'identity', name: displayName });
       break;
@@ -1277,14 +1278,20 @@ function connect() {
     disconnect('无法建立连接，请检查网络和邀请链接。');
     return;
   }
-  connectTimer = window.setTimeout(() => {
-    if (socket !== current || current.readyState === WebSocket.OPEN) return;
-    detachSocket();
-    disconnect('连接超时，请检查网络后重新申请连接。');
-  }, 15000);
+  const watchConnection = ms => {
+    clearConnectionTimer();
+    connectTimer = window.setTimeout(() => {
+      if (socket !== current) return;
+      detachSocket();
+      disconnect('连接超时，正在尝试重新连接。已有消息不会自动重发。');
+    }, ms);
+  };
+  watchConnection(15000);
   current.addEventListener('open', () => {
     if (socket !== current) return;
-    clearConnectionTimer();
+    // A tunnel can accept the upgrade and then stop forwarding frames, before
+    // the first pending message has even enabled the heartbeat.
+    watchConnection(30000);
     lastActivity = Date.now();
     endSession();
     send({ type: 'join', roomId, inviteToken, e2ee: true, sessionId: visitorToken });
@@ -1444,7 +1451,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') invitationRecovery?.visible();
   if (document.visibilityState === 'visible' && admitted && !terminal
       && socket?.readyState === WebSocket.OPEN) {
-    if (heartbeatTimer !== null && Date.now() - lastActivity > 75000) socket.close();
+    if (heartbeatTimer !== null && Date.now() - lastActivity > 75000) checkHeartbeat();
     else send({ type: 'snapshot-request' });
   }
 });

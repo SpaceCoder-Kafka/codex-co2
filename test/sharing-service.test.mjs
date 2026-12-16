@@ -22,7 +22,8 @@ async function fixture(t, failures = 0) {
     start: async () => { calls.push('backend'); },
     startOwner: async options => { ownerOptions = options; calls.push('owner'); return owner; },
     startDesktopBridge: async () => ({ launcher: 'synthetic', close: async () => { calls.push('bridge-close'); } }),
-    startRelay: async () => { calls.push('relay'); return { url: 'http://127.0.0.1:1', setAllowedOrigins() {}, close: async () => calls.push('relay-close') }; },
+    startRelay: async () => { calls.push('relay'); return { url: 'http://127.0.0.1:1', registrationUrl: 'http://127.0.0.1:2',
+      guestProbeId: randomUUID(), setAllowedOrigins() {}, close: async () => calls.push('relay-close') }; },
     startTunnel: async () => { counts.tunnel++; if (counts.tunnel <= failures) throw new Error('offline'); return { url: 'https://synthetic.example', close: async () => calls.push('tunnel-close') }; },
     checkHealth: async () => ({ ok: true }),
   });
@@ -86,6 +87,33 @@ test('failed public startup is retryable and does not prevent the local manageme
   await assert.rejects(f.ownerOptions.ensureRelay(), /offline/);
   assert.equal(f.service.status.phase, 'ready');
   assert.equal(await f.ownerOptions.ensureRelay(), 'https://synthetic.example'); assert.equal(f.counts.tunnel, 2);
+});
+
+test('public readiness timeout during retry reports the failed probe, releases the tunnel and permits a fresh check', { timeout: 6000 }, async t => {
+  const f = await fixture(t);
+  f.service.options.publicHealthTimeoutMs = 80;
+  const observations = [];
+  f.service.dependencies.checkHealth = async () => ({ ok: false, reason: 'ENOTFOUND' });
+  await f.service.start();
+  f.service.owner.setConnection = value => observations.push(value);
+  await assert.rejects(f.ownerOptions.ensureRelay(), { code: 'PUBLIC_HEALTH_TIMEOUT', message: /DNS/, reason: 'dns', failures: 1 });
+  assert.deepEqual(observations.slice(0, 2), [
+    { state: 'connecting', stage: 'tunnel' }, { state: 'connecting', stage: 'health', timeoutMs: 80 },
+  ]);
+  assert.equal(f.service.connection.state, 'unavailable');
+  assert.equal(f.service.status.phase, 'ready');
+  assert.equal(f.service.status.public, false);
+  assert.equal(f.calls.filter(call => call === 'tunnel-close').length, 1);
+  const raw = await fs.readFile((await f.service.collectDiagnostics()).path, 'utf8');
+  const events = JSON.parse(raw).events.filter(event => event.event === 'public-tunnel');
+  assert.ok(events.some(event => event.phase === 'checking' && event.reason === 'dns'));
+  assert.ok(events.some(event => event.phase === 'failed' && event.code === 'PUBLIC_HEALTH_TIMEOUT'
+    && event.reason === 'dns' && event.failures === 1 && event.scenario === 'relay'));
+  assert.doesNotMatch(raw, /synthetic\.example|ABORT_ERR/);
+  f.service.dependencies.checkHealth = async () => ({ ok: true });
+  await f.ownerOptions.checkConnection();
+  assert.equal(f.counts.tunnel, 2);
+  assert.equal(f.service.connection.state, 'online');
 });
 
 test('first public startup rejects an exited tunnel despite a late successful health response; explicit rebuild retries', async t => {

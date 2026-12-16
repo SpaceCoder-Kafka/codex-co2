@@ -37,6 +37,14 @@ After the connection recovers, restart any stopped shares to continue. Sent mess
 
 ![Codex bridge plugin page with the Install plugin button in the upper right](../assets/install-bridge-plugin.png)
 
+## Codex is connected but the public invite fails
+
+Co² sets up a public tunnel, then checks both the HTTPS service and the real-time WebSocket connection from the host computer. During this second step, the desktop app retries for up to 30 seconds on macOS or 120 seconds on Windows. Co² creates an invitation only after both checks pass. The visitor’s network must also allow both connections.
+
+If the public address is unreachable, click **Check connection**. When the connection recovers, click **Create invite** again. If it still fails, try another network and click **Co²** in the upper left after the error appears to collect diagnostic logs. **Rebuild connection** invalidates existing invitations. If you are both on the same trusted network, you can also enable **Intranet access only** in Settings.
+
+During a brief outage, Co² keeps checking the same address and the visitor’s page tries to reconnect with the original invitation. Sent messages are never resent automatically. If the tunnel exits, rebuild the connection and share again. For a fixed hostname, use a named tunnel from the command line. Run `node bin/share.mjs host --help` for options. A fixed hostname does not extend the lifetime of an invitation.
+
 ## LAN invitations and visitor admission
 
 When you enable intranet-only sharing, Co² checks the selected private IP address and available hostname. Copy one link. It opens by IP first. If the visitor’s browser confirms within two seconds that the hostname reaches the same service, it switches automatically. Otherwise it stays on the IP address. Use a trusted network because the LAN page loads over HTTP. If neither address works, check the firewall and connectivity between devices. LAN mode never switches to public sharing.

@@ -439,6 +439,21 @@ test('diagnostic status distinguishes total, online and offline room counts with
   }
 });
 
+test('public readiness diagnostics keep only known failure categories and bounded HTTP status codes', async t => {
+  const { store } = await fixture(t);
+  const secret = 'NEVER_EXPORT_PRIVATE_REASON';
+  for (const httpStatus of [502, 99, 600, 200.5, '404', secret]) {
+    store.record({ event: 'public-tunnel', phase: 'checking', reason: 'http', httpStatus, body: secret });
+  }
+  store.record({ event: 'public-tunnel', phase: 'failed', reason: secret, httpStatus: 403 });
+  store.record({ event: 'operation-failure', operation: 'share', code: 'PUBLIC_HEALTH_TIMEOUT' });
+  const raw = await fs.readFile((await store.collect()).path, 'utf8'), { events } = JSON.parse(raw);
+  assert.doesNotMatch(raw, new RegExp(secret));
+  assert.equal(events[0].httpStatus, 502);
+  assert.ok(events.slice(1).every(event => event.httpStatus === undefined));
+  assert.ok(events.every(event => event.scenario === 'relay'));
+});
+
 test('public tunnel exit failures retain their fixed relay code without raw process output', async t => {
   const { store } = await fixture(t);
   const secret = 'NEVER_EXPORT_TUNNEL_EXIT_MESSAGE_OR_STDERR';

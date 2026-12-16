@@ -79,6 +79,10 @@ const makeService = ({ persistentLan = false } = {}) => new SharingService({ mod
   ...(process.env.CO2_DIAGNOSTICS_VERSION ? { diagnosticsAppInfo: { version: process.env.CO2_DIAGNOSTICS_VERSION,
     build: process.env.CO2_DIAGNOSTICS_BUILD, channel: process.env.CO2_DIAGNOSTICS_CHANNEL,
     codexDesktopVersion: process.env.CO2_DIAGNOSTICS_DESKTOP_VERSION, codexCliVersion: process.env.CO2_DIAGNOSTICS_CLI_VERSION } } : {}),
+  // Avoid querying a newly allocated name before it has propagated. Windows
+  // can retain a first negative answer for over a minute.
+  quickTunnelDnsGraceMs: windows ? 4000 : 1000,
+  publicHealthTimeoutMs: windows ? 120000 : 30000,
   cliPath: values.cli, cloudflaredPath: values.cloudflared, lazyPublic: true, appPath, attach: values.attach,
   // Host plugins (co2-host/1) connect on every platform.
   ...(values.attach ? { hostPlugins: true } : {}),
@@ -86,9 +90,6 @@ const makeService = ({ persistentLan = false } = {}) => new SharingService({ mod
   ...(windows ? {
     deferDesktop: true,
     recoverStaleLease: true,
-    // A fresh Quick Tunnel name can briefly return NXDOMAIN. On Windows
-    // the resolver can retain that first negative response for over a minute.
-    quickTunnelDnsGraceMs: 4000,
     // Native navigation belongs to the main manager, outside the helper's kill-on-close job.
     openDesktopUrl: async uri => { service.emit('resource', { kind: 'desktop-link', uri }); },
     openThread: async threadId => {

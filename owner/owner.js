@@ -538,11 +538,18 @@ window.setCo2SuggestedName = name => {
   $('#owner-name').value = trimmed; updateProfileName();
   nameHint = '已使用本机用户名，可修改新共享的消息署名。'; $('#name-hint').textContent = t(nameHint);
 };
+function publicProgress(state) {
+  if (state?.network?.intranetOnly) return;
+  if (state?.connection?.stage === 'recheck') return '正在检查公网连接…';
+  if (state?.connection?.state !== 'connecting') return;
+  if (state.connection.stage === 'health') return '正在检查公网连接…';
+  if (state.connection.stage === 'tunnel') return '正在建立公网入口…';
+}
 const updateShare = () => {
   const selected = threadList().threads.find(thread => thread.id === threadList().selectedId);
   $('#share').disabled = ws.readyState !== WebSocket.OPEN || !selected || selected.available === false || Boolean(pendingShare) || Boolean(pendingInviteLifetime) || networkWorkBusy();
   $('#menu-share').disabled = ws.readyState !== WebSocket.OPEN || selected?.available === false || Boolean(pendingShare) || Boolean(pendingInviteLifetime) || networkWorkBusy();
-  $('#share').textContent = t(pendingShare ? '正在生成邀请…' : '生成邀请 ↗');
+  $('#share').textContent = t(pendingShare ? publicProgress(lastState) ?? '正在生成邀请…' : '生成邀请 ↗');
   $('#invite-lifetime-confirm').disabled = disconnected || ws.readyState !== WebSocket.OPEN || Boolean(pendingShare) || networkWorkBusy() || Boolean(connectionAction) || lastState?.connection?.state === 'connecting';
   renderNetwork();
 };
@@ -773,7 +780,7 @@ function reshareButton(threadId, cls) {
   const connecting = !disconnected && lastState?.connection?.state === 'connecting';
   const resharing = pendingShare?.type === 'reshare';
   const activeReshare = resharing && pendingShare.threadId === threadId;
-  const label = activeReshare ? '正在重新分享…'
+  const label = activeReshare ? publicProgress(lastState) ?? '正在重新分享…'
     : resharing ? '请等待当前分享完成'
     : connectionAction === 'rebuild' ? '入口重建中，稍后可重新分享…'
     : connecting ? '入口建立中，稍后可重新分享…'
@@ -1199,6 +1206,7 @@ ws.onmessage = event => {
     connectionAction = ''; if (lastState) renderRooms(lastState);
     if (m.rebuilt) notice(intranetMode() ? '内网入口已更新，请重新分享并发送新邀请' : '入口已重建，请从分享历史重新分享并发送新邀请');
     else if (['online', 'local'].includes(lastState?.connection?.state)) notice(intranetMode() ? '本机内网入口可用。请用同网设备打开邀请，确认访客可以访问。' : '检查完成，公网入口连接正常');
+    else if (!intranetMode() && lastState?.connection?.reason && lastState.connection.message) notice(lastState.connection.message, 'error');
     else notice(intranetMode() ? '检查完成，内网入口仍不可用，请检查网络或更新入口。' : '检查完成，公网入口仍不可用，请检查网络或重建入口。', 'error');
     return;
   }
@@ -1263,12 +1271,19 @@ ws.onmessage = event => {
   }
   if (previousPluginStatus !== currentPluginStatus()) updateThreadHint();
   const desktopRecovered = lastState?.desktop?.connected === false && m.desktop?.connected === true;
+  const previousProgress = publicProgress(lastState), progress = publicProgress(m);
   if (m.desktop?.connected === false) desktopRefreshRequested = false;
   if (!nativeUpdates && m.appInfo) { appInfo = m.appInfo; renderAbout(); }
   renderRooms(m);
   if (desktopRecovered) {
     notice(m.desktop.state ? 'Codex 已连接；已停止的共享需重新分享，已发送的消息不会重发。' : 'Codex 已连接');
     refreshDesktopCatalog();
+  }
+  if ((pendingShare || connectionAction) && previousProgress !== progress) {
+    if (progress && m.connection.stage === 'health') {
+      notice('正在检查公网入口，最多等待 {seconds} 秒…', 'ready', { seconds: Math.ceil(m.connection.timeoutMs / 1000) });
+    } else if (progress) notice(progress);
+    else if (pendingShare && m.connection?.state === 'online') notice('正在生成邀请…');
   }
 };
 function desktopUploadPolicy(room, showRoomTitle) {

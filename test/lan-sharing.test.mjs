@@ -25,6 +25,7 @@ async function fixture(t, { saved, interfaces = { en0: [privateInterface('192.16
     publishLanBonjour: async () => null,
     startRelay: async value => {
       const relay = { options: value, url: 'http://127.0.0.1:35000', inviteOrigin: value.lanAddress ? `http://${value.lanAddress}:35001` : 'http://127.0.0.1:35000',
+        ...(value.tunnelGuestsOnly ? { registrationUrl: 'http://127.0.0.1:35002', guestProbeId: 'synthetic-probe' } : {}),
         setLanHostname: (name, entry) => {
           relay.guestOrigin = name ? `http://${name}:35001` : relay.inviteOrigin;
           relay.entryOrigin = entry ? `http://${entry}:35001` : null;
