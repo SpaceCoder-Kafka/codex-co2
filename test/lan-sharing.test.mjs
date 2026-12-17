@@ -105,16 +105,19 @@ test('missing or changed LAN addresses keep management available and fail closed
   }
 });
 
-test('enabling LAN closes the old public transport, selects a current address and persists privately', async t => {
+test('saving a LAN address leaves the public transport online and persists privately', async t => {
   const f = await fixture(t); await f.service.start(); await f.ownerOptions.ensureRelay();
   assert.equal(f.counts.tunnel, 1);
   await f.ownerOptions.setNetwork({ intranetOnly: true, lanAddress: null });
-  assert.equal(f.relays[0].closed, true); assert.ok(f.calls.includes('tunnel-close'));
-  assert.equal(f.service.monitor, null); assert.equal(f.service.tunnel, null);
+  assert.ok(!f.relays[0].closed); assert.ok(!f.calls.includes('tunnel-close'));
+  assert.ok(f.service.monitor); assert.ok(f.service.tunnel);
+  assert.equal(f.service.publicEndpoint.connection.state, 'online');
+  assert.equal(await f.ownerOptions.ensureRelay(false), 'https://synthetic.example');
   assert.equal(f.service.getNetwork().lanAddress, '192.168.40.2');
   const file = path.join(f.runtimeDir, 'lan-sharing.json');
   assert.equal(f.relays.length, 2, 'saving the setting starts verification before any share');
-  assert.equal(f.service.connection.state, 'local');
+  assert.equal(f.service.lan.connection.state, 'local');
+  assert.equal(f.service.getNetwork().intranetOnly, false, 'checking a LAN address does not select a different default');
   assert.deepEqual(JSON.parse(await fs.readFile(file, 'utf8')), { version: 2, intranetOnly: true, lanAddress: '192.168.40.2', lanPort: 35001 });
   assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
   assert.equal((await fs.stat(f.runtimeDir)).mode & 0o777, 0o700);
@@ -122,28 +125,33 @@ test('enabling LAN closes the old public transport, selects a current address an
   assert.equal(f.counts.tunnel, 1); assert.equal(f.relays[1].options.lanAddress, '192.168.40.2');
   await f.service.close();
   const restarted = new SharingService(f.service.options, f.service.dependencies); f.services.push(restarted);
-  await restarted.start(); await restarted.ensureRelay();
-  assert.equal(restarted.getNetwork().intranetOnly, true); assert.equal(f.counts.tunnel, 1);
+  await restarted.start(); await restarted.ensureRelay(true);
+  assert.equal(restarted.getNetwork().intranetOnly, false); assert.equal(f.counts.tunnel, 1);
 });
 
-test('unusable or ambiguous selection records restrictive intent but never reports a successful switch', async t => {
+test('unusable or ambiguous LAN selection never falls back to the running public tunnel', async t => {
   for (const interfaces of [{}, { en0: [privateInterface('192.168.40.2')], utun0: [privateInterface('10.20.0.2')] }]) {
-    const f = await fixture(t, { interfaces }); await f.service.start(); await f.service.ensureRelay();
+    const f = await fixture(t, { interfaces }); await f.service.start(); await f.service.ensureRelay(false);
     await assert.rejects(f.service.setNetwork({ intranetOnly: true, lanAddress: null }), /未找到|多个/);
-    assert.equal(f.service.getNetwork().intranetOnly, true); assert.equal(f.service.connection.state, 'unavailable');
-    assert.equal(f.service.tunnel, null); assert.equal(f.relays[0].closed, true);
-    assert.equal((await openLanSettings(path.join(f.runtimeDir, 'lan-sharing.json'))).get().intranetOnly, true);
-    await assert.rejects(f.service.ensureRelay(), /未找到|多个/);
+    await assert.rejects(f.ownerOptions.ensureRelay(true), /未找到|多个/);
+    assert.equal(f.service.lan.connection.state, 'unavailable');
+    assert.equal(f.service.publicEndpoint.connection.state, 'online');
+    assert.ok(!f.relays[0].closed); assert.equal(f.relays.length, 1);
     assert.equal(f.counts.tunnel, 1);
+    assert.equal(f.service.getNetwork().lanAddress, null);
   }
 });
 
-test('resource-close failure still closes relay and leaves restart in persisted LAN mode', async t => {
+test('even a public shutdown failure closes both relays and preserves the LAN selection', async t => {
   const f = await fixture(t, { dependencies: { startTunnel: async () => ({ url: 'https://synthetic.example', close: async () => { throw new Error('Synthetic close failure'); } }) } });
-  await f.service.start(); await f.service.ensureRelay();
-  await assert.rejects(f.service.setNetwork({ intranetOnly: true, lanAddress: '192.168.40.2' }), /close failure/);
-  assert.equal(f.relays[0].closed, true); assert.equal(f.service.getNetwork().intranetOnly, true);
-  assert.equal((await openLanSettings(path.join(f.runtimeDir, 'lan-sharing.json'))).get().intranetOnly, true);
+  await f.service.start(); await f.service.ensureRelay(false);
+  await f.service.setNetwork({ intranetOnly: true, lanAddress: '192.168.40.2' });
+  assert.equal(f.service.lan.connection.state, 'local');
+  await assert.rejects(f.service.close(), /close failure/);
+  f.services.length = 0;
+  assert.equal(f.relays.length, 2);
+  assert.ok(f.relays.every(relay => relay.closed));
+  assert.equal((await openLanSettings(path.join(f.runtimeDir, 'lan-sharing.json'))).get().lanAddress, '192.168.40.2');
 });
 
 test('LAN disappearance revokes authorization and closes listeners without changing mode or falling back', async t => {
@@ -152,18 +160,21 @@ test('LAN disappearance revokes authorization and closes listeners without chang
   f.interfaces.en0 = [];
   await assert.rejects(f.ownerOptions.checkConnection(), /未找到/);
   assert.ok(f.calls.includes('revoke')); assert.equal(f.relays[0].closed, true);
-  assert.equal(f.service.relay, null); assert.equal(f.service.lanTimer, null);
+  assert.equal(f.service.relay, null); assert.equal(f.service.lan.lanTimer, null);
   assert.equal(f.service.getNetwork().intranetOnly, true); assert.equal(f.service.connection.state, 'unavailable');
   await assert.rejects(f.service.ensureRelay(), /未找到/); assert.equal(f.counts.tunnel, 0);
 });
 
-test('LAN rebuilding stays private and disabling it needs an explicit saved switch before public access', async t => {
+test('LAN rebuild is scoped, and a later public share leaves the LAN relay intact', async t => {
   const f = await fixture(t, { saved: { intranetOnly: true, lanAddress: '192.168.40.2' } });
   await f.service.start(); await f.service.ensureRelay(); await f.ownerOptions.rebuildRelay();
   assert.equal(f.relays.length, 2); assert.equal(f.relays[0].closed, true); assert.equal(f.counts.tunnel, 0);
-  await f.ownerOptions.setNetwork({ intranetOnly: false, lanAddress: null });
-  assert.equal(f.relays[1].closed, true); assert.equal(f.counts.tunnel, 0);
-  await f.service.ensureRelay(); assert.equal(f.counts.tunnel, 1);
+  await assert.rejects(f.ownerOptions.setNetwork({ intranetOnly: false, lanAddress: null }), /请选择/);
+  assert.equal(f.counts.tunnel, 0);
+  await f.service.ensureRelay(false); assert.equal(f.counts.tunnel, 1);
+  assert.ok(!f.relays[1].closed);
+  assert.equal(f.service.lan.connection.state, 'local');
+  assert.notEqual(f.relays[1].options.recovery, f.relays[2].options.recovery);
 });
 
 test('explicit public deployment configuration cannot be silently replaced by the manager', async t => {

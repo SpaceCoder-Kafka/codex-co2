@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import http from 'node:http';
 import { EventEmitter, once } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -10,7 +9,7 @@ import { PassThrough } from 'node:stream';
 import WebSocket from 'ws';
 import { SharingService } from '../lib/sharing-service.mjs';
 import { BackgroundService, connectBackground } from '../lib/background-service.mjs';
-import { startRelay } from '../lib/relay.mjs';
+import { checkLoopbackLan, startLoopbackLanRelay } from './helpers/lan-loopback.mjs';
 import { secret } from '../lib/host.mjs';
 import { lanEntryHostname } from '../lib/lan-network.mjs';
 import { openLanSettings } from '../lib/lan-settings.mjs';
@@ -56,14 +55,7 @@ async function fixture(t, { hostname = null, resolveVisitorHostname = async () =
       assert.equal(direct, true);
       const target = new URL(origin);
       if (!healthy) return Promise.resolve({ ok: false });
-      return new Promise((resolve, reject) => {
-        http.get({ host: '127.0.0.1', port: target.port, path: '/health', headers: { Host: target.host }, agent: false, signal }, response => {
-          let body = '';
-          response.on('data', chunk => { body += chunk; });
-          response.on('end', () => resolve({ ok: response.statusCode === 200 && body === '{"ok":true}' }));
-          response.on('error', reject);
-        }).on('error', reject);
-      });
+      return checkLoopbackLan(target, signal);
     },
     attachDesktop: async () => {
       calls.push('attach'); if (!desktop) throw new Error('Synthetic Desktop is not running');
@@ -82,20 +74,7 @@ async function fixture(t, { hostname = null, resolveVisitorHostname = async () =
     },
     startRelay: async options => {
       if (occupied) throw Object.assign(new Error('Synthetic port occupied'), { code: 'EADDRINUSE' });
-      let servers = 0;
-      // Real HTTP/WS transports on loopback; only the test fixture supplies
-      // synthetic local/peer addresses. This is not cross-device acceptance.
-      return startRelay({ ...options, createHttpServer(handler) {
-        const server = http.createServer(handler);
-        if (servers++ === 1) {
-          const listen = server.listen;
-          server.listen = function(port, host, callback) { assert.equal(host, options.lanAddress); return listen.call(this, port, '127.0.0.1', callback); };
-          for (const event of ['request', 'upgrade']) server.prependListener(event, req => Object.defineProperties(req.socket, {
-            localAddress: { configurable: true, value: options.lanAddress }, remoteAddress: { configurable: true, value: '192.168.44.12' },
-          }));
-        }
-        return server;
-      } });
+      return startLoopbackLanRelay(options);
     },
   };
   const create = (options = {}) => {
@@ -128,7 +107,7 @@ async function fixture(t, { hostname = null, resolveVisitorHostname = async () =
 async function share(f, service, inviteLifetime = 'permanent') {
   await service.setNetwork({ intranetOnly: true, lanAddress: address });
   const local = await f.manager(service);
-  local.send({ type: 'share', threadId: 'synthetic-thread', ownerName: 'Synthetic owner', inviteLifetime });
+  local.send({ type: 'share', threadId: 'synthetic-thread', intranetOnly: true, ownerName: 'Synthetic owner', inviteLifetime });
   const response = await until(() => local.messages.find(message => message.type === 'share-result'));
   return { local, room: service.owner.rooms.get(response.roomId) };
 }
@@ -595,4 +574,19 @@ test('address migration resumes when interrupted before or after the checkpoint 
   const resumed = await until(() => [...third.owner.rooms.values()].find(candidate => candidate.historyStarted && !candidate.closed));
   assert.equal(resumed.view().inviteUrl, moved.view().inviteUrl);
   assert.equal((await openLanSettings(file)).previousAddress(), null);
+});
+
+test('restoring a LAN invitation after a public share keeps the original link and does not start the public endpoint', async t => {
+  const f = await fixture(t), first = await f.start(), { room } = await share(f, first);
+  const original = room.view().inviteUrl;
+  first.history.remember({ threadId: room.threadId, intranetOnly: false, title: 'Synthetic', ownerName: 'Owner',
+    requireApproval: false, lastSharedAt: Date.now() }, { explicit: true });
+  await first.close();
+  const second = await f.start();
+  const restored = await until(() => [...second.owner.rooms.values()].find(entry => entry.state === 'online'));
+  assert.equal(restored.view().inviteUrl, original);
+  assert.equal(second.getNetwork().intranetOnly, false);
+  assert.equal(second.publicEndpoint.connection.state, 'not-started');
+  assert.equal(second.lan.connection.state, 'local');
+  assert.equal(second.history.list().filter(entry => entry.threadId === room.threadId).length, 2);
 });

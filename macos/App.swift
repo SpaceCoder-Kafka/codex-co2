@@ -153,7 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     var requestedNotifications = false
     var pendingAttentionID: String?
     let attentionTitles = ["guest": "访客申请加入", "invite-recovery": "邀请恢复申请", "proposal": "协作消息待审批", "tool": "工具等待审批",
-                           "unknown": "消息提交结果待核实", "offline": "共享连接中断", "connection": "公网入口不可用", "share-stopped": "共享已异常结束或到期"]
+                           "unknown": "消息提交结果待核实", "offline": "共享连接中断", "connection": "公网入口不可用", "lan-connection": "内网入口不可用", "share-stopped": "共享已异常结束或到期"]
     var language = UserDefaults.standard.string(forKey: "interfaceLanguage").flatMap { ["zh-CN", "zh-TW", "en"].contains($0) ? $0 : nil } ?? "zh-CN"
     var statusSource = "正在启动本地管理…"
     var statusTitleSource = "Co²"
@@ -777,6 +777,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             else if network == "unavailable" { setStatus("公网入口无法访问，请检查连接") }
             else if network == "recovering" { setStatus("公网连接波动，正在恢复原链接") }
             else if network == "stopped" { setStatus("隧道已退出，请重建入口后重新分享") }
+            else if (object["lanConnection"] as? [String: Any])?["state"] as? String == "unavailable" { setStatus("内网入口不可用") }
             else { setStatus("本地管理就绪 · \(rooms) 条共享") }
         }
         if type == "error" { message(object["message"] as? String ?? "操作失败，请重试。") }

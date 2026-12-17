@@ -17,6 +17,8 @@
     <symbol id="icon-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
     <symbol id="icon-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
     <symbol id="icon-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></symbol>
+    <symbol id="icon-public" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></symbol>
+    <symbol id="icon-lan" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="5" rx="1"/><rect x="2" y="16" width="7" height="5" rx="1"/><rect x="15" y="16" width="7" height="5" rx="1"/><path d="M12 8v4m-7 4v-4h14v4"/></symbol>
     <symbol id="icon-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10v.1"/></symbol>
     <symbol id="icon-refresh" viewBox="0 0 24 24"><path d="M20 8a8 8 0 0 0-14-2L3 9m0-6v6h6m-5 7a8 8 0 0 0 14 2l3-3m0 6v-6h-6"/></symbol>
     <symbol id="icon-external" viewBox="0 0 24 24"><path d="M14 3h7v7m0-7L10 14m1-9H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/></symbol>
@@ -58,7 +60,10 @@
         <div id="attention-list" class="attention-list" hidden></div>
       </section>
       <section id="public-connection" class="public-connection" role="status" hidden>
-        <p id="public-status"></p><div class="row"><button id="check-connection" data-i18n="检查连接">检查连接</button><button id="rebuild-relay" class="danger" data-i18n="重建入口…">重建入口…</button></div>
+        <p id="public-status"></p><div class="row"><button id="check-connection"></button><button id="rebuild-relay" class="danger"></button></div>
+      </section>
+      <section id="lan-connection" class="public-connection" role="status" hidden>
+        <p id="lan-status"></p><div class="row"><button id="check-lan"></button><button id="rebuild-lan" class="danger"></button></div>
       </section>
       <div class="desktop-panel">
         <div id="desktop-connection" class="desktop-connection" hidden>
@@ -70,7 +75,7 @@
           <div id="usage-tips-list" class="usage-tips-list" aria-live="off">
             <p id="usage-tip-approval" data-i18n="担心访客误发指令触发 Agent 操作？开启消息审批后，访客的新消息须经你确认，才会交给 Agent。">担心访客误发指令触发 Agent 操作？开启消息审批后，访客的新消息须经你确认，才会交给 Agent。</p>
             <p id="usage-tip-uploads" data-i18n="想限制访客上传文件？在「消息与审批」中关闭该会话的附件权限，访客就只能发送文字。">想限制访客上传文件？在「消息与审批」中关闭该会话的附件权限，访客就只能发送文字。</p>
-            <p id="usage-tip-network" data-i18n="邀请只发给内网同事？开启「仅内网可访问」后，访客需要能访问你选定的内网地址。">邀请只发给内网同事？开启「仅内网可访问」后，访客需要能访问你选定的内网地址。</p>
+            <p id="usage-tip-network" data-i18n="同一会话可以有公网和内网两条邀请。在「共享会话」中添加另一条，原链接仍然有效。">同一会话可以有公网和内网两条邀请。在「共享会话」中添加另一条，原链接仍然有效。</p>
             <p id="usage-tip-background" data-i18n="想退出 Co² 管理界面后继续共享？开启「后台运行」，共享服务会在后台继续运行。">想退出 Co² 管理界面后继续共享？开启「后台运行」，共享服务会在后台继续运行。</p>
             <p id="usage-tip-notification" data-i18n="想在切到其他应用时也能收到加入申请和消息审批提醒？可在「协作通知」中启用 macOS 系统通知。">想在切到其他应用时也能收到加入申请和消息审批提醒？可在「协作通知」中启用 macOS 系统通知。</p>
             <p id="usage-tip-share-limit" data-i18n="想限制同时对外共享的会话数量？在「共享数量」中设置同时共享上限。">想限制同时对外共享的会话数量？在「共享数量」中设置同时共享上限。</p>
@@ -106,8 +111,15 @@
               <span class="eyebrow"><span data-i18n="开始协作">开始协作</span></span><div class="selection-icon"><svg><use href="#icon-sessions"/></svg></div>
               <h2 id="selected-title"><span data-i18n="选择一条会话">选择一条会话</span></h2><p id="selected-project" class="selected-project"><span data-i18n="从左侧选择你想一起推进的工作。">从左侧选择你想一起推进的工作。</span></p>
               <div class="selection-meta"><span><span data-i18n="分享者">分享者</span></span><button id="edit-profile" class="text-button"><span id="profile-name"><span data-i18n="前往设置填写名称">前往设置填写名称</span></span><span aria-hidden="true">↗</span></button></div>
-              <button id="share" class="primary share-button" disabled><span data-i18n="生成邀请 ↗">生成邀请 ↗</span></button>
-              <p class="scope-note"><svg><use href="#icon-lock"/></svg><span data-i18n="访客仅能访问这一条会话">访客仅能访问这一条会话</span></p>
+              <fieldset id="share-scope" class="share-scope" hidden>
+                <legend data-i18n="访问范围">访问范围</legend>
+                <div class="scope-options">
+                  <label><input type="radio" id="scope-public" name="share-scope" value="public"><svg aria-hidden="true"><use href="#icon-public"/></svg><span id="scope-public-label"></span></label>
+                  <label><input type="radio" id="scope-lan" name="share-scope" value="lan"><svg aria-hidden="true"><use href="#icon-lan"/></svg><span data-i18n="仅限内网">仅限内网</span></label>
+                </div>
+              </fieldset>
+              <button id="share" class="primary share-button" disabled>生成邀请 ↗</button>
+              <p class="scope-note"><svg><use href="#icon-lock"/></svg><span id="scope-note"></span></p>
             </section>
           </aside>
         </div>
@@ -131,11 +143,18 @@
             <p id="background-note" class="settings-note" data-i18n="重新打开 Co² 后，仍有效的内网共享会自动出现在「共享会话」中。已获准的访客可从原浏览器打开旧链接继续协作。">重新打开 Co² 后，仍有效的内网共享会自动出现在「共享会话」中。已获准的访客可从原浏览器打开旧链接继续协作。</p>
           </section>
           <section id="network-setting" class="settings-card">
-            <div class="settings-heading"><h2 data-i18n="访问范围">访问范围</h2><p id="network-current" role="status" aria-live="polite"></p></div>
-            <div class="settings-row"><div><label for="intranet-only" data-i18n="仅内网可访问">仅内网可访问</label><p id="network-hint" class="muted"></p></div><input id="intranet-only" class="switch" type="checkbox" role="switch" aria-describedby="network-hint network-note" disabled></div>
+            <div class="settings-heading"><h2 data-i18n="共享网络">共享网络</h2><p id="network-current"></p></div>
+            <div id="public-settings" class="settings-row endpoint-settings" hidden>
+              <div><h3 data-i18n="公网入口">公网入口</h3><p id="public-health" class="muted" role="status"></p></div>
+              <div class="row"><button id="settings-check-public"></button><button id="settings-rebuild-public" class="danger"></button></div>
+            </div>
+            <div id="lan-settings" class="settings-row endpoint-settings" hidden>
+              <div><h3 data-i18n="内网入口">内网入口</h3><p id="lan-health" class="muted" role="status"></p></div>
+              <div class="row"><button id="settings-check-lan"></button><button id="settings-rebuild-lan" class="danger"></button></div>
+            </div>
             <div id="lan-address-row" class="settings-row network-address" hidden><div><label for="lan-address" data-i18n="内网地址">内网地址</label><p id="lan-address-hint" class="muted" data-i18n="同事通过 Wi-Fi 或有线网络访问时，选择电脑在该网络上的地址。只有共享地址发生变化时才需要换址。使用 VPN 或虚拟网卡时，访客也须能访问该网络。">同事通过 Wi-Fi 或有线网络访问时，选择电脑在该网络上的地址。只有共享地址发生变化时才需要换址。使用 VPN 或虚拟网卡时，访客也须能访问该网络。</p></div><select id="lan-address" aria-label="内网地址" data-i18n-aria-label="内网地址" aria-describedby="lan-address-hint" disabled></select></div>
             <p id="network-note" class="settings-note"></p>
-            <div class="network-actions"><button id="save-network" data-i18n="保存访问范围" disabled>保存访问范围</button><p id="network-status" class="muted" role="status" aria-live="polite"></p></div>
+            <div id="network-actions" class="network-actions"><button id="save-network" disabled>保存内网地址</button><p id="network-status" class="muted" role="status" aria-live="polite"></p></div>
           </section>
           <section id="share-limit-setting" class="settings-card"><div class="settings-heading"><h2 data-i18n="共享数量">共享数量</h2><p data-i18n="默认最多同时共享 10 条会话，可自定义或选择无限制。">默认最多同时共享 10 条会话，可自定义或选择无限制。</p></div><div class="settings-row"><div><label for="share-limit-mode" data-i18n="同时共享上限">同时共享上限</label><p id="share-limit-hint" class="muted" data-i18n="保存后立即生效并保留；调低上限不会停止已有共享。">保存后立即生效并保留；调低上限不会停止已有共享。</p></div><div class="share-limit-controls"><select id="share-limit-mode" aria-label="共享上限模式" data-i18n-aria-label="共享上限模式" aria-describedby="share-limit-hint"><option value="limited" data-i18n="自定义数量">自定义数量</option><option value="unlimited" data-i18n="无限制">无限制</option></select><input id="share-limit" type="number" min="1" step="1" value="10" required aria-label="共享会话数量" data-i18n-aria-label="共享会话数量" aria-describedby="share-limit-hint"><button id="save-share-limit" data-i18n="保存">保存</button></div></div><p id="share-limit-status" class="muted" role="status" aria-live="polite"></p></section>
           <section class="settings-card"><div class="settings-heading"><h2 data-i18n="协作通知">协作通知</h2><p data-i18n="访客申请、消息审批与协作异常会及时提醒；点击可查看对应事项。">访客申请、消息审批与协作异常会及时提醒；点击可查看对应事项。</p></div><div class="settings-row"><p class="muted" data-i18n="应用内提醒始终可用。系统通知需要 macOS 授权，通知中不包含消息正文。">应用内提醒始终可用。系统通知需要 macOS 授权，通知中不包含消息正文。</p><button id="notification-settings" data-i18n="启用系统通知…" hidden>启用系统通知…</button></div></section>
@@ -187,7 +206,10 @@
       </div>
     </main>
   </div>
-  <div id="thread-menu" class="thread-menu" role="menu" aria-label="会话操作" data-i18n-aria-label="会话操作" hidden><button id="menu-share" role="menuitem"><span data-i18n="分享会话">分享会话</span></button></div>
+  <div id="thread-menu" class="thread-menu" role="menu" aria-label="会话操作" data-i18n-aria-label="会话操作" hidden>
+    <button id="menu-share" role="menuitem"><svg aria-hidden="true"><use href="#icon-public"/></svg><span id="menu-share-label"></span></button>
+    <button id="menu-share-lan" role="menuitem" hidden><svg aria-hidden="true"><use href="#icon-lan"/></svg><span id="menu-share-lan-label"></span></button>
+  </div>
   <dialog id="diagnostics-dialog" class="diagnostics-dialog" aria-labelledby="diagnostics-title" aria-describedby="diagnostics-description">
     <h2 id="diagnostics-title" data-i18n="诊断日志">诊断日志</h2>
     <p id="diagnostics-description" class="muted" data-i18n="收集版本、连接状态和错误记录，不包含会话正文、凭据或邀请链接。">收集版本、连接状态和错误记录，不包含会话正文、凭据或邀请链接。</p>
@@ -197,8 +219,14 @@
     <div class="diagnostics-actions"><button id="diagnostics-retry" data-i18n="重新收集">重新收集</button><button id="diagnostics-issue" data-i18n="反馈问题">反馈问题</button><button id="diagnostics-close" class="primary" data-i18n="关闭">关闭</button></div>
   </dialog>
   <dialog id="invite-lifetime-dialog" class="invite-lifetime-dialog" aria-labelledby="invite-lifetime-title" aria-describedby="invite-lifetime-description">
-    <h2 id="invite-lifetime-title" data-i18n="内网邀请有效期">内网邀请有效期</h2>
-    <p id="invite-lifetime-description" class="muted" data-i18n="为本次内网共享选择有效期。">为本次内网共享选择有效期。</p>
+    <h2 id="invite-lifetime-title" data-i18n="生成内网邀请">生成内网邀请</h2>
+    <p id="invite-lifetime-description" class="muted"></p>
+    <div id="invite-address-row" hidden>
+      <label for="invite-address" data-i18n="内网地址">内网地址</label>
+      <select id="invite-address" aria-describedby="invite-address-note"></select>
+      <p id="invite-address-note" class="muted" data-i18n="选择同事能访问的地址。以后可在设置中更改。">选择同事能访问的地址。以后可在设置中更改。</p>
+    </div>
+    <p class="muted lan-warning" data-i18n="会话内容已端到端加密。内网页面通过 HTTP 加载，请仅在可信网络使用。">会话内容已端到端加密。内网页面通过 HTTP 加载，请仅在可信网络使用。</p>
     <fieldset id="invite-lifetime" class="invite-lifetime-choices" aria-describedby="invite-lifetime-hint">
       <legend data-i18n="邀请有效期">邀请有效期</legend>
       <label class="invite-lifetime-choice" for="invite-lifetime-1h"><input id="invite-lifetime-1h" type="radio" name="invite-lifetime" value="1h" checked><span id="invite-lifetime-label-1h" data-i18n="1 小时">1 小时</span></label>
@@ -210,7 +238,7 @@
       </div>
     </fieldset>
     <p id="invite-lifetime-hint" class="muted" aria-live="polite"></p>
-    <div class="invite-lifetime-actions"><button id="invite-lifetime-cancel" data-i18n="取消">取消</button><button id="invite-lifetime-confirm" class="primary" data-i18n="生成邀请">生成邀请</button></div>
+    <div class="invite-lifetime-actions"><button id="invite-lifetime-cancel" data-i18n="取消">取消</button><button id="invite-lifetime-confirm" class="primary" data-i18n="生成内网邀请">生成内网邀请</button></div>
   </dialog>
 </body>
 </html>

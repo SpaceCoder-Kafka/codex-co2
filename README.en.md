@@ -29,7 +29,7 @@ brew tap SpaceCoder-Kafka/tap && brew install --cask SpaceCoder-Kafka/tap/codex-
 ```
 
 1. Open Co², connect Codex when prompted (the first time installs the bridge plugin), and pick a conversation.
-2. Generate an invitation and send it privately.
+2. Choose **Public** or **LAN only** and send the invitation privately. Both links can be active for the same conversation.
 3. By default, you approve your teammate’s request to join. They use a browser with no install and no Codex login.
 
 Prefer a DMG or Windows build? Download from [Releases](https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.7.0) (macOS packages are unnotarized and Windows builds unsigned, so confirm on first launch). See the [guide](docs/guide.en.md) for connection, attachment and other details.

@@ -109,7 +109,7 @@ const command = async (service, type) => {
       return { fileName, eventCount };
     }
     if (type === 'check-network') {
-      if (service.getNetwork().intranetOnly) await service.checkConnection(); else await service.monitor?.check();
+      await service.checkActiveConnections();
       return { ok: true };
     }
     if (type === 'revoke-all') { service.revokeAll(); return { ok: true }; }

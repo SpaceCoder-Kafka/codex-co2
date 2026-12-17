@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { EventEmitter, once } from 'node:events';
+import { EventEmitter, on, once } from 'node:events';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
@@ -11,6 +12,9 @@ import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 import { SharingService } from '../lib/sharing-service.mjs';
 import { secret } from '../lib/host.mjs';
+import { e2ee } from '../lib/e2ee.mjs';
+import { startRelay } from '../lib/relay.mjs';
+import { checkLoopbackLan, startLoopbackLanRelay } from './helpers/lan-loopback.mjs';
 import { checkHealth } from '../lib/network.mjs';
 import { sealedGuest } from './helpers/e2ee-peers.mjs';
 
@@ -25,7 +29,7 @@ async function until(predicate) {
 
 // A disposable TLS terminator forwards only to the real guest listener on
 // loopback. Trust the test certificate in this test worker, never in the OS.
-async function fixture(t) {
+async function fixture(t, { lan = false } = {}) {
   const root = await fs.mkdtemp('/tmp/co2-public-');
   let service;
   t.after(async () => {
@@ -75,20 +79,44 @@ async function fixture(t) {
       return { url: origin, child: network.child, close: async () => interrupt() };
     },
     lanInterfaces: () => [],
+    ...(lan && {
+      lanInterfaces: () => network.address ? [{ name: 'synthetic', address: network.address }] : [],
+      selectLanAddress: address => {
+        if (!network.address || (address && address !== network.address)) throw new Error('Synthetic interface unavailable');
+        return network.address;
+      },
+      publishLanBonjour: async () => null,
+      startRelay: options => options.lanAddress ? startLoopbackLanRelay(options) : startRelay(options),
+      checkHealth: (url, options) => options.direct ? checkLoopbackLan(new URL(url), options.signal) : checkHealth(url, options),
+    }),
     attachDesktop: async () => ({
       listThreads: async () => [], selectThread: async () => {}, close() {},
       rpcFactory: async () => {
-        const rpc = new EventEmitter();
-        rpc.close = () => {};
+        const rpc = new EventEmitter(), turns = [];
+        network.sessions = (network.sessions ?? 0) + 1;
+        if (network.switchable) {
+          rpc.canConfigureLocalUploads = () => true;
+          rpc.canUploadAttachments = () => network.uploads === true;
+          rpc.setLocalUploadPermission = value => { network.uploads = value; };
+        }
+        rpc.close = () => { network.closes = (network.closes ?? 0) + 1; };
         rpc.request = async (method, params) => {
           calls.push(method);
+          if (method === 'turn/start') {
+            const item = { id: randomUUID(), type: 'userMessage', content: [{ type: 'text', text: params.input[0].text }] };
+            const turn = { id: randomUUID(), status: 'completed', items: [item] };
+            turns.push(turn);
+            rpc.emit('notification', { method: 'item/started', params: { threadId: params.threadId, turnId: turn.id, item } });
+            return { turn: { id: turn.id, clientUserMessageId: item.id } };
+          }
           assert.ok(['thread/read', 'thread/resume'].includes(method));
-          return { thread: { id: params.threadId, name: 'Synthetic public room', status: { type: 'idle' }, turns: [] } };
+          return { thread: { id: params.threadId, name: 'Synthetic public room', status: { type: 'idle' }, turns: structuredClone(turns) } };
         };
         return rpc;
       },
     }),
   });
+  if (lan) network.address = '192.168.44.11';
   await service.start();
   const owner = service.owner;
   const manager = new WebSocket(owner.baseUrl.replace('http:', 'ws:') + '/owner', { origin: owner.baseUrl });
@@ -100,7 +128,7 @@ async function fixture(t) {
   const send = message => manager.send(JSON.stringify(message));
   send({ type: 'auth', token: new URLSearchParams(new URL(owner.url).hash.slice(1)).get('owner') });
   await until(() => received.some(m => m.type === 'state'));
-  return { service, origin, network, calls, interrupt, routes, send, received };
+  return { service, origin, network, calls, interrupt, routes, manager, send, received };
 }
 
 test('public shares keep registration local and recover the same sealed room after a tunnel disruption', { timeout: 30000 }, async t => {
@@ -173,4 +201,270 @@ test('public shares keep registration local and recover the same sealed room aft
   assert.equal(room.closed, true);
   assert.equal((await checkHealth(origin, { guestProbeId: oldId })).ok, false);
   assert.equal(network.starts, 1);
+});
+
+async function mixedFixture(t) {
+  const fixtureData = await fixture(t, { lan: true });
+  const { service, network, manager, send, received } = fixtureData;
+  const state = () => received.findLast(m => m.type === 'state');
+  const action = async (request, result) => {
+    // Startup includes durable LAN checkpoint writes and a TLS health check.
+    // Listen for the actual outcome under the test's deadline.
+    const responses = on(manager, 'message', { close: ['close'] });
+    send(request);
+    for await (const [bytes] of responses) {
+      const response = JSON.parse(bytes);
+      if (response.type === 'state') continue;
+      assert.equal(response.type, result, response.message);
+      return response;
+    }
+    assert.fail('Manager disconnected during ' + request.type);
+  };
+  const share = async (threadId, intranetOnly, type = 'share') => {
+    const result = await action({ type, threadId, intranetOnly,
+      ...(intranetOnly && { inviteLifetime: '7d', lanAddress: network.address }) }, 'share-result');
+    return service.owner.rooms.get(result.roomId);
+  };
+  const peer = async (room, via, path = '/guest', sessionId = secret(), recoveryMessage = { type: 'status' }) => {
+    const origin = via.inviteOrigin, url = new URL(path, origin);
+    url.protocol = via.intranetOnly ? 'ws:' : 'wss:';
+    if (via.intranetOnly) url.hostname = '127.0.0.1';
+    const ws = new WebSocket(url, { origin, headers: { Host: new URL(origin).host } });
+    if (path === '/guest') sealedGuest(ws, { key: room.e2eeKey });
+    const messages = [];
+    ws.on('message', bytes => messages.push(JSON.parse(bytes)));
+    ws.on('error', () => {});
+    t.after(() => ws.terminate());
+    await once(ws, 'open');
+    ws.send(JSON.stringify({ roomId: room.roomId, inviteToken: room.inviteToken,
+      ...(path === '/guest' ? { type: 'join', name: via.intranetOnly ? 'LAN guest' : 'Public guest', sessionId } : recoveryMessage) }));
+    return { ws, messages };
+  };
+  const admit = async room => {
+    const guest = await peer(room, room);
+    const guestId = await until(() => [...room.guests.keys()][0]);
+    send({ type: 'admit', roomId: room.roomId, guestId });
+    await until(() => guest.messages.some(m => m.payload?.type === 'snapshot'));
+    return guest.ws;
+  };
+  return { ...fixtureData, state, action, share, peer, admit };
+}
+
+test('public and LAN shares coexist, reject each other’s invitations and survive independent repairs', { timeout: 30000 }, async t => {
+  const { service, network, state, action, share, peer, admit } = await mixedFixture(t);
+  const a = await share('public-a', false), original = a.view().inviteUrl;
+  const firstGuest = await admit(a);
+  await service.setBackgroundEnabled(true);
+  const b = await share('lan-b', true), privateLink = b.view().inviteUrl;
+  const secondGuest = await admit(b);
+  const c = await share('public-c', false);
+  await action({ type: 'share', threadId: b.threadId }, 'error');
+  assert.equal(state().rooms.filter(room => room.threadId === b.threadId).length, 1, 'an old manager cannot add public access implicitly');
+  assert.equal(network.starts, 1);
+  assert.equal(a.inviteOrigin, c.inviteOrigin);
+  assert.notEqual(a.relayUrl, b.relayUrl);
+  assert.equal(a.recovery, service.publicEndpoint.recovery);
+  assert.equal(b.recovery, service.lan.recovery);
+  assert.equal(state().connections.public.state, 'online');
+  assert.equal(state().connections.lan.state, 'local');
+  assert.equal(state().network.intranetOnly, false);
+  assert.deepEqual(state().rooms.map(r => r.inviteUrl).sort(), [original, privateLink, c.view().inviteUrl].sort());
+  assert.equal(firstGuest.readyState, WebSocket.OPEN);
+  assert.equal(secondGuest.readyState, WebSocket.OPEN);
+  const checkpoint = JSON.parse(await fs.readFile(path.join(service.p.runtimeDir, 'lan-invite-recovery.json'), 'utf8'));
+  assert.deepEqual(checkpoint.rooms.map(r => r.threadId), ['lan-b']);
+  for (const [room, wrong] of [[a, b], [b, a]]) {
+    const denied = await peer(room, wrong);
+    await until(() => denied.messages.some(m => m.type === 'join-rejected'));
+    assert.equal(denied.messages.some(m => m.type === 'pending' || m.payload), false);
+    const status = await peer(room, wrong, '/recovery');
+    await until(() => status.messages.some(m => m.type === 'recovery-status' && m.status === 'unavailable'));
+    assert.equal(room.guests.size, 1);
+  }
+  await action({ type: 'share', threadId: 'lan-b', intranetOnly: true }, 'error');
+  assert.equal(b.view().inviteUrl, privateLink);
+  await action({ type: 'rebuild-relay', intranetOnly: false }, 'connection-result');
+  assert.ok(a.closed && c.closed);
+  assert.equal(b.state, 'online');
+  assert.equal(secondGuest.readyState, WebSocket.OPEN);
+  assert.equal(state().rooms.find(r => r.roomId === b.roomId).inviteUrl, privateLink);
+  const replacement = await share('public-a', false, 'reshare');
+  const guest = await admit(replacement), replacementLink = replacement.view().inviteUrl;
+  network.address = '192.168.44.22';
+  await action({ type: 'set-network-mode', intranetOnly: true, lanAddress: network.address }, 'network-result');
+  const moved = [...service.owner.rooms.values()].find(room => !room.closed && room.threadId === b.threadId);
+  assert.equal(new URL(moved.inviteOrigin).hostname, network.address);
+  assert.equal(moved.inviteExpiresAt, b.inviteExpiresAt);
+  assert.equal(state().network.intranetOnly, false, 'address repair must not change the next invitation');
+  assert.equal(replacement.view().inviteUrl, replacementLink);
+  assert.equal(guest.readyState, WebSocket.OPEN);
+  await action({ type: 'rebuild-relay', intranetOnly: true }, 'connection-result');
+  assert.ok(moved.closed);
+  assert.equal(replacement.state, 'online');
+  assert.equal(guest.readyState, WebSocket.OPEN);
+  await action({ type: 'reshare', threadId: b.threadId, intranetOnly: false }, 'error');
+  assert.equal(state().network.intranetOnly, false);
+  const result = await action({ type: 'reshare', threadId: b.threadId, inviteLifetime: '1d' }, 'share-result');
+  const restored = service.owner.rooms.get(result.roomId);
+  assert.equal(restored.intranetOnly, true);
+  assert.equal(state().network.intranetOnly, true);
+  network.child.emit('exit', 23, null);
+  await until(() => state().connections.public.state === 'stopped');
+  assert.equal(restored.state, 'online');
+  assert.equal(state().rooms.find(r => r.roomId === restored.roomId).inviteUrl, restored.view().inviteUrl);
+  assert.ok(replacement.closed);
+  assert.equal(network.starts, 2);
+});
+
+test('add a public invitation to a live LAN conversation without replacing the link, guest, approval or host session', { timeout: 30000 }, async t => {
+  const { service, network, state, action, share, peer, send, calls } = await mixedFixture(t);
+  const threadId = 'both';
+  await action({ type: 'set-share-limit', shareLimit: 1 }, 'settings-result');
+  await service.setBackgroundEnabled(true);
+  const lan = await share(threadId, true), link = lan.view().inviteUrl, expires = lan.inviteExpiresAt;
+  const identity = secret();
+  const join = async room => {
+    const guest = await peer(room, room, '/guest', identity);
+    const visitor = await until(() => [...room.guests.values()][0]);
+    assert.equal(visitor.status, 'pending', 'same visitor secret does not grant entry through a different invitation');
+    send({ type: 'admit', roomId: room.roomId, guestId: visitor.id });
+    await until(() => guest.messages.some(m => m.payload?.type === 'snapshot'));
+    return guest;
+  };
+  const inside = await join(lan);
+  const shared = await share(threadId, false);
+  assert.equal(shared.thread, lan.thread);
+  assert.equal(network.sessions, 1);
+  assert.equal(service.status.rooms, 1);
+  assert.equal((await action({ type: 'share', threadId: 'over-limit', intranetOnly: false }, 'error')).code, 'SHARE_LIMIT_REACHED');
+  assert.equal(lan.view().inviteUrl, link);
+  assert.equal(lan.inviteExpiresAt, expires);
+  assert.equal(inside.ws.readyState, WebSocket.OPEN);
+  for (const key of ['roomId', 'e2eeKey', 'inviteToken', 'admissionScope']) assert.notEqual(shared[key], lan[key]);
+  const outside = await join(shared);
+  assert.equal(state().history.filter(entry => entry.threadId === threadId).length, 2);
+  await action({ type: 'reshare', threadId }, 'error');
+  for (const room of [lan, shared]) {
+    assert.equal(service.permissions.grants(room.admissionScope).length, 1);
+    await action({ type: 'share', threadId, intranetOnly: room.intranetOnly }, 'error');
+    await action({ type: 'reshare', threadId, intranetOnly: room.intranetOnly }, 'error');
+  }
+  const post = (guest, text) => guest.ws.send(JSON.stringify({ type: 'proposal', text, requestId: randomUUID() }));
+  const seen = (guest, text) => guest.messages.findLast(m => m.payload?.type === 'snapshot'
+    && m.payload.items.some(item => item.text === text))?.payload.items.find(item => item.text === text);
+  post(inside, 'from the LAN');
+  assert.equal((await until(() => seen(outside, 'from the LAN'))).author.name, 'LAN guest');
+  post(outside, 'from the public entrance');
+  assert.equal((await until(() => seen(inside, 'from the public entrance'))).author.name, 'Public guest');
+  send({ type: 'revoke', roomId: shared.roomId });
+  await until(() => shared.closed);
+  assert.equal(lan.thread.session.closed, false);
+  assert.equal(lan.view().inviteUrl, link);
+  assert.equal(service.permissions.grants(lan.admissionScope).length, 1);
+  assert.equal(service.permissions.grants(shared.admissionScope).length, 0);
+  post(inside, 'still sharing');
+  await until(() => seen(inside, 'still sharing'));
+  const checkpoint = JSON.parse(await fs.readFile(path.join(service.p.runtimeDir, 'lan-invite-recovery.json'), 'utf8'));
+  assert.equal(checkpoint.rooms.find(r => r.roomId === lan.roomId).members.length, 1);
+  const next = await share(threadId, false, 'reshare'), outsideAgain = await join(next);
+  const publicLink = next.view().inviteUrl;
+  send({ type: 'revoke', roomId: lan.roomId });
+  await until(() => lan.closed);
+  assert.equal(next.view().inviteUrl, publicLink);
+  assert.equal(next.thread.listenerCount('snapshot'), 1);
+  post(outsideAgain, 'still public');
+  await until(() => seen(outsideAgain, 'still public'));
+  assert.equal(calls.filter(method => method === 'turn/start').length, 4);
+  send({ type: 'revoke', roomId: next.roomId });
+  await until(() => next.closed && network.closes);
+  assert.equal(network.closes, 1);
+  assert.equal(service.status.rooms, 0);
+});
+
+test('simultaneous managers open the same session once and the two upload policies stay independent', { timeout: 30000 }, async t => {
+  const { service, network, send, received } = await mixedFixture(t);
+  network.switchable = true;
+  const second = new WebSocket(service.owner.baseUrl.replace('http:', 'ws:') + '/owner', { origin: service.owner.baseUrl });
+  const replies = [];
+  t.after(() => second.terminate());
+  second.on('message', bytes => replies.push(JSON.parse(bytes)));
+  await once(second, 'open');
+  second.send(JSON.stringify({ type: 'auth', token: new URLSearchParams(new URL(service.owner.url).hash.slice(1)).get('owner') }));
+  await until(() => replies.some(m => m.type === 'state'));
+  const threadId = 'simultaneous';
+  send({ type: 'share', threadId, intranetOnly: false });
+  second.send(JSON.stringify({ type: 'share', threadId, intranetOnly: true, lanAddress: network.address, inviteLifetime: '1h' }));
+  const answer = async messages => {
+    const r = await until(() => messages.find(m => m.type === 'share-result' || m.type === 'error'));
+    assert.equal(r.type, 'share-result', r.message);
+    return service.owner.rooms.get(r.roomId);
+  };
+  const pub = await answer(received), lan = await answer(replies);
+  assert.equal(network.sessions, 1);
+  assert.equal(pub.thread, lan.thread);
+  assert.equal(pub.thread.listenerCount('snapshot'), 2);
+  assert.ok(lan.uploadsEnabled && pub.uploadsEnabled);
+  pub.setDesktopUploads(false);
+  assert.equal(pub.uploadsEnabled, false);
+  assert.equal(lan.uploadsEnabled, true);
+  lan.setDesktopUploads(false);
+  await until(() => network.uploads === false);
+  assert.ok(!lan.uploadsEnabled && !pub.uploadsEnabled);
+  pub.setDesktopUploads(true);
+  await until(() => network.uploads === true);
+  assert.ok(!lan.uploadsEnabled && pub.uploadsEnabled);
+  pub.close({ reason: 'expired' });
+  await until(() => network.uploads === false);
+  assert.equal(lan.state, 'online');
+  assert.equal(lan.uploadsEnabled, false);
+  assert.equal(lan.thread.listenerCount('snapshot'), 1);
+  lan.setDesktopUploads(true);
+  await until(() => network.uploads === true);
+});
+
+test('recovery decisions cannot cross entrances even with identical visitor-generated request IDs', { timeout: 30000 }, async t => {
+  const { service, state, action, share, peer } = await mixedFixture(t);
+  const threadId = 'recover-both', requestId = randomUUID();
+  const pub = await share(threadId, false), lan = await share(threadId, true);
+  const request = async room => {
+    room.close({ reason: 'interrupted' });
+    const input = { type: 'request', requestId, receiptToken: secret(), visitorToken: secret(),
+      name: 'Synthetic guest', sealKey: e2ee.recoveryKeyPair().pub };
+    const client = await peer(room, room, '/recovery', undefined, input);
+    await until(() => client.messages.some(m => m.type === 'recovery-request' && m.status === 'pending'));
+    return () => room.recovery.watch(input, room.inviteOrigin);
+  };
+  const outside = await request(pub), inside = await request(lan);
+  await until(() => state().recoveryRequests.length === 2);
+  assert.deepEqual(state().recoveryRequests.map(r => r.intranetOnly).sort(), [false, true]);
+  await action({ type: 'approve-recovery', requestId }, 'error');
+  assert.equal(outside().status, 'pending');
+  assert.equal(inside().status, 'pending');
+  const result = await action({ type: 'approve-recovery', requestId, intranetOnly: true }, 'recovery-result');
+  assert.equal(result.intranetOnly, true);
+  assert.equal(outside().status, 'pending');
+  assert.equal(inside().status, 'approved');
+  assert.equal(new URL(inside().inviteUrl).origin, lan.inviteOrigin);
+  await action({ type: 'approve-recovery', requestId, intranetOnly: false }, 'recovery-result');
+  assert.equal(new URL(outside().inviteUrl).origin, pub.inviteOrigin);
+  assert.equal(inside().status, 'approved');
+  const live = [...service.owner.rooms.values()].filter(room => !room.closed);
+  assert.equal(live.length, 2);
+  assert.equal(live[0].thread, live[1].thread);
+  assert.equal(state().network.intranetOnly, true, 'approving recovery does not set the next invitation type');
+});
+
+test('a failed public invitation leaves the live LAN guest, previous choice and recovery record alone', { timeout: 30000 }, async t => {
+  const { service, state, action, share, admit } = await mixedFixture(t);
+  const lan = await share('failed-second', true), link = lan.view().inviteUrl;
+  const inside = await admit(lan);
+  service.dependencies.startTunnel = async () => { throw new Error('Synthetic failure'); };
+  await action({ type: 'share', threadId: lan.threadId, intranetOnly: false }, 'error');
+  assert.equal(state().network.intranetOnly, true);
+  assert.equal(state().connections.lan.state, 'local');
+  assert.equal(state().connections.public.state, 'unavailable');
+  assert.equal(state().rooms.find(r => r.roomId === lan.roomId).inviteUrl, link);
+  assert.equal(inside.readyState, WebSocket.OPEN);
+  assert.equal(lan.recovery.status({ roomId: lan.roomId, inviteToken: lan.inviteToken }, lan.inviteOrigin).status, 'active');
+  assert.equal(service.permissions.grants(lan.admissionScope).length, 1);
 });

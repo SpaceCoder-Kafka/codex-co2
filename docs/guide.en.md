@@ -37,17 +37,29 @@ After the connection recovers, restart any stopped shares to continue. Sent mess
 
 ![Codex bridge plugin page with the Install plugin button in the upper right](../assets/install-bridge-plugin.png)
 
+## Public and LAN invitations for the same conversation
+
+Select a conversation in the desktop app, choose **Public** or **LAN only** on the right, and create an invitation. You can also right-click a conversation to pick the invitation type. New conversations default to the last type you successfully created. Changing the selection leaves existing links untouched.
+
+If colleagues have already joined over the LAN and you want to invite someone outside your network, find the conversation in **Shared sessions** and click **Add public invitation**. Send the new link to the outside collaborator. Your colleagues stay connected. You can also **Add LAN invitation** to a conversation already shared publicly.
+
+- Each conversation can have one public and one LAN invitation at the same time and counts once toward the sharing limit. Both groups can see the same conversation history and new messages. Their messages go to that same conversation. Check that the existing content is suitable for the new audience.
+- Each invitation has its own admission decisions and expiration. Use the **Public** and **LAN** labels when copying a link, reviewing a request or stopping access. Stopping one invitation leaves the other active. Stop both to end all access.
+- **Share history** creates a new invitation with the original access type. Choose a type first for older entries that lack this information. Send the new link to the relevant collaborators.
+
 ## Codex is connected but the public invite fails
 
 Co² sets up a public tunnel, then checks both the HTTPS service and the real-time WebSocket connection from the host computer. During this second step, the desktop app retries for up to 30 seconds on macOS or 120 seconds on Windows. Co² creates an invitation only after both checks pass. The visitor’s network must also allow both connections.
 
-If the public address is unreachable, click **Check connection**. When the connection recovers, click **Create invite** again. If it still fails, try another network and click **Co²** in the upper left after the error appears to collect diagnostic logs. **Rebuild connection** invalidates existing invitations. If you are both on the same trusted network, you can also enable **Intranet access only** in Settings.
+If the public address is unreachable, check the public connection under **Settings → Sharing connections**. When it recovers, click **Create public invitation** again. If it still fails, try another network and click **Co²** in the upper left after the error appears to collect diagnostic logs. Rebuilding the public connection invalidates all previous public invitations. LAN invitations stay active. If you are on the same trusted network, you can also create a LAN invitation.
 
 During a brief outage, Co² keeps checking the same address and the visitor’s page tries to reconnect with the original invitation. Sent messages are never resent automatically. If the tunnel exits, rebuild the connection and share again. For a fixed hostname, use a named tunnel from the command line. Run `node bin/share.mjs host --help` for options. A fixed hostname does not extend the lifetime of an invitation.
 
 ## LAN invitations and visitor admission
 
-When you enable intranet-only sharing, Co² checks the selected private IP address and available hostname. Copy one link. It opens by IP first. If the visitor’s browser confirms within two seconds that the hostname reaches the same service, it switches automatically. Otherwise it stays on the IP address. Use a trusted network because the LAN page loads over HTTP. If neither address works, check the firewall and connectivity between devices. LAN mode never switches to public sharing.
+Choose a lifetime of 1 hour, 1 day, 7 days or permanent when creating a LAN invitation. If several private IP addresses are available the first time, choose one your colleagues can reach. All LAN invitations use this address. After a network change, check the connection and change the LAN address under **Settings → Sharing connections**. Resend the links if needed. Updating the LAN entry point invalidates previous LAN invitations. Public invitations stay active.
+
+Co² checks the selected private IP address and available hostname. The link opens by IP first. If the visitor’s browser confirms within two seconds that the hostname reaches the same service, it switches automatically. Otherwise it stays on the IP address. Use a trusted network because the LAN page loads over HTTP. If neither address works, check the firewall and connectivity between devices. LAN invitations never fall back to public access.
 
 **Settings → Messages and approvals → Let visitors join without approval** is off by default and applies to all current and future shares. When enabled, anyone with a complete, valid link can open the conversation in a browser and send messages and attachments under the existing rules. Visitor messages go through directly by default. Enable **Visitor message review** to review each one. Agent clients still need approval to join. Pending requests still need a decision. Turning the switch off disconnects visitors who joined without approval and preserves manual approvals.
 

@@ -29,7 +29,7 @@ brew tap SpaceCoder-Kafka/tap && brew install --cask SpaceCoder-Kafka/tap/codex-
 ```
 
 1. 打开 Co²，按提示连接 Codex（首次需安装桥接插件），选择一条会话。
-2. 生成邀请，私下发给同事。
+2. 选择「公网访问」或「仅限内网」，生成邀请后私下发给同事，同一会话可同时使用两种邀请。
 3. 默认由你批准同事加入。对方用浏览器打开即可，无需安装，也无需登录 Codex。
 
 需要 DMG 或 Windows 版本？请从 [Releases](https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.7.0) 下载（macOS 包未经公证，Windows 包未签名，首次打开需确认）。连接、附件等细节见[使用指南](docs/guide.md)。

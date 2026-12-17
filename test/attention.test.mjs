@@ -68,3 +68,16 @@ test('recovery processing and terminal outcomes no longer request a host decisio
     assert.deepEqual(attentionFor({ recoveryRequests: [{ requestId: 'q1', roomId: 'r1', status }] }), [], status);
   }
 });
+
+test('one native tool approval is shared while network and expiry alerts stay specific to each entrance', () => {
+  const pub = { ...room(), guests: [], proposals: [], approvalPending: true, intranetOnly: false };
+  const lan = { ...pub, roomId: 'r2', intranetOnly: true };
+  const kinds = () => attentionFor({ rooms: [pub, lan], connections: {
+    public: { state: 'online' }, lan: { state: lan.state === 'offline' ? 'unavailable' : 'local' },
+  } }).map(item => item.kind);
+  assert.deepEqual(kinds(), ['tool']);
+  lan.state = 'offline';
+  assert.deepEqual(kinds(), ['lan-connection', 'tool']);
+  lan.state = 'revoked'; lan.endReason = 'expired';
+  assert.deepEqual(kinds(), ['tool', 'share-stopped']);
+});

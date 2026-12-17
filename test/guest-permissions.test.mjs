@@ -44,3 +44,23 @@ test('permissions reject symlinks and public files before granting any saved acc
   await assert.rejects(openGuestPermissions(link)); await assert.rejects(openGuestPermissions(target), /私有/);
   assert.ok((await fs.readFile(target, 'utf8')).includes('version'));
 });
+
+test('LAN and public grants for the same thread survive independent replacements, restoration and clean exit', async t => {
+  const dir = await fs.mkdtemp('/tmp/co2-grants-'); t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'permissions.json'), acl = await openGuestPermissions(file);
+  const lan = acl.begin('t', false, 'lan');
+  acl.allow(lan, hash, identity, Date.now() + 60000);
+  const external = acl.begin('t', true, 'public');
+  assert.notEqual(external, lan);
+  assert.equal(acl.get(external, hash), undefined);
+  acl.allow(external, hash, { ...identity, name: 'Public' }, Date.now() + 60000);
+  acl.restore('t', lan, acl.grants(lan));
+  await acl.save();
+  const restored = await openGuestPermissions(file);
+  assert.equal(restored.get(restored.begin('t', true, 'lan'), hash).name, identity.name);
+  assert.equal(restored.get(restored.begin('t', true, 'public'), hash).name, 'Public');
+  restored.begin('t', false, 'lan');
+  assert.equal(restored.get(lan, hash), undefined);
+  assert.equal(restored.get(external, hash).name, 'Public');
+  assert.equal(restored.get(restored.begin('t', true, 'local'), hash), undefined);
+});
