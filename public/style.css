@@ -157,10 +157,12 @@ summary { cursor: pointer; color: #666; line-height: 1.6; }
 .message-user .code-block { --track: #fff2; --thumb: #aaa; }
 .markdown .code-block > pre { margin: 0; overscroll-behavior-x: contain; }
 .markdown .code-block > pre > code { display: block; width: max-content; min-width: 100%; line-height: 1.85; }
-.code-block:has(> .code-scrollbar:not([hidden])) > pre { padding-bottom: 23px; }
+/* Reserve the track before ResizeObserver runs. Changing block height after
+   restoring the transcript scroll position can accumulate drift on every sync. */
+.markdown .code-block:has(> .code-scrollbar) > pre { padding-bottom: 23px; }
 .code-block:has(> .code-scrollbar) > pre::-webkit-scrollbar:horizontal { height: 0; }
 @supports not selector(::-webkit-scrollbar) {
-  .code-block:has(> .code-scrollbar:not([hidden])) > pre { scrollbar-width: none; }
+  .code-block:has(> .code-scrollbar) > pre { scrollbar-width: none; }
 }
 .code-scrollbar {
   position: absolute; bottom: 1px; left: 12px; right: 12px; height: 22px;
