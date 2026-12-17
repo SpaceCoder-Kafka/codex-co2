@@ -1307,6 +1307,31 @@ test('visitor admission has an independent switch and a visible link warning', (
   assert.equal(page.elements['require-agent-approval'].checked, true);
 });
 
+test('Agent admission requires support, rolls back on errors and warns about direct access', () => {
+  const page = browser(), toggle = page.elements['auto-admit-agents'], visitor = page.elements['auto-admit-visitors'];
+  const state = { type: 'state', rooms: [room()], settings: { autoAdmitVisitors: false, messageApproval: { visitor: false, agent: true } } };
+  page.receive(state);
+  assert.equal(toggle.disabled, true);
+  state.settings.autoAdmitAgents = false;
+  page.receive(state);
+  assert.equal(toggle.disabled, false);
+  assert.match(page.elements[toggle.getAttribute('aria-describedby')].textContent, /Agent 消息审批/);
+  toggle.checked = true; toggle.onchange();
+  assert.deepEqual(page.sent.at(-1), { type: 'set-auto-admit-agents', enabled: true });
+  page.receive(state);
+  assert.ok(toggle.disabled && toggle.checked && !visitor.checked);
+  page.receive({ type: 'error', operation: 'set-auto-admit-agents', message: 'disk failure' });
+  assert.ok(!toggle.disabled && !toggle.checked);
+  toggle.checked = true; toggle.onchange();
+  page.receive({ ...state, settings: { ...state.settings, autoAdmitAgents: true } });
+  page.receive({ type: 'agent-admission-result', enabled: true });
+  assert.ok(!toggle.disabled && toggle.checked && !visitor.checked);
+  assert.ok(page.elements['require-agent-approval'].checked);
+  assert.ok(page.nodes().some(n => n.textContent.includes('Agent 可免审批加入')));
+  page.receive({ ...state, settings: { ...state.settings, autoAdmitAgents: true, autoAdmitVisitors: true } });
+  assert.ok(page.nodes().some(n => n.textContent.includes('访客和 Agent 均可免审批加入')));
+});
+
 test('the manager saves visitor and Agent approval separately without approving existing messages', () => {
   const page = browser(), e = page.elements;
   const visitor = e['require-approval'], agent = e['require-agent-approval'];

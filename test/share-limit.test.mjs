@@ -40,20 +40,20 @@ async function manager(t, owner) {
 test('manager settings persist custom and unlimited limits and reject invalid or unsafe files', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'co2-settings-')); t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'manager-settings.json'), settings = await openManagerSettings(file);
-  assert.deepEqual(settings.get(), { shareLimit: 10, autoAdmitVisitors: false });
+  assert.deepEqual(settings.get(), { shareLimit: 10, autoAdmitVisitors: false, autoAdmitAgents: false });
   for (const invalid of [0, -1, 1.5, '10', undefined, true, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1]) {
     await assert.rejects(settings.setShareLimit(invalid), /正整数/);
   }
-  assert.deepEqual(settings.get(), { shareLimit: 10, autoAdmitVisitors: false });
+  assert.deepEqual(settings.get(), { shareLimit: 10, autoAdmitVisitors: false, autoAdmitAgents: false });
   await Promise.all([settings.setShareLimit(25), settings.setShareLimit(null)]);
-  assert.deepEqual((await openManagerSettings(file)).get(), { shareLimit: null, autoAdmitVisitors: false });
+  assert.deepEqual((await openManagerSettings(file)).get(), { shareLimit: null, autoAdmitVisitors: false, autoAdmitAgents: false });
   assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
   await settings.setShareLimit(1);
-  assert.deepEqual((await openManagerSettings(file)).get(), { shareLimit: 1, autoAdmitVisitors: false });
+  assert.deepEqual((await openManagerSettings(file)).get(), { shareLimit: 1, autoAdmitVisitors: false, autoAdmitAgents: false });
   const upgraded = await openManagerSettings(file, { defaultMessageApproval: { visitor: true, agent: true } });
   assert.deepEqual(upgraded.get().messageApproval, { visitor: true, agent: true });
   await Promise.all([upgraded.setMessageApproval('visitor', false), upgraded.setMessageApproval('agent', false), upgraded.setShareLimit(2)]);
-  assert.deepEqual((await openManagerSettings(file)).get(), { shareLimit: 2, autoAdmitVisitors: false, messageApproval: { visitor: false, agent: false } });
+  assert.deepEqual((await openManagerSettings(file)).get(), { shareLimit: 2, autoAdmitVisitors: false, autoAdmitAgents: false, messageApproval: { visitor: false, agent: false } });
   const link = path.join(dir, 'link.json'); await fs.symlink(file, link);
   await assert.rejects(openManagerSettings(link));
   await fs.chmod(file, 0o644); await assert.rejects(openManagerSettings(file), /私有/);
@@ -62,11 +62,11 @@ test('manager settings persist custom and unlimited limits and reject invalid or
   let fail = true;
   const failing = createManagerSettings({ persist: async () => { if (fail) throw new Error('Synthetic disk failure'); } });
   await assert.rejects(failing.setShareLimit(null), /disk failure/);
-  assert.deepEqual(failing.get(), { shareLimit: 10, autoAdmitVisitors: false });
-  fail = false; await failing.setShareLimit(12); assert.deepEqual(failing.get(), { shareLimit: 12, autoAdmitVisitors: false });
+  assert.deepEqual(failing.get(), { shareLimit: 10, autoAdmitVisitors: false, autoAdmitAgents: false });
+  fail = false; await failing.setShareLimit(12); assert.deepEqual(failing.get(), { shareLimit: 12, autoAdmitVisitors: false, autoAdmitAgents: false });
 });
 
-test('visitor admission is opt-in for old settings and commits only after a successful private write', async t => {
+test('visitor and Agent admission are opt-in for old settings and commit only after a successful private write', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'co2-admission-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'manager-settings.json');
@@ -74,16 +74,25 @@ test('visitor admission is opt-in for old settings and commits only after a succ
   await fs.writeFile(file, JSON.stringify(old), { mode: 0o600 });
   const settings = await openManagerSettings(file);
   assert.equal(settings.get().autoAdmitVisitors, false);
-  for (const invalid of [1, 'true', null, undefined]) await assert.rejects(settings.setAutoAdmitVisitors(invalid));
-  await Promise.all([settings.setAutoAdmitVisitors(true), settings.setShareLimit(8)]);
-  assert.deepEqual((await openManagerSettings(file)).get(), { autoAdmitVisitors: true, shareLimit: 8, messageApproval: old.messageApproval });
+  assert.equal(settings.get().autoAdmitAgents, false);
+  for (const invalid of [1, 'true', null, undefined]) {
+    await assert.rejects(settings.setAutoAdmitVisitors(invalid));
+    await assert.rejects(settings.setAutoAdmitAgents(invalid));
+  }
+  await Promise.all([settings.setAutoAdmitVisitors(true), settings.setAutoAdmitAgents(true), settings.setShareLimit(8)]);
+  assert.deepEqual((await openManagerSettings(file)).get(), { autoAdmitVisitors: true, autoAdmitAgents: true, shareLimit: 8, messageApproval: old.messageApproval });
   await settings.setAutoAdmitVisitors(false);
   assert.equal((await openManagerSettings(file)).get().autoAdmitVisitors, false);
-  await fs.writeFile(file, JSON.stringify({ ...old, autoAdmitVisitors: 'yes' }));
-  await assert.rejects(openManagerSettings(file), /不兼容/);
+  assert.equal((await openManagerSettings(file)).get().autoAdmitAgents, true);
+  for (const key of ['autoAdmitVisitors', 'autoAdmitAgents']) {
+    await fs.writeFile(file, JSON.stringify({ ...old, [key]: 'yes' }));
+    await assert.rejects(openManagerSettings(file), /不兼容/);
+  }
   const failing = createManagerSettings({ persist: async () => { throw new Error('disk failure'); } });
   await assert.rejects(failing.setAutoAdmitVisitors(true), /disk failure/);
+  await assert.rejects(failing.setAutoAdmitAgents(true), /disk failure/);
   assert.equal(failing.get().autoAdmitVisitors, false);
+  assert.equal(failing.get().autoAdmitAgents, false);
 });
 
 test('default allows ten shares; custom and unlimited apply across managers and existing rooms stay active', async t => {

@@ -442,18 +442,25 @@ $('#save-share-limit').onclick = () => {
   shareLimitDirty = true; shareLimitSaving = true; shareLimitStatus = '正在保存…'; renderShareLimit();
   send({ type: 'set-share-limit', shareLimit });
 };
-const admissionSwitch = $('#auto-admit-visitors');
-function renderAdmission() {
-  const enabled = lastState?.settings?.autoAdmitVisitors;
-  admissionSwitch.checked = pendingAdmission ?? (enabled === true);
-  admissionSwitch.disabled = typeof enabled !== 'boolean' || disconnected || pendingAdmission !== null || ws.readyState !== WebSocket.OPEN;
-}
-admissionSwitch.onchange = () => {
-  if (admissionSwitch.disabled) { renderAdmission(); return; }
-  pendingAdmission = admissionSwitch.checked;
-  renderAdmission();
-  send({ type: 'set-auto-admit-visitors', enabled: pendingAdmission });
+const admissionSwitches = {
+  visitor: { control: $('#auto-admit-visitors'), setting: 'autoAdmitVisitors', operation: 'set-auto-admit-visitors' },
+  agent: { control: $('#auto-admit-agents'), setting: 'autoAdmitAgents', operation: 'set-auto-admit-agents' },
 };
+function renderAdmission() {
+  for (const { control, setting } of Object.values(admissionSwitches)) {
+    const enabled = lastState?.settings?.[setting];
+    control.checked = pendingAdmission?.setting === setting ? pendingAdmission.enabled : enabled === true;
+    control.disabled = typeof enabled !== 'boolean' || disconnected || Boolean(pendingAdmission) || ws.readyState !== WebSocket.OPEN;
+  }
+}
+for (const { control, setting, operation } of Object.values(admissionSwitches)) {
+  control.onchange = () => {
+    if (control.disabled) { renderAdmission(); return; }
+    pendingAdmission = { setting, operation, enabled: control.checked };
+    renderAdmission();
+    send({ type: operation, enabled: pendingAdmission.enabled });
+  };
+}
 const messageApprovalSwitches = { visitor: $('#require-approval'), agent: $('#require-agent-approval') };
 function renderMessageApproval(policy = lastState?.settings?.messageApproval) {
   for (const [role, control] of Object.entries(messageApprovalSwitches)) {
@@ -1296,7 +1303,7 @@ ws.onmessage = event => {
     if (['check-connection', 'rebuild-relay'].includes(m.operation)) connectionAction = null;
     if (m.operation === 'reconnect-desktop') desktopReconnectBusy = false;
     if (m.operation === 'set-message-approval') pendingMessageApproval = null;
-    if (m.operation === 'set-auto-admit-visitors') pendingAdmission = null;
+    if (m.operation === pendingAdmission?.operation) pendingAdmission = null;
     if (m.operation === 'set-network-mode') { networkSaving = false; networkStatus = '内网地址未能保存，请重试。'; }
     if (lastState) renderRooms(lastState);
     if (m.operation === 'set-share-limit') { shareLimitSaving = false; shareLimitStatus = '共享上限未能保存，请重试。'; }
@@ -1312,10 +1319,12 @@ ws.onmessage = event => {
     shareLimitDirty = false; shareLimitSaving = false; shareLimitAlert = null; shareLimitStatus = '共享上限已保存';
     renderShareLimit(m.settings); notice('共享上限已保存'); return;
   }
-  if (m.type === 'visitor-admission-result') {
+  if (m.type === 'visitor-admission-result' || m.type === 'agent-admission-result') {
+    const agent = m.type === 'agent-admission-result';
+    const { setting } = agent ? admissionSwitches.agent : admissionSwitches.visitor;
     pendingAdmission = null;
-    if (lastState) lastState.settings = { ...lastState.settings, autoAdmitVisitors: m.enabled };
-    renderAdmission(); notice('访客加入设置已保存'); return;
+    if (lastState) lastState.settings = { ...lastState.settings, [setting]: m.enabled };
+    renderAdmission(); notice(agent ? 'Agent 加入设置已保存' : '访客加入设置已保存'); return;
   }
   if (m.type === 'message-approval-result') {
     pendingMessageApproval = null;
@@ -1478,6 +1487,13 @@ function additionalInvite(room) {
   row.append(add, el('span', t('两种邀请的访客可看到同一会话，原链接保持有效。'), 'muted'));
   return row;
 }
+function appendAdmissionWarning(parent, settings) {
+  if (!settings?.autoAdmitVisitors && !settings?.autoAdmitAgents) return;
+  const warning = settings.autoAdmitAgents
+    ? (settings.autoAdmitVisitors ? t('访客和 Agent 均可免审批加入。仅将邀请发给信任的人。') : t('Agent 可免审批加入。仅将邀请发给信任的人。'))
+    : t('访客可免审批加入。仅将邀请发给信任的人。');
+  parent.append(el('p', warning, 'muted'));
+}
 function roomInvitation(room, m, dual) {
   const invite = el('div', null, 'invite'), row = el('div', null, 'invite-row');
   const lanReady = room.intranetOnly !== true || currentLanInvite(room, m);
@@ -1505,9 +1521,7 @@ function roomInvitation(room, m, dual) {
     }
   }
   invite.append(row);
-  if (!dual && lanReady && m.settings?.autoAdmitVisitors) {
-    invite.append(el('p', t('已开启免审批加入。仅将邀请发给信任的人。'), 'muted'));
-  }
+  if (!dual && lanReady) appendAdmissionWarning(invite, m.settings);
   if (room.intranetOnly === true && lanReady && m.network.guestOrigin) {
     invite.append(el('p', m.network.hostnameAvailable
       ? t('邀请先通过 IP 打开。访客浏览器能连接主机名时会自动切换，否则继续使用 IP。')
@@ -1621,7 +1635,7 @@ function renderRooms(m) {
     section.append(heading);
     if (room.historyTruncated === true) section.append(el('p', t('当前仅显示部分历史记录。'), 'muted'));
     if (room.state !== 'revoked') {
-      if (dual && m.settings?.autoAdmitVisitors) section.append(el('p', t('已开启免审批加入。仅将邀请发给信任的人。'), 'muted'));
+      if (dual) appendAdmissionWarning(section, m.settings);
       for (const entry of entrances) section.append(roomInvitation(entry, m, dual));
     }
     const body = el('div', null, 'room-body');

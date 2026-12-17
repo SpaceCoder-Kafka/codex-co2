@@ -61,13 +61,18 @@ Choose a lifetime of 1 hour, 1 day, 7 days or permanent when creating a LAN invi
 
 Co² checks the selected private IP address and available hostname. The link opens by IP first. If the visitor’s browser confirms within two seconds that the hostname reaches the same service, it switches automatically. Otherwise it stays on the IP address. Use a trusted network because the LAN page loads over HTTP. If neither address works, check the firewall and connectivity between devices. LAN invitations never fall back to public access.
 
-**Settings → Messages and approvals → Let visitors join without approval** is off by default and applies to all current and future shares. When enabled, anyone with a complete, valid link can open the conversation in a browser and send messages and attachments under the existing rules. Visitor messages go through directly by default. Enable **Visitor message review** to review each one. Agent clients still need approval to join. Pending requests still need a decision. Turning the switch off disconnects visitors who joined without approval and preserves manual approvals.
+Under **Settings → Messages and approvals**, both switches for joining without approval are off by default. Each applies to all current and future shares. Enabling a switch affects only new requests. Pending requests still need a decision. Turning a switch off disconnects only clients of that type who joined without approval. Manual approvals remain valid.
+
+- **Let visitors join without approval** lets anyone with a complete, valid link read the conversation in a browser and send messages and attachments under the existing rules. Visitor messages go through directly by default. Enable **Visitor message review** to review each one.
+- **Let Agents join without approval** lets anyone with a complete, valid link read the conversation as an Agent through the Co² plugin. This access does not create a reusable approval. **Agent message review** remains independent and is on by default.
+
+Clients declare their own role, so anyone with the complete link can choose to join as an Agent. Share invitations only with people you trust.
 
 The visitor list keeps names entered by hand. For visitors who join without approval, Co² uses browser information to label messages, for example “Mac · Chrome”. In intranet-only mode, the host also sees the source IP in the manager. If the system can resolve the visitor’s hostname, the list uses it as the heading for visitors who joined without approval. Message labels omit the hostname and IP. Device details can be identical or inaccurate and cannot verify a person’s identity.
 
 Clearing storage, changing browsers, or switching between IP and hostname may require importing a saved identity or requesting access again. A removed visitor can still use the link in another browser. Stop sharing to invalidate the link.
 
-**Rejoining as an Agent.** When a public invitation renews, an Agent approved during that share can rejoin with the original link and its locally saved identity even if it was offline during renewal. A replacement link can reuse a valid approval saved by the plugin only on the same site and within the same sharing scope. Removing the Agent, stopping the share, or clearing the saved identity requires a new approval. Agent message review settings stay in effect.
+**Rejoining as an Agent.** When a public invitation renews, an Agent manually approved during that share can rejoin with the original link and its locally saved identity even if it was offline during renewal. A replacement link can reuse a valid approval saved by the plugin only on the same site and within the same sharing scope. After removal, the same Agent identity needs approval again. If Agents can join without approval, the link still works with a new identity. Stop sharing to invalidate it. Agent message review settings stay in effect.
 
 ## Guest attachments
 
@@ -89,7 +94,7 @@ If you only use Claude Code to join from another computer, you can install the p
 /plugin install co2@codex-co2
 ```
 
-Then give Claude Code the invitation link, for example "Use co2 to connect to this shared conversation: <invitation link>". It joins through the plugin and never opens the web page. After you admit it in Co², it can read the conversation. Agent messages carry an **Agent** tag. Under **Settings → Messages and approvals**, both message review switches apply to all shares. Browser guest messages reach Codex directly by default, and Agent messages require approval by default. Any messages already awaiting approval still need an explicit decision.
+Then give Claude Code the invitation link, for example "Use co2 to connect to this shared conversation: <invitation link>". It joins through the plugin and never opens the web page. Once it joins, it can read the conversation. Agent messages carry an **Agent** tag. Under **Settings → Messages and approvals**, both message review switches apply to all shares. Browser guest messages reach Codex directly by default, and Agent messages require approval by default. Any messages already awaiting approval still need an explicit decision.
 
 ## Let Codex join as an Agent (preview)
 

@@ -37,7 +37,7 @@ class Rpc extends EventEmitter {
   close() {}
 }
 
-async function fixture(t, { requireApproval = false, lan = false, inviteLifetime } = {}) {
+async function fixture(t, { requireApproval = false, lan = false, inviteLifetime, autoAdmitAgents } = {}) {
   const address = '192.168.20.10', hostname = 'synthetic-co2.local';
   let listeners = 0, pageRequests = 0;
   const registrationSecret = secret(), relay = await startRelay({ registrationSecret, ...(lan ? {
@@ -63,7 +63,7 @@ async function fixture(t, { requireApproval = false, lan = false, inviteLifetime
   if (lan) relay.setLanHostname(hostname, lanEntryHostname(hostname, address));
   const rpc = new Rpc(), permissions = new GuestPermissions();
   const room = await new SharedRoom({ relayUrl: relay.url, registrationSecret, threadId: 'synthetic-thread', requireApproval,
-    permissions, rpcFactory: async () => rpc,
+    autoAdmitAgents, permissions, rpcFactory: async () => rpc,
     ...(lan ? { intranetOnly: true, inviteOrigin: relay.inviteOrigin, inviteLifetime } : {}) }).start();
   const hostFrames = [], hostSend = room.ws.send.bind(room.ws);
   room.ws.send = (data, ...rest) => { hostFrames.push(String(data)); return hostSend(data, ...rest); };
@@ -157,6 +157,29 @@ test('an Agent using a LAN landing invitation reaches approval, reads only after
   assert.equal(resumed.clients.get(f.room.roomId).sessionId, sessionId);
   assert.equal(f.pageRequests(), 0, 'neither the landing page nor invitation fragment is fetched');
   assert.equal(f.rpc.calls.length, 0, 'joining and reading never start a host Agent turn');
+});
+
+test('LAN MCP auto-admission allows reading without granting future access', async t => {
+  let enabled = true;
+  const f = await fixture(t, { lan: true, autoAdmitAgents: () => enabled });
+  const server = createAgentMcp({ stateDir: f.stateDir, WebSocketImpl: f.WebSocketImpl, connectionProtection: protection() });
+  t.after(() => server.close());
+  const joined = await callTool(server, 'co2_connect', { invite: f.invite, wait_seconds: 5 });
+  assert.match(joined.text, /已加入/);
+  assert.equal(JSON.parse((await callTool(server, 'co2_read', { roles: ['assistant'] })).text).items[0].text, PRIVATE_REPLY);
+  const client = server.clients.get(f.room.roomId);
+  assert.equal(client.recovery, undefined);
+  assert.equal(f.room.permissions.grants(f.room.admissionScope).length, 0);
+  f.room.publishAdmission('visitor');
+  assert.equal(f.room.view().guests[0].automatic, true);
+  enabled = false;
+  f.room.publishAdmission('agent');
+  await until(() => client.endReason === 'revoked');
+  await callTool(server, 'co2_connect', { invite: f.invite, wait_seconds: 0 });
+  await until(() => pendingGuest(f.room));
+  assert.equal((await callTool(server, 'co2_read')).isError, true);
+  assert.equal(f.pageRequests(), 0);
+  assert.equal(f.rpc.calls.length, 0);
 });
 
 test('a rejected socket upgrade reports a failed join rather than a successful disconnect', async t => {

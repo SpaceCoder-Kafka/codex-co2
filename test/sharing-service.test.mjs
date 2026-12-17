@@ -59,15 +59,16 @@ test('shutdown attempts all cleanup but never reports stopped when a resource ca
 
 test('host reloads sharing limit and Agent approval after service restart without starting public access', async t => {
   const f = await fixture(t); await f.service.start();
-  assert.deepEqual(f.ownerOptions.managerSettings.get(), { shareLimit: 10, autoAdmitVisitors: false, messageApproval: { visitor: false, agent: true } });
+  assert.deepEqual(f.ownerOptions.managerSettings.get(), { shareLimit: 10, autoAdmitVisitors: false, autoAdmitAgents: false, messageApproval: { visitor: false, agent: true } });
   await f.ownerOptions.managerSettings.setShareLimit(null);
+  await f.ownerOptions.managerSettings.setAutoAdmitAgents(true);
   await f.ownerOptions.managerSettings.setMessageApproval('agent', false);
   await f.service.close();
   let settings;
   const restarted = new SharingService(f.service.options, { ...f.service.dependencies,
     startOwner: async options => { settings = options.managerSettings.get(); return { url: 'http://127.0.0.1:1', revokeAll() {}, close: async () => {} }; } });
   f.services.push(restarted); await restarted.start();
-  assert.deepEqual(settings, { shareLimit: null, autoAdmitVisitors: false, messageApproval: { visitor: false, agent: false } });
+  assert.deepEqual(settings, { shareLimit: null, autoAdmitVisitors: false, autoAdmitAgents: true, messageApproval: { visitor: false, agent: false } });
   assert.equal(f.counts.tunnel, 0);
 });
 

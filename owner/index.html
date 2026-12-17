@@ -171,6 +171,13 @@
             </div>
             <div class="settings-row">
               <div>
+                <label for="auto-admit-agents" data-i18n="允许 Agent 免审批加入">允许 Agent 免审批加入</label>
+                <p id="auto-admit-agents-hint" class="muted" data-i18n="适用于所有共享。任何持有效邀请的人都能以 Agent 身份直接查看会话。消息仍按「Agent 消息审批」设置处理。关闭后，免审批加入的 Agent 会断开。">适用于所有共享。任何持有效邀请的人都能以 Agent 身份直接查看会话。消息仍按「Agent 消息审批」设置处理。关闭后，免审批加入的 Agent 会断开。</p>
+              </div>
+              <input id="auto-admit-agents" class="switch" type="checkbox" role="switch" aria-describedby="auto-admit-agents-hint" disabled>
+            </div>
+            <div class="settings-row">
+              <div>
                 <label id="require-approval-label" for="require-approval" data-i18n="访客消息审批">访客消息审批</label>
                 <p id="approval-hint" class="muted" data-i18n="开启后，访客的新消息须经你确认才会交给 Codex。关闭时直接接收。">开启后，访客的新消息须经你确认才会交给 Codex。关闭时直接接收。</p>
               </div>
