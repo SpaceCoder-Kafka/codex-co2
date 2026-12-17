@@ -165,6 +165,9 @@ export async function enhanceMarkdown(container, { isCurrent = () => true } = {}
   const cleanups = [];
   for (const code of container.querySelectorAll('code[class*="language-"]')) {
     if (code.dataset.enhanced || !isCurrent()) continue;
+    // Replacing text with highlight spans would clear a live selection.
+    const selection = code.ownerDocument.getSelection();
+    if (selection && !selection.isCollapsed && code.contains(selection.anchorNode)) continue;
     const language = /(?:^|\s)language-([\w+-]+)/.exec(code.className)?.[1]; if (!language || !hljs.getLanguage(language) || code.textContent.length > MAX_TEXT) continue;
     const output = hljs.highlight(code.textContent, { language, ignoreIllegals: true }).value;
     code.replaceChildren(DOMPurify.sanitize(output, { ALLOWED_TAGS: ['span'], ALLOWED_ATTR: ['class'], RETURN_DOM_FRAGMENT: true })); code.dataset.enhanced = 'true';

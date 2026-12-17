@@ -30,8 +30,29 @@ class Element {
   set innerHTML(_value) { throw new Error('Guest messages must not use innerHTML'); }
   set textContent(value) { this.valueText = value; this.children = []; }
   get textContent() { return (this.valueText ?? '') + this.children.map(child => child.textContent).join(''); }
+  get firstElementChild() { return this.children[0]; }
+  get childNodes() { return this.children; }
+  get nodeType() { return this.tag === '#text' ? 3 : 1; }
+  get parentElement() { return this.parentNode; }
+  closest(selector) {
+    assert.equal(selector, '.code-block > pre');
+    return this.tag === 'pre' && this.parentNode?.className === 'code-block' ? this : this.parentNode?.closest(selector);
+  }
+  querySelectorAll(selector) {
+    if (selector === '.code-block') return nodesByClass(this, 'code-block');
+    assert.equal(selector, '[data-message-id], [data-plan-for]');
+    return this.children.flatMap(child => child.dataset.messageId || child.dataset.planFor ? [child] : child.querySelectorAll(selector));
+  }
   append(...children) {
-    this.children.push(...children.flatMap(child => child.tag === '#fragment' ? child.children : [child]));
+    for (const child of children.flatMap(child => child.tag === '#fragment' ? child.children : [child])) {
+      Object.defineProperty(child, 'parentNode', { value: this, configurable: true });
+      this.children.push(child);
+    }
+  }
+  insertBefore(child, target) {
+    child.remove();
+    Object.defineProperty(child, 'parentNode', { value: this, configurable: true });
+    this.children.splice(this.children.indexOf(target), 0, child);
   }
   replaceChildren(...children) { this.children = []; this.append(...children); }
   addEventListener(name, listener) { this.listeners.set(name, listener); }
@@ -48,14 +69,17 @@ class Element {
   pause() { this.paused = true; }
   play() { this.paused = false; return Promise.resolve(); }
   load() { this.loadCalls = (this.loadCalls ?? 0) + 1; }
-  remove() { this.removed = true; }
+  remove() {
+    this.removed = true;
+    if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this);
+  }
 }
 
 function nodesByClass(node, name) {
   return [...(node.className?.split(' ').includes(name) ? [node] : []), ...node.children.flatMap(child => nodesByClass(child, name))];
 }
 
-function browser({ storage = new Map(), persistentStorage = new Map(), storageBlocked = false, sessionStorageBlocked = false, viewport = null, notification = null, focused = true, markdown = false, inviteRecovery = false, previewLoader = undefined,
+function browser({ storage = new Map(), persistentStorage = new Map(), storageBlocked = false, sessionStorageBlocked = false, viewport = null, notification = null, focused = true, markdown = false, inviteRecovery = false, previewLoader = undefined, ResizeObserver,
   invitation: requestedInvitation = `#room=synthetic-room&invite=${'x'.repeat(43)}`, rawInvitation = false, e2eeLoaded = true } = {}) {
   const invitation = rawInvitation ? requestedInvitation : withKey(requestedInvitation);
   const urls = { created: [], revoked: [] };
@@ -123,7 +147,17 @@ function browser({ storage = new Map(), persistentStorage = new Map(), storageBl
     reload() { reloadCount++; },
   };
   const documentListeners = new Map();
+  const selection = {
+    removeAllRanges() { this.rangeCount = 0; },
+    addRange(range) { this.setBaseAndExtent(range.node, 0, range.node, range.node.childNodes.length); },
+    getRangeAt() { return { startContainer: this.backwards ? this.focusNode : this.anchorNode }; },
+    setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
+      Object.assign(this, { rangeCount: 1, anchorNode, anchorOffset, focusNode, focusOffset });
+    },
+  };
   const document = {
+    getSelection: () => selection,
+    createRange: () => ({ selectNodeContents(node) { this.node = node; } }),
     body: new Element('body'), documentElement: new Element('html'),
     visibilityState: 'visible', hasFocus: () => focused,
     addEventListener(name, listener) { documentListeners.set(name, listener); },
@@ -146,6 +180,7 @@ function browser({ storage = new Map(), persistentStorage = new Map(), storageBl
     URLSearchParams, URL: PreviewURL, WebSocket: Socket, crypto: webcrypto, Uint8Array, Blob, TextDecoder, atob, btoa,
     document,
     window: {
+      ResizeObserver,
       ...(viewport ? { visualViewport: viewport } : {}),
       ...(notification ? { Notification: notification } : {}),
       location, focus() {}, co2PreviewLoader: previewLoader, ...(e2eeLoaded ? { Co2E2EE: e2ee } : {}),
@@ -2326,6 +2361,82 @@ test('a rich preview interrupted before its module loads can be rebuilt on recon
   update(2); for (let n = 0; n < 8; n++) await Promise.resolve();
   assert.equal(mounted, 1); assert.match(page.elements.messages.textContent, /已渲染/);
   socket.receive({ type: 'revoked' }); assert.equal(disposed, 1);
+});
+
+test('overflowing code has a visible scrollbar before any scroll, and fitting code has none', () => {
+  let measure;
+  class Observer {
+    constructor(callback) { measure = callback; }
+    observe() {}
+  }
+  const page = browser({ markdown: true, ResizeObserver: Observer }), socket = page.join();
+  snapshot(socket, 1, [reply('~~~\n' + 'long '.repeat(80) + '\n~~~')]);
+  const [pre, bar] = nodesByClass(page.elements.messages, 'code-block')[0].children;
+  Object.assign(pre, { clientWidth: 200, scrollWidth: 800, scrollLeft: 0 });
+  bar.clientWidth = 160;
+  measure();
+  assert.equal(bar.hidden, false);
+  assert.equal(bar.firstElementChild.style.width, '40px');
+  pre.scrollLeft = 300; pre.trigger('scroll');
+  assert.equal(bar.firstElementChild.style.transform, 'translateX(60px)');
+  pre.clientWidth = 800; measure();
+  assert.equal(bar.hidden, true);
+});
+
+test('code blocks retain independent positions and selected nodes across snapshots and streaming appends', () => {
+  const page = browser({ markdown: true }), socket = page.join();
+  const text = '~~~\nfirst\n~~~\n\n~~~js\nconst a = 1;';
+  const blocks = () => nodesByClass(page.elements.messages, 'code-block');
+  snapshot(socket, 1, [reply(text)]);
+  const [first, second] = blocks();
+  first.firstElementChild.scrollLeft = 145;
+  const pre = second.firstElementChild, code = pre.firstElementChild;
+  pre.scrollLeft = 270;
+  page.document.activeElement = pre;
+  const selection = page.document.getSelection();
+  const token = page.document.createTextNode(code.textContent);
+  code.textContent = ''; code.append(token);
+  selection.setBaseAndExtent(token, 1, token, 5);
+  snapshot(socket, 2, [prompt, reply(text + '\nconst b = 2;')]);
+  assert.equal(blocks()[0].firstElementChild.scrollLeft, 145);
+  assert.equal(blocks()[1].firstElementChild.scrollLeft, 270);
+  assert.equal(blocks()[1].firstElementChild.firstElementChild.firstElementChild, selection.anchorNode);
+  assert.equal(code.textContent, 'const a = 1;\nconst b = 2;');
+  snapshot(socket, 3, [reply('~~~\nreplacement\n~~~')]);
+  assert.notEqual(blocks()[0], first);
+  assert.equal(blocks()[0].textContent, 'replacement\n');
+  snapshot(socket, 4, []);
+  snapshot(socket, 5, [reply(text)]);
+  assert.notEqual(blocks()[1], second);
+});
+
+test('code select-all and drag boundaries stay local, including selection from a highlighted span', () => {
+  const page = browser({ markdown: true }), socket = page.join();
+  snapshot(socket, 1, [reply('above\n\n~~~js\nconst a = 1;\n~~~\n\nbelow')]);
+  const [block] = nodesByClass(page.elements.messages, 'code-block');
+  const code = block.firstElementChild.firstElementChild, selection = page.document.getSelection();
+  const span = new Element('span'), token = page.document.createTextNode('const');
+  span.append(token); code.replaceChildren(span, page.document.createTextNode(' a = 1;\n'));
+  for (const modifier of ['ctrlKey', 'metaKey']) {
+    let prevented = false;
+    block.trigger('keydown', { key: 'a', [modifier]: true, preventDefault() { prevented = true; } });
+    assert.ok(prevented);
+    assert.equal(selection.anchorNode, code);
+    assert.equal(selection.focusNode, code);
+    assert.equal(selection.focusOffset, 2);
+  }
+  for (const backwards of [true, false]) {
+    selection.backwards = backwards;
+    selection.setBaseAndExtent(token, 2, page.elements.messages, 0);
+    page.documentEvent('selectionchange');
+    assert.equal(selection.anchorNode, token);
+    assert.equal(selection.anchorOffset, 2);
+    assert.equal(selection.focusNode, code);
+    assert.equal(selection.focusOffset, backwards ? 0 : 2);
+  }
+  selection.setBaseAndExtent(page.elements.messages, 0, token, 2);
+  page.documentEvent('selectionchange');
+  assert.equal(selection.focusNode, token, 'selecting from outside the block still works');
 });
 
 test('long user messages fold at twenty lines and retain the user choice through redraw', () => {

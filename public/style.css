@@ -153,6 +153,22 @@ summary { cursor: pointer; color: #666; line-height: 1.6; }
 .markdown code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .86em; padding: 2px 5px; background: #f0f0f0; border-radius: 4px; white-space: pre-wrap; }
 .markdown pre { max-width: 100%; background: #f6f6f6; border: 1px solid #eee; border-radius: 12px; padding: 18px; overflow-x: auto; line-height: 1.6; }
 .markdown pre code { padding: 0; background: none; white-space: pre; overflow-wrap: normal; }
+.code-block { position: relative; margin: 1em 0; --track: #0001; --thumb: #969696; }
+.message-user .code-block { --track: #fff2; --thumb: #aaa; }
+.markdown .code-block > pre { margin: 0; overscroll-behavior-x: contain; }
+.markdown .code-block > pre > code { display: block; width: max-content; min-width: 100%; line-height: 1.85; }
+.code-block:has(> .code-scrollbar:not([hidden])) > pre { padding-bottom: 23px; }
+.code-block:has(> .code-scrollbar) > pre::-webkit-scrollbar:horizontal { height: 0; }
+@supports not selector(::-webkit-scrollbar) {
+  .code-block:has(> .code-scrollbar:not([hidden])) > pre { scrollbar-width: none; }
+}
+.code-scrollbar {
+  position: absolute; bottom: 1px; left: 12px; right: 12px; height: 22px;
+  display: flex; align-items: center; cursor: pointer; touch-action: none; user-select: none;
+}
+.code-scrollbar::before, .code-scrollbar > div { height: 7px; border-radius: 4px; }
+.code-scrollbar::before { content: ""; position: absolute; width: 100%; background: var(--track); }
+.code-scrollbar > div { background: var(--thumb); }
 .markdown blockquote { margin: 16px 0; padding: 0 16px; border-left: 3px solid #ddd; color: #777; }
 .markdown hr { border: 0; border-top: 1px solid var(--border); margin: 24px 0; }
 .table-scroll { max-width: 100%; overflow-x: auto; margin: 20px 0; }

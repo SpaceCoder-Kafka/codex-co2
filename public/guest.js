@@ -37,10 +37,10 @@ desktopBoundary.hidden = true;
 ui['proposal-form'].append(desktopBoundary);
 
 const proposals = new Map();
-// Snapshot user items seen so far, and the rendered snapshot nodes. A sent
+// Snapshot user items seen so far, and the pending message nodes. A sent
 // message is shown at the end of the conversation until the host's own
 // history contains it, so the visitor never wonders whether it was sent.
-let knownUserIds = new Set(), snapshotNodes = [], hostAgentName = 'Codex';
+let knownUserIds = new Set(), pendingNodes = [], hostAgentName = 'Codex';
 let desktopReceiptRows = [];
 const selectedUploads = [], uploadWaiters = new Map();
 let uploadEnabled = false, uploadPolicyKnown = false, uploadGeneration = 0, uploadRunning = false;
@@ -539,6 +539,7 @@ function setTerminal(message, label, { preserveIdentity = false } = {}) {
   e2eeKey = '';
   detachSocket();
   ui.messages.replaceChildren();
+  pendingNodes = [];
   images?.clear(); clearRichText(); contentCapabilities = [];
   assistantTexts.clear();
   messageFolds.clear(); workFolds.clear();
@@ -572,7 +573,7 @@ function useRecoveredInvitation(next, request) {
   lastRevision = null; receivedSnapshot = false; policyKnown = false; requireApproval = true; desktopBridge = false;
   reconnectAttempts = 0;
   // A new grant starts a fresh conversation connection, never a replay queue.
-  knownUserIds.clear(); snapshotNodes = []; desktopReceiptRows = [];
+  knownUserIds.clear(); pendingNodes = []; desktopReceiptRows = [];
   proposals.clear(); selectedUploads.length = 0; renderUploads(); renderProposals(); ui.messages.replaceChildren(); images?.clear(); clearRichText(); contentCapabilities = []; assistantTexts.clear(); messageFolds.clear(); workFolds.clear();
   ui['proposal-text'].value = ''; saveDraft(); resizeComposer();
   ui['proposal-feedback'].textContent = ''; ui['history-note'].hidden = true; ui['new-replies-button'].hidden = true;
@@ -654,6 +655,7 @@ function planExecutionPreview(item, parent) {
   const plan = item.presentation?.kind === 'plan_execution' && item.presentation.plan;
   if (typeof plan !== 'string' || !plan.trim()) return;
   const card = document.createElement('section'); card.className = 'plan-execution-card';
+  card.dataset.planFor = item.id;
   card.setAttribute('aria-label', '执行的计划');
   const caption = document.createElement('div'); caption.className = 'plan-card-caption'; caption.textContent = '☼  计划';
   const body = document.createElement('div'); body.className = 'plan-card-body markdown'; body.id = `plan-body-${++presentationSerial}`;
@@ -822,6 +824,62 @@ function renderTranscript(items, parent) {
   for (const id of messageFolds.keys()) if (!messageIds.has(id.startsWith('plan:') ? id.slice(5) : id)) messageFolds.delete(id);
 }
 
+function transcriptBlocks(root) {
+  const blocks = new Map();
+  for (const row of root.querySelectorAll('[data-message-id], [data-plan-for]')) {
+    const id = row.dataset.messageId ?? row.dataset.planFor;
+    row.querySelectorAll('.code-block').forEach((block, index) => {
+      blocks.set(JSON.stringify([id, row.className, index]), block);
+    });
+  }
+  return blocks;
+}
+
+function replaceTranscript(content) {
+  pendingNodes = [];
+  const previous = transcriptBlocks(ui.messages);
+  if (!previous.size) { ui.messages.replaceChildren(content); return; }
+  const next = transcriptBlocks(content);
+  const active = document.activeElement;
+  const selection = document.getSelection();
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+  const retained = [];
+  for (const [key, block] of previous) {
+    const target = next.get(key);
+    if (!target) continue;
+    const pre = block.firstElementChild, code = pre.firstElementChild;
+    const { scrollLeft, scrollTop } = pre;
+    const focused = block.contains(active);
+    const selected = pre.contains(anchorNode) && pre.contains(focusNode);
+    if (!scrollLeft && !scrollTop && !focused && !selected) continue;
+    const nextCode = target.firstElementChild.firstElementChild;
+    const before = code.textContent, after = nextCode.textContent;
+    if (code.className !== nextCode.className || !after.startsWith(before)) continue;
+    retained.push({ block, target, pre, code, suffix: after.slice(before.length), focused, selected, scrollLeft, scrollTop });
+  }
+  if (!retained.length) { ui.messages.replaceChildren(content); return; }
+  // Both trees must be connected for moveBefore to preserve native gestures.
+  const rows = [...ui.messages.children];
+  ui.messages.append(content);
+  for (const { block, target, code, suffix } of retained) {
+    if (suffix) {
+      // Append without replacing the text nodes at the ends of a selection.
+      code.append(document.createTextNode(suffix));
+      delete code.dataset.enhanced;
+    }
+    if (target.parentNode.moveBefore) target.parentNode.moveBefore(block, target);
+    else target.parentNode.insertBefore(block, target);
+    target.remove();
+  }
+  for (const row of rows) row.remove();
+  for (const { pre, focused, selected, scrollLeft, scrollTop } of retained) {
+    if (focused && document.activeElement !== active) active.focus({ preventScroll: true });
+    if (selected) selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
+    pre.scrollLeft = scrollLeft;
+    pre.scrollTop = scrollTop;
+  }
+}
+
 function renderSnapshot(payload) {
   if (!admitted || !Array.isArray(payload.items)
       || !['idle', 'running', 'offline'].includes(payload.status)) return;
@@ -858,8 +916,7 @@ function renderSnapshot(payload) {
   assistantTexts = nextAssistantTexts;
   const content = document.createDocumentFragment();
   renderTranscript(items, content);
-  ui.messages.replaceChildren(content);
-  snapshotNodes = [...ui.messages.children];
+  replaceTranscript(content);
   const users = allItems.filter(item => item.role === 'user');
   knownUserIds = new Set(users.map(item => item.id));
   // A private receipt can arrive after its visible row. Keep row identities,
@@ -991,7 +1048,9 @@ function renderPendingSends() {
     article.append(label, text, delivery);
     return article;
   });
-  ui.messages.replaceChildren(...snapshotNodes, ...placeholders);
+  for (const node of pendingNodes) node.remove();
+  pendingNodes = placeholders;
+  ui.messages.append(...placeholders);
   if (placeholders.length) ui['empty-state'].hidden = true;
 }
 
