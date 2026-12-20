@@ -11,6 +11,7 @@ import { EventEmitter } from 'node:events';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { e2ee } from './e2ee.mjs';
 import { lanEntryHostname } from './lan-network.mjs';
+import { canPage, dialogue, messageVersion, pageText, validRange } from './message-pages.mjs';
 
 const RELAY_FRAMES = new Set(['join', 'ping', 'hello']);
 const TERMINAL = new Map([
@@ -39,6 +40,16 @@ export const PROPOSAL_LABELS = Object.freeze({
 export const hostAgentName = snapshot => typeof snapshot?.host?.name === 'string' && snapshot.host.name.trim() && snapshot.host.name.length <= 60
   ? snapshot.host.name : snapshot?.hostAgent === 'claude-code' ? 'Claude Code' : 'Codex';
 const clip = (text, maxChars) => text.length > maxChars ? text.slice(0, maxChars) + `\n…（已截断，原文 ${text.length} 个字符）` : text;
+
+function messagePreview(snapshot, item, maxChars) {
+  if (!canPage(snapshot) || !dialogue(item)) return { text: clip(item.text, maxChars) };
+  const total = item.totalChars ?? item.text.length;
+  if (total <= maxChars && total === item.text.length) return { text: item.text };
+  // Keep the text verbatim so the next page can be appended directly.
+  const text = pageText(item.text, 0, maxChars);
+  return { text, truncated: true, total_chars: total, version: item.textVersion ?? messageVersion(item),
+    next_offset: text.length, has_more: true };
+}
 
 // The same limits the guest page enforces when it receives an image or an
 // original file: 8 MiB images, 32 MiB originals, 30 KiB chunks.
@@ -114,7 +125,7 @@ export function repliesAfter(snapshot, text, { maxChars = 20000 } = {}) {
   const following = items.slice(index + 1);
   return { messageId: items[index].id, lastId: items.at(-1)?.id ?? items[index].id,
     replies: following.filter(item => item?.role === 'assistant' && typeof item.text === 'string' && item.text.trim())
-      .map(item => ({ id: item.id, text: clip(item.text, maxChars) })),
+      .map(item => ({ id: item.id, ...messagePreview(snapshot, item, maxChars) })),
     // The shared snapshot itself keeps only the newest text; a reply can start mid-way.
     startTruncated: snapshot.historyTruncated === true && index === 0 };
 }
@@ -153,6 +164,8 @@ export function agentGuestOrigin(origin) {
 }
 
 export class AgentClient extends EventEmitter {
+  #page = null;
+  #pagesRequested = false;
   #socket = null; #session = null; #handshake = null; #heartbeat = null; #connectTimer = null; #lastActivity = 0;
   // The host streams one preview per guest at a time, so downloads run in turn.
   #transfer = null; #transfers = Promise.resolve();
@@ -195,6 +208,8 @@ export class AgentClient extends EventEmitter {
     this.#setState('ended');
   }
   #teardown() {
+    this.#pagesRequested = false;
+    this.#finishPage(new Error('连接已断开，无法续读。'));
     clearInterval(this.#heartbeat); this.#heartbeat = null;
     clearTimeout(this.#connectTimer); this.#connectTimer = null;
     this.#session?.close(); this.#session = null; this.#handshake = null;
@@ -288,6 +303,7 @@ export class AgentClient extends EventEmitter {
         this.#send({ type: 'snapshot-request' });
         return;
       case 'offline':
+        this.#finishPage(new Error('分享者已离线，无法续读。'));
         this.hostOnline = false; this.#changed('host');
         return;
       case 'data':
@@ -299,9 +315,20 @@ export class AgentClient extends EventEmitter {
   }
   #payload(payload) {
     switch (payload.type) {
+      case 'visitor-recovery':
+        // Only the admitted, sealed channel can confirm a reusable scope.
+        if (typeof payload.scopeId === 'string' && SCOPE.test(payload.scopeId)
+          && Number.isSafeInteger(payload.expiresAt) && payload.expiresAt > Date.now() && payload.expiresAt <= Date.now() + 86400000) {
+          this.emit('recovery', { scopeId: payload.scopeId, expiresAt: payload.expiresAt });
+        }
+        return;
       case 'snapshot':
         if (!Array.isArray(payload.items) || !['idle', 'running', 'offline'].includes(payload.status)) return;
         if (typeof payload.revision === 'number' && typeof this.snapshot?.revision === 'number' && payload.revision < this.snapshot.revision) return;
+        if (Array.isArray(payload.capabilities) && payload.capabilities.includes('offer-message-pages')) {
+          if (!this.#pagesRequested) this.#pagesRequested = this.#send({ type: 'snapshot-request', pages: true });
+          return;
+        }
         this.snapshot = payload; this.snapshotAt = Date.now();
         if (payload.status === 'running') this.lastRunningAt = this.snapshotAt;
         this.hostOnline = payload.status !== 'offline';
@@ -324,13 +351,61 @@ export class AgentClient extends EventEmitter {
         this.#end(['expired', 'interrupted', 'paused'].includes(payload.reason) ? payload.reason : 'revoked');
         return;
       case 'share-paused':
+        this.#finishPage(new Error('共享已暂停，无法续读。'));
         this.hostOnline = false; this.#changed('host');
+        return;
+      case 'message-page': case 'message-unavailable':
+        this.#receivePage(payload);
         return;
       case 'image-chunk': case 'file-chunk': case 'image-unavailable': case 'file-unavailable':
         this.#transferPayload(payload);
         return;
       default:
     }
+  }
+  #finishPage(error, value) {
+    const page = this.#page;
+    if (!page) return;
+    clearTimeout(page.timer);
+    this.#page = null;
+    if (error) page.reject(error); else page.resolve(value);
+  }
+  #receivePage(payload) {
+    const p = this.#page;
+    if (!p || p.requestId !== payload.requestId) return;
+    const { text, totalChars, offset, messageId, version } = payload;
+    if (payload.type !== 'message-page' || messageId !== p.messageId || version !== p.version || offset !== p.offset
+      || totalChars !== p.total || typeof text !== 'string' || text.length > p.limit || offset + text.length > totalChars
+      || (!text.length && offset !== totalChars) || !text.isWellFormed()
+      || !this.hostOnline || !this.snapshot.items.some(item => item.id === messageId && dialogue(item)
+        && (item.textVersion ?? messageVersion(item)) === version)) {
+      this.#finishPage(new Error('消息已变化、不可见或位置无效。请重新 co2_read，从头读取同一版本。'));
+      return;
+    }
+    const next = offset + text.length;
+    this.#finishPage(null, { message_id: messageId, version, offset, text, total_chars: totalChars,
+      next_offset: next, has_more: next < totalChars });
+  }
+  async readMessage(messageId, { offset = 0, limit = 4000, version } = {}) {
+    if (this.state !== 'admitted' || !this.hostOnline) throw new Error('当前无法读取共享会话。');
+    if (!canPage(this.snapshot)) throw new Error('分享端未提供分段读取。请用 co2_read 查看可见内容。');
+    if (!validRange(offset, limit)) throw new Error('offset 必须是非负整数，limit 必须是 2–20000 的整数。');
+    const item = this.snapshot.items.find(i => i.id === messageId && dialogue(i));
+    if (typeof messageId !== 'string' || !item) throw new Error('请用 co2_read 获取当前可见的提问或回复 ID。');
+    const total = item.totalChars ?? item.text.length;
+    const current = item.textVersion ?? messageVersion(item);
+    if (offset > total || ((offset > 0 || version !== undefined) && version !== current)) {
+      throw new Error('位置或版本不匹配。续读请传回 version 和 next_offset，正文变化后请从头读取。');
+    }
+    if (this.#page) throw new Error('上一段仍在读取，请稍后重试。');
+    const request = { type: 'message-request', requestId: randomUUID(), messageId, version: current, offset, limit };
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => this.#finishPage(new Error('读取超时，请保持位置并缩小 limit 重试。')), 15000);
+      this.#page = { ...request, total, resolve, reject, timer };
+      try {
+        if (!this.#send(request)) this.#finishPage(new Error('连接不可用，无法续读。'));
+      } catch (error) { this.#finishPage(error); }
+    });
   }
   #finishTransfer(error, value) {
     const transfer = this.#transfer;
@@ -460,7 +535,7 @@ export function readableItems(snapshot, { roles = ['user', 'assistant', 'activit
     return {
       id: item.id, role: item.role,
       author: typeof item.author?.name === 'string' ? item.author.name : (item.role === 'assistant' ? hostAgentName(snapshot) : undefined),
-      text: clip(item.text, maxChars),
+      ...messagePreview(snapshot, item, maxChars),
       ...(attachments.length ? { attachments } : {}),
     };
   });

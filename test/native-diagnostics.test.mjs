@@ -57,18 +57,34 @@ test('diagnostic version metadata comes from the application bundle rather than 
 <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>test.co2.synthetic-diagnostics</string>
 <key>CFBundlePackageType</key><string>APPL</string><key>CFBundleShortVersionString</key><string>0.6.3</string>
 <key>CFBundleVersion</key><string>12345</string><key>Co2UpdateChannel</key><string>preview</string></dict></plist>`);
+    const desktop = path.join(directory, 'SyntheticDesktop.app');
+    const cli = path.join(desktop, 'Contents/Resources/codex-cli');
+    await fs.mkdir(cli, { recursive: true });
+    await fs.writeFile(path.join(desktop, 'Contents/Info.plist'), `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.openai.codex</string>
+<key>CFBundlePackageType</key><string>APPL</string><key>CFBundleShortVersionString</key><string>26.1204.51411</string></dict></plist>`);
+    await fs.writeFile(path.join(cli, 'codex-package.json'), '{"version":"0.176.0-alpha.10","extra":"private-field"}');
     const script = path.join(directory, 'main.swift');
     await fs.writeFile(script, 'import Foundation\nstruct BackgroundConfiguration {\n' + environment + '}\n' + `
 let resources = URL(fileURLWithPath: ${JSON.stringify(resources)})
-let env = BackgroundConfiguration.environment(resources: resources,
+let desktop = URL(fileURLWithPath: ${JSON.stringify(desktop)})
+let env = BackgroundConfiguration.environment(resources: resources, desktop: desktop,
     source: ["CO2_DIAGNOSTICS_VERSION":"untrusted", "CO2_DIAGNOSTICS_BUILD":"untrusted", "CO2_DIAGNOSTICS_CHANNEL":"untrusted", "OPENAI_API_KEY":"synthetic-secret"])
 precondition(env["CO2_DIAGNOSTICS_VERSION"] == "0.6.3")
 precondition(env["CO2_DIAGNOSTICS_BUILD"] == "12345")
 precondition(env["CO2_DIAGNOSTICS_CHANNEL"] == "preview")
+precondition(env["CO2_DIAGNOSTICS_DESKTOP_VERSION"] == "26.1204.51411")
+precondition(env["CO2_DIAGNOSTICS_CLI_VERSION"] == "0.176.0-alpha.10")
+precondition(!env.values.contains("private-field"))
 precondition(env["OPENAI_API_KEY"] == nil)
 let absent = BackgroundConfiguration.environment(resources: resources.appendingPathComponent("absent/Resources"),
-    source: ["CO2_DIAGNOSTICS_VERSION":"untrusted"])
+    source: ["CO2_DIAGNOSTICS_VERSION":"untrusted", "CO2_DIAGNOSTICS_DESKTOP_VERSION":"1.2.3", "CO2_DIAGNOSTICS_CLI_VERSION":"1.2.3"])
 precondition(absent["CO2_DIAGNOSTICS_VERSION"] == nil)
+precondition(absent["CO2_DIAGNOSTICS_DESKTOP_VERSION"] == nil && absent["CO2_DIAGNOSTICS_CLI_VERSION"] == nil)
+let package = desktop.appendingPathComponent("Contents/Resources/codex-cli/codex-package.json")
+try FileManager.default.moveItem(at: package, to: package.appendingPathExtension("copy"))
+try FileManager.default.createSymbolicLink(at: package, withDestinationURL: package.appendingPathExtension("copy"))
+precondition(BackgroundConfiguration.environment(resources: resources, desktop: desktop)["CO2_DIAGNOSTICS_CLI_VERSION"] == nil)
 print("diagnostic metadata passed")
 `);
     assert.equal(execFileSync('/usr/bin/swift', [script], { encoding: 'utf8', timeout: 30000 }).trim(), 'diagnostic metadata passed');

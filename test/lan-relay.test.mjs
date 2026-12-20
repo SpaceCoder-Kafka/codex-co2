@@ -117,7 +117,7 @@ test('the verified Bonjour hostname and raw IP require their own matching browse
   guest.ws.close();
 });
 
-test('only the current address-specific landing name can check the stable visitor endpoint', async t => {
+test('the numeric invitation and legacy landing name can check the stable visitor endpoint', async t => {
   const hostname = 'co2-test.local', entry = 'v4-c0a8140a.' + hostname;
   const f = await fixture(t, { lanHostname: hostname });
   const port = f.relay.lanServer.address().port;
@@ -130,6 +130,12 @@ test('only the current address-specific landing name can check the stable visito
   assert.equal(await status(f.url + '/entry.js', entryHost), 200);
   assert.equal(await status(f.url + '/guest.js', entryHost), 404);
   assert.equal(await status(f.url + '/lan-entry-check', { ...canonical, Origin: origin }), 204);
+  assert.equal(await status(f.url + '/lan-entry-check', { ...canonical, Origin: f.relay.inviteOrigin }), 204);
+  assert.equal(await status(f.url + '/entry.js', f.headers), 200);
+  assert.equal(await status(f.url + '/lan-ip', f.headers), 200);
+  assert.equal(await status(f.url + '/lan-ip', canonical), 404);
+  assert.equal(await status(f.url + '/lan-ip', entryHost), 404);
+  assert.equal(await status(f.url + '/lan-ip', { ...f.headers, Via: 'proxy' }), 403);
   assert.equal(await status(f.url + '/lan-entry-check', { ...canonical, Origin: 'http://somewhere.local:' + port }), 403);
   assert.equal(await status(f.url + '/lan-entry-check', { ...f.headers, Origin: origin }), 404);
   assert.equal(await status(f.url + '/', { ...entryHost, Via: 'proxy' }), 403);
@@ -140,6 +146,7 @@ test('only the current address-specific landing name can check the stable visito
   }
   f.relay.setLanHostname(null);
   assert.equal(await status(f.url + '/', entryHost), 403);
+  assert.equal(await status(f.url + '/lan-ip', f.headers), 200);
 });
 
 test('LAN recovery uses the numeric checkpoint on both origins and returns approved links on the guest’s own origin', async t => {

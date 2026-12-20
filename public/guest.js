@@ -2,6 +2,8 @@
 // The visitor's personal credential is never part of the URL. The end-to-end
 // key `k` is read here and never sent to the relay.
 const fragment = new URLSearchParams(window.location.hash.slice(1));
+// The numeric fallback is a one-time landing route, not a different invitation.
+if (window.location.pathname === '/lan-ip') window.history.replaceState(null, '', '/' + window.location.hash);
 let roomId = fragment.get('room') || '';
 let inviteToken = fragment.get('invite') || '';
 let e2eeKey = fragment.get('k') || '';
@@ -27,7 +29,8 @@ const ui = Object.fromEntries([
   'submission-summary', 'proposals-empty', 'backup-summary', 'backup-name', 'backup-unavailable',
   'identity-warning', 'open-backup-warning', 'manual-recovery', 'recovery-feedback', 'send-mode',
   'attach-button', 'attachment-input', 'compose-attachments',
-  'import-to-codex', 'codex-import-dialog', 'close-codex-import', 'retry-codex-import', 'codex-import-status', 'codex-import-scope',
+  'import-to-agent', 'agent-import-dialog', 'close-agent-import', 'agent-import-actions', 'retry-agent-import',
+  'agent-import-status', 'agent-import-scope',
 ].map((id) => [id, byId(id)]));
 const desktopBoundary = document.createElement('p');
 desktopBoundary.className = 'field-help';
@@ -35,10 +38,10 @@ desktopBoundary.hidden = true;
 ui['proposal-form'].append(desktopBoundary);
 
 const proposals = new Map();
-// Snapshot user items seen so far, and the rendered snapshot nodes. A sent
+// Snapshot user items seen so far, and the pending message nodes. A sent
 // message is shown at the end of the conversation until the host's own
 // history contains it, so the visitor never wonders whether it was sent.
-let knownUserIds = new Set(), snapshotNodes = [], hostAgentName = 'Codex';
+let knownUserIds = new Set(), pendingNodes = [], hostAgentName = 'Codex';
 let desktopReceiptRows = [];
 const selectedUploads = [], uploadWaiters = new Map();
 let uploadEnabled = false, uploadPolicyKnown = false, uploadGeneration = 0, uploadRunning = false;
@@ -65,7 +68,7 @@ const visitorKey = 'co2.visitor-identity';
 const identitiesKey = 'co2.visitor-identities';
 const validRecovery = value => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
 const newVisitorToken = () => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-let visitorToken = newVisitorToken(), savedVisitor = false;
+let visitorToken = newVisitorToken(), savedVisitor = false, joiningByLink = false;
 let recoveryRecord = null;
 let displayName = '';
 let lastRevision = null;
@@ -149,6 +152,24 @@ function validIdentity(saved) {
 }
 function sameIdentity(saved) {
   return scopeId ? saved.scopeId === scopeId : saved.roomId === roomId;
+}
+// A room-local browser identifier, separate from approved recovery records.
+// It cannot initiate a join by itself and is never used as a display label.
+function joinByLink() {
+  if (!validInvitation || terminal || invitationReloadPending || displayName || connecting || admitted
+    || ui['recovery-input'].value || ui['display-name'].value.trim()) return;
+  try {
+    const key = 'co2.link-visitors', now = Date.now();
+    const stored = JSON.parse(window.localStorage?.getItem(key) || '[]');
+    const records = Array.isArray(stored) ? stored.filter(r => validScope(r?.roomId) && validRecovery(r.token)
+      && Number.isSafeInteger(r.until) && r.until > now && r.until <= now + 86400000).slice(0, 50) : [];
+    visitorToken = records.find(r => r.roomId === roomId)?.token ?? visitorToken;
+    window.localStorage?.setItem(key, JSON.stringify([{ roomId, token: visitorToken, until: now + 86400000 },
+      ...records.filter(r => r.roomId !== roomId).slice(0, 49)]));
+  } catch { /* With storage disabled the identity lasts for this page only. */ }
+  joiningByLink = true;
+  displayName = '访客';
+  connect();
 }
 function storedIdentities() {
   try {
@@ -235,7 +256,7 @@ function stopHeartbeat() {
 }
 function checkHeartbeat() {
   if (terminal || socket?.readyState !== WebSocket.OPEN) return;
-  if (Date.now() - lastActivity > 75000) { socket.close(); return; }
+  if (Date.now() - lastActivity > 75000) { detachSocket(); disconnect(); return; }
   send({ type: 'ping' });
 }
 
@@ -278,9 +299,9 @@ function updateControls() {
     desktopBoundary.textContent = input + `会话定时同步，${hostAgentName} 忙时消息会排队。历史附件和消息署名可能不完整。`;
   }
   if (!canPropose()) hasImportableContent = false;
-  ui['import-to-codex'].hidden = !admitted;
-  ui['import-to-codex'].disabled = !hasImportableContent;
-  if (!hasImportableContent && ui['codex-import-dialog'].open) ui['codex-import-dialog'].close();
+  ui['import-to-agent'].hidden = !admitted;
+  ui['import-to-agent'].disabled = !hasImportableContent;
+  if (!hasImportableContent && ui['agent-import-dialog'].open) ui['agent-import-dialog'].close();
   ui['proposal-text'].disabled = !canPropose();
   ui['send-button'].disabled = !canPropose() || (!ui['proposal-text'].value.trim() && !selectedUploads.length)
     || selectedUploads.some(a => a.status !== 'ready');
@@ -519,6 +540,7 @@ function setTerminal(message, label, { preserveIdentity = false } = {}) {
   e2eeKey = '';
   detachSocket();
   ui.messages.replaceChildren();
+  pendingNodes = [];
   images?.clear(); clearRichText(); contentCapabilities = [];
   assistantTexts.clear();
   messageFolds.clear(); workFolds.clear();
@@ -548,11 +570,11 @@ function useRecoveredInvitation(next, request) {
   recoveredInvitationPending = true;
   validInvitation = isValidInvitation(roomId, inviteToken, e2eeKey);
   terminal = false; connecting = false; admitted = false; hostOnline = false;
-  savedVisitor = false; visitorToken = request.visitorToken; displayName = request.name;
+  savedVisitor = false; joiningByLink = false; visitorToken = request.visitorToken; displayName = request.name;
   lastRevision = null; receivedSnapshot = false; policyKnown = false; requireApproval = true; desktopBridge = false;
   reconnectAttempts = 0;
   // A new grant starts a fresh conversation connection, never a replay queue.
-  knownUserIds.clear(); snapshotNodes = []; desktopReceiptRows = [];
+  knownUserIds.clear(); pendingNodes = []; desktopReceiptRows = [];
   proposals.clear(); selectedUploads.length = 0; renderUploads(); renderProposals(); ui.messages.replaceChildren(); images?.clear(); clearRichText(); contentCapabilities = []; assistantTexts.clear(); messageFolds.clear(); workFolds.clear();
   ui['proposal-text'].value = ''; saveDraft(); resizeComposer();
   ui['proposal-feedback'].textContent = ''; ui['history-note'].hidden = true; ui['new-replies-button'].hidden = true;
@@ -634,6 +656,7 @@ function planExecutionPreview(item, parent) {
   const plan = item.presentation?.kind === 'plan_execution' && item.presentation.plan;
   if (typeof plan !== 'string' || !plan.trim()) return;
   const card = document.createElement('section'); card.className = 'plan-execution-card';
+  card.dataset.planFor = item.id;
   card.setAttribute('aria-label', '执行的计划');
   const caption = document.createElement('div'); caption.className = 'plan-card-caption'; caption.textContent = '☼  计划';
   const body = document.createElement('div'); body.className = 'plan-card-body markdown'; body.id = `plan-body-${++presentationSerial}`;
@@ -802,6 +825,62 @@ function renderTranscript(items, parent) {
   for (const id of messageFolds.keys()) if (!messageIds.has(id.startsWith('plan:') ? id.slice(5) : id)) messageFolds.delete(id);
 }
 
+function transcriptBlocks(root) {
+  const blocks = new Map();
+  for (const row of root.querySelectorAll('[data-message-id], [data-plan-for]')) {
+    const id = row.dataset.messageId ?? row.dataset.planFor;
+    row.querySelectorAll('.code-block').forEach((block, index) => {
+      blocks.set(JSON.stringify([id, row.className, index]), block);
+    });
+  }
+  return blocks;
+}
+
+function replaceTranscript(content) {
+  pendingNodes = [];
+  const previous = transcriptBlocks(ui.messages);
+  if (!previous.size) { ui.messages.replaceChildren(content); return; }
+  const next = transcriptBlocks(content);
+  const active = document.activeElement;
+  const selection = document.getSelection();
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+  const retained = [];
+  for (const [key, block] of previous) {
+    const target = next.get(key);
+    if (!target) continue;
+    const pre = block.firstElementChild, code = pre.firstElementChild;
+    const { scrollLeft, scrollTop } = pre;
+    const focused = block.contains(active);
+    const selected = pre.contains(anchorNode) && pre.contains(focusNode);
+    if (!scrollLeft && !scrollTop && !focused && !selected) continue;
+    const nextCode = target.firstElementChild.firstElementChild;
+    const before = code.textContent, after = nextCode.textContent;
+    if (code.className !== nextCode.className || !after.startsWith(before)) continue;
+    retained.push({ block, target, pre, code, suffix: after.slice(before.length), focused, selected, scrollLeft, scrollTop });
+  }
+  if (!retained.length) { ui.messages.replaceChildren(content); return; }
+  // Both trees must be connected for moveBefore to preserve native gestures.
+  const rows = [...ui.messages.children];
+  ui.messages.append(content);
+  for (const { block, target, code, suffix } of retained) {
+    if (suffix) {
+      // Append without replacing the text nodes at the ends of a selection.
+      code.append(document.createTextNode(suffix));
+      delete code.dataset.enhanced;
+    }
+    if (target.parentNode.moveBefore) target.parentNode.moveBefore(block, target);
+    else target.parentNode.insertBefore(block, target);
+    target.remove();
+  }
+  for (const row of rows) row.remove();
+  for (const { pre, focused, selected, scrollLeft, scrollTop } of retained) {
+    if (focused && document.activeElement !== active) active.focus({ preventScroll: true });
+    if (selected) selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
+    pre.scrollLeft = scrollLeft;
+    pre.scrollTop = scrollTop;
+  }
+}
+
 function renderSnapshot(payload) {
   if (!admitted || !Array.isArray(payload.items)
       || !['idle', 'running', 'offline'].includes(payload.status)) return;
@@ -838,8 +917,7 @@ function renderSnapshot(payload) {
   assistantTexts = nextAssistantTexts;
   const content = document.createDocumentFragment();
   renderTranscript(items, content);
-  ui.messages.replaceChildren(content);
-  snapshotNodes = [...ui.messages.children];
+  replaceTranscript(content);
   const users = allItems.filter(item => item.role === 'user');
   knownUserIds = new Set(users.map(item => item.id));
   // A private receipt can arrive after its visible row. Keep row identities,
@@ -905,7 +983,7 @@ function renderSnapshot(payload) {
 const proposalLabels = {
   pending: '等待分享者确认',
   processing: '正在提交给 Agent',
-  queued: '已提交到 Codex 队列',
+  queued: '已提交到 Agent 队列',
   accepted: '已交给 Agent',
   rejected: '分享者未接受',
   failed: '提交失败',
@@ -971,7 +1049,9 @@ function renderPendingSends() {
     article.append(label, text, delivery);
     return article;
   });
-  ui.messages.replaceChildren(...snapshotNodes, ...placeholders);
+  for (const node of pendingNodes) node.remove();
+  pendingNodes = placeholders;
+  ui.messages.append(...placeholders);
   if (placeholders.length) ui['empty-state'].hidden = true;
 }
 
@@ -1009,9 +1089,9 @@ function handleMessage(message) {
     case 'pong':
       break;
     case 'import-claimed':
-      if (activeImportTicket && message.ticket === activeImportTicket && ui['codex-import-dialog'].open) {
-        ui['codex-import-status'].textContent = '本机 Co² 已领取会话，请在 Co² 中查看导入结果。';
-        ui['retry-codex-import'].hidden = true;
+      if (activeImportTicket && message.ticket === activeImportTicket && ui['agent-import-dialog'].open) {
+        ui['agent-import-status'].textContent = '本机 Co² 已领取会话，请在 Co² 中查看导入结果。';
+        ui['agent-import-actions'].hidden = true;
         activeImportTicket = null;
       }
       break;
@@ -1027,11 +1107,13 @@ function handleMessage(message) {
       connecting = false;
       admitted = false;
       const restoring = savedVisitor && message.approvalRequired !== true;
-      setStatus(restoring ? '正在恢复访问' : '等待分享者确认', 'pending');
+      const opening = joiningByLink && message.approvalRequired !== true;
+      setStatus(opening ? '正在加入' : restoring ? '正在恢复访问' : '等待分享者确认', 'pending');
       ui['join-panel'].hidden = true;
       ui['member-panel'].hidden = false;
-      ui['member-title'].textContent = restoring ? '正在核对访客身份' : '申请已送达';
-      ui['member-description'].textContent = restoring ? '有效授权会自动恢复。如果授权已失效，分享者会收到加入申请。' : '分享者确认后，你就能查看对话并提交建议。';
+      ui['member-title'].textContent = opening || restoring ? '正在核对访客身份' : '申请已送达';
+      ui['member-description'].textContent = opening ? '正在验证邀请并建立加密连接。'
+        : restoring ? '有效授权会自动恢复。如果授权已失效，分享者会收到加入申请。' : '分享者确认后，你就能查看对话并提交建议。';
       if (!receivedSnapshot) emptyState(ui['member-title'].textContent, ui['member-description'].textContent);
       updateControls();
       break;
@@ -1040,6 +1122,7 @@ function handleMessage(message) {
       if (!handshake) return;
       try { session = handshake.accept(message.payload); handshake = null; }
       catch { e2eeFailed(); return; }
+      clearConnectionTimer(); // Waiting for the owner's decision has no connection deadline.
       // The display name reaches the host only inside the sealed channel.
       send({ type: 'identity', name: displayName });
       break;
@@ -1149,13 +1232,15 @@ function handleMessage(message) {
         invitationRecovery?.probe();
         return;
       }
-      if (payload.type === 'visitor-recovery' && Number.isSafeInteger(payload.expiresAt) && payload.expiresAt > Date.now()) {
-        savedVisitor = true;
+      if (payload.type === 'visitor-label' || payload.type === 'visitor-recovery') {
         if (typeof payload.name === 'string' && payload.name.trim() && [...payload.name].length <= 40
           && !/[\u0000-\u001f\u007f-\u009f]/u.test(payload.name)) {
           displayName = payload.name; ui['member-name'].textContent = displayName;
           ui['member-avatar'].textContent = [...displayName][0];
         }
+      }
+      if (payload.type === 'visitor-recovery' && Number.isSafeInteger(payload.expiresAt) && payload.expiresAt > Date.now()) {
+        savedVisitor = true; joiningByLink = false;
         // Only the host-confirmed scope is persisted. A URL identifier alone
         // never grants admission or extends the host's original expiry.
         recoveryRecord = { scopeId: validScope(payload.scopeId) ? payload.scopeId : '', roomId,
@@ -1253,18 +1338,24 @@ function connect() {
     disconnect('无法建立连接，请检查网络和邀请链接。');
     return;
   }
-  connectTimer = window.setTimeout(() => {
-    if (socket !== current || current.readyState === WebSocket.OPEN) return;
-    detachSocket();
-    disconnect('连接超时，请检查网络后重新申请连接。');
-  }, 15000);
+  const watchConnection = ms => {
+    clearConnectionTimer();
+    connectTimer = window.setTimeout(() => {
+      if (socket !== current) return;
+      detachSocket();
+      disconnect('连接超时，正在尝试重新连接。已有消息不会自动重发。');
+    }, ms);
+  };
+  watchConnection(15000);
   current.addEventListener('open', () => {
     if (socket !== current) return;
-    clearConnectionTimer();
+    // A tunnel can accept the upgrade and then stop forwarding frames, before
+    // the first pending message has even enabled the heartbeat.
+    watchConnection(30000);
     lastActivity = Date.now();
     endSession();
     send({ type: 'join', roomId, inviteToken, e2ee: true, sessionId: visitorToken });
-    setStatus(savedVisitor ? '正在恢复访问' : '等待分享者确认', 'pending');
+    setStatus(joiningByLink ? '正在加入' : savedVisitor ? '正在恢复访问' : '等待分享者确认', 'pending');
   });
   current.addEventListener('message', (event) => {
     if (socket !== current || typeof event.data !== 'string') return;
@@ -1351,17 +1442,17 @@ ui['collaboration-toggle'].addEventListener('click', () => {
   if (ui['collaboration-panel'].hidden) { refreshCollaboration(); showCollaboration(); }
   else closeCollaboration();
 });
-ui['import-to-codex'].addEventListener('click', () => {
+ui['import-to-agent'].addEventListener('click', () => {
   if (!canPropose() || !hasImportableContent) return;
-  ui['retry-codex-import'].hidden = false;
-  ui['codex-import-status'].textContent = '';
-  ui['codex-import-scope'].textContent = truncatedImport
+  ui['agent-import-actions'].hidden = false;
+  ui['agent-import-scope'].textContent = truncatedImport
     ? '共享记录已截断，仅导入当前共享范围内的提问、回复和附件。'
-    : '导入当前共享的提问、回复和附件，在你自己的 Codex 中继续。';
-  ui['codex-import-dialog'].showModal();
+    : '共享的提问、回复和附件会保存为独立会话，导入不会发送消息。';
+  ui['agent-import-dialog'].showModal();
+  launchReceiver();
 });
-ui['retry-codex-import'].addEventListener('click', () => {
-  if (!ui['codex-import-dialog'].open || !canPropose() || !hasImportableContent) return;
+function launchReceiver() {
+  if (!ui['agent-import-dialog'].open || ui['agent-import-actions'].hidden || !canPropose() || !hasImportableContent) return;
   const ticket = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, '0')).join('');
   // A fresh key per attempt seals the manifest and originals for this
   // device's Co². The host receives it sealed; the relay never sees it.
@@ -1369,24 +1460,24 @@ ui['retry-codex-import'].addEventListener('click', () => {
   activeImportTicket = ticket;
   if (!send({ type: 'import-key', key: importKey }) || !send({ type: 'import-offer', ticket })) {
     activeImportTicket = null;
-    ui['codex-import-status'].textContent = '无法联系共享服务，请在连接恢复后重试。';
+    ui['agent-import-status'].textContent = '无法联系共享服务，请在连接恢复后重试。';
     return;
   }
-  // Launch from the click itself. The URL carries only a short-lived import
-  // ticket and the guest origin, never the invitation fragment or dialog text.
+  // Launch inside the click gesture. The target stays in the local picker.
   const target = new URL('codex-co2://import');
   target.searchParams.set('origin', new URL(window.location.href).origin);
   target.searchParams.set('ticket', ticket);
   target.searchParams.set('key', importKey);
-  ui['codex-import-status'].textContent = '请允许浏览器打开 Co²，并在本机确认导入。';
+  ui['agent-import-status'].textContent = '请允许浏览器打开 Co²，在本机窗口核对来源并选择 Agent。导入完成前请保持此页在线。';
   try {
     window.location.assign(target.href);
   } catch {
-    ui['codex-import-status'].textContent = '浏览器未能打开 Co²。请先下载并安装，再点击「已安装，打开 Co²」。';
+    ui['agent-import-status'].textContent = '浏览器未能打开 Co²。请先下载并安装，再点击「重新打开 Co²」。';
   }
-});
-ui['close-codex-import'].addEventListener('click', () => ui['codex-import-dialog'].close());
-ui['codex-import-dialog'].addEventListener('close', () => { activeImportTicket = null; });
+}
+ui['retry-agent-import'].addEventListener('click', launchReceiver);
+ui['close-agent-import'].addEventListener('click', () => ui['agent-import-dialog'].close());
+ui['agent-import-dialog'].addEventListener('close', () => { activeImportTicket = null; });
 ui['collaboration-back'].addEventListener('click', () => showCollaboration());
 ui['collaboration-close'].addEventListener('click', () => closeCollaboration());
 ui['open-proposals'].addEventListener('click', () => showCollaboration('proposals'));
@@ -1420,7 +1511,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') invitationRecovery?.visible();
   if (document.visibilityState === 'visible' && admitted && !terminal
       && socket?.readyState === WebSocket.OPEN) {
-    if (heartbeatTimer !== null && Date.now() - lastActivity > 75000) socket.close();
+    if (heartbeatTimer !== null && Date.now() - lastActivity > 75000) checkHeartbeat();
     else send({ type: 'snapshot-request' });
   }
 });
@@ -1510,7 +1601,7 @@ invitationRecovery = window.createInviteRecovery?.({ invitation: validInvitation
   }, onUnavailable: () => {
     setTerminal('邀请不可恢复，请联系分享者发送新邀请。', '邀请不可恢复');
     ui['join-panel'].hidden = true;
-  }, onApproved: useRecoveredInvitation,
+  }, onApproved: useRecoveredInvitation, onAutoJoin: joinByLink,
 });
 if (!returningVisitor && invitationRecovery?.hasRequest) {
   terminal = true; ui['join-panel'].hidden = true;

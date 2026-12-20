@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.7.0"><img src="https://img.shields.io/badge/release-v0.7.0-2563eb" alt="发布版本 v0.7.0"></a>
+  <a href="https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.7.3"><img src="https://img.shields.io/badge/release-v0.7.3-2563eb" alt="发布版本 v0.7.3"></a>
   <img src="https://img.shields.io/badge/host-macOS%20%7C%20Windows-555555" alt="分享者：macOS 或 Windows">
   <img src="https://img.shields.io/badge/guest-any%20browser-2563eb" alt="协作者：任意浏览器">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e" alt="许可：MIT"></a>
@@ -29,17 +29,17 @@ brew tap SpaceCoder-Kafka/tap && brew install --cask SpaceCoder-Kafka/tap/codex-
 ```
 
 1. 打开 Co²，按提示连接 Codex（首次需安装桥接插件），选择一条会话。
-2. 生成邀请，私下发给同事。
-3. 批准同事加入。对方用浏览器打开即可，无需安装，也无需登录 Codex。
+2. 选择「公网访问」或「仅限内网」，生成邀请后私下发给同事，同一会话可同时使用两种邀请。
+3. 默认由你批准同事加入。对方用浏览器打开即可，无需安装，也无需登录 Codex。
 
-需要 DMG 或 Windows 版本？请从 [Releases](https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.7.0) 下载（macOS 包未经公证，Windows 包未签名，首次打开需确认）。连接、附件等细节见[使用指南](docs/guide.md)。
+需要 DMG 或 Windows 版本？请从 [Releases](https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.7.3) 下载（macOS 包未经公证，Windows 包未签名，首次打开需确认）。连接、附件等细节见[使用指南](docs/guide.md)。
 
 **如果 Co² 对你的团队有帮助，欢迎点一个 ⭐，让更多 Codex 用户发现它。**
 
 ## 为什么用 Co²
 
 - **和同一个 Agent 结对编程。** 同事跟着对话进展，直接补充上下文或给出下一步指令。
-- **交接工作不丢上下文。** 通过「导入到我的 Codex」，同事可以在自己电脑上得到一份独立副本继续推进。
+- **交接工作不丢上下文。** 点「导入到其他Agent」，在本机 Co² 选择 Codex、Claude Code 或 DeepSeek Harness，就能用独立副本继续对话。
 - **现场评审。** 评审者在浏览器中跟进回复和附件，工具审批仍由你掌控。
 
 | | 屏幕共享 | 复制粘贴对话 | **Codex Co²** |
@@ -60,6 +60,7 @@ https://github.com/user-attachments/assets/8afd1e67-bf40-4741-87cb-b7a8091a716f
 | 让 Claude Code 加入共享 | 打开 Co² 后会自动装好 `co2` 插件，把邀请链接交给 Claude Code |
 | 让 Codex 作为 Agent 加入 | 同样自动安装「Codex Co² Agent」，把邀请链接交给 Codex |
 | 分享 Claude Code 会话 | 在会话列表切到「Claude Code」标签 |
+| 与 DeepSeek Harness 互通（预览） | 打开 Co² 自动安装 [Harness 插件](docs/guide.md#deepseek-harness预览)，共享会话或作为 Agent 加入 |
 
 Agent 发来的消息默认需要你审批。在另一台电脑上手动安装、Claude Desktop 里找不到插件、版本要求和已知限制，见[使用指南](docs/guide.md#让-claude-code-加入预览)。
 
@@ -87,7 +88,7 @@ Co² 接入你已经打开的 Codex Desktop，不会重启、修补或替换它�
 
 - **同一个 Agent，同样的权限。** 协作者消息沿用会话已有的工具、沙箱和额度，请只邀请可信任的人。
 - **只共享一条会话。** 你的其他会话和 Codex 凭据都不会共享。
-- **控制权在你手里。** 每位协作者都需你批准；可以要求逐条审批消息，也可以随时撤销访问。工具审批仍在 Desktop 中处理。
+- **控制权在你手里。** 可分别允许浏览器访客和 Agent 凭邀请直接加入，也可以逐条审批消息、随时停止共享。工具审批仍在 Desktop 中处理。
 - **撤权只能阻止后续传输。** 无法收回对方已复制的内容。
 
 ## 了解更多

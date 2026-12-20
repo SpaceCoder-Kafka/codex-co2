@@ -27,7 +27,7 @@ const PAGE_SIZE = 30, MAX_METADATA_BYTES = 1024 * 1024;
 const safeText = (value, max) => typeof value === 'string' && value.length <= max
   && !/[\u0000-\u001f\u007f]/u.test(value);
 
-async function desktopRecords(roots) {
+async function desktopRecords(roots, expectedName) {
   const files = [];
   async function visit(dir, depth) {
     const stat = await fs.lstat(dir).catch(() => null);
@@ -35,7 +35,7 @@ async function desktopRecords(roots) {
     for (const entry of await fs.readdir(dir, { withFileTypes: true }).catch(() => [])) {
       const file = path.join(dir, entry.name);
       if (entry.isDirectory() && depth < 2) await visit(file, depth + 1);
-      else if (entry.isFile() && DESKTOP_SESSION_FILE.test(entry.name)) {
+      else if (entry.isFile() && (expectedName === undefined || entry.name === expectedName) && DESKTOP_SESSION_FILE.test(entry.name)) {
         const stat = await fs.lstat(file).catch(() => null);
         if (stat?.isFile() && stat.size <= MAX_METADATA_BYTES) files.push({ file, updatedAt: stat.mtimeMs });
       }
@@ -45,23 +45,36 @@ async function desktopRecords(roots) {
   return files;
 }
 
-async function desktopMetadata({ file, updatedAt }) {
+async function desktopMetadata({ file, updatedAt }, receipt = false) {
   let handle;
   try {
     handle = await fs.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     const stat = await handle.stat();
-    if (!stat.isFile() || stat.size > MAX_METADATA_BYTES
+    if (!stat.isFile() || stat.size > MAX_METADATA_BYTES || (receipt && stat.nlink !== 1)
       || typeof process.getuid === 'function' && stat.uid !== process.getuid()) return null;
     const raw = JSON.parse(await handle.readFile('utf8'));
     if (!record(raw) || raw.isArchived === true || raw.sshConfig || raw.wslConfig
       || !UUID.test(raw.cliSessionId ?? '') || raw.sessionId + '.json' !== path.basename(file)
-      || !safeText(raw.cwd, 4096) || !path.isAbsolute(raw.cwd)
-      || !safeText(raw.title, 512) || !raw.title.trim()) return null;
+      || !safeText(raw.cwd, 4096) || !path.isAbsolute(raw.cwd)) return null;
+    if (receipt) return { id: raw.cliSessionId.toLowerCase(), cwd: raw.cwd, updatedAt: stat.mtimeMs };
+    if (!safeText(raw.title, 512) || !raw.title.trim()) return null;
     // Project only picker metadata. In particular, never return pending input,
     // settings, remote-control details or paths to conversation body files.
     return { id: raw.cliSessionId.toLowerCase(), title: raw.title.trim(), cwd: raw.cwd, updatedAt, available: false };
   } catch { return null; }
   finally { await handle?.close(); }
+}
+
+// A successful CLI handoff alone does not tell us that Code mode accepted
+// this session. Check only fresh, local Desktop metadata, never a transcript.
+export async function desktopReceivedImport(dirs, { sessionId, cwd, since }) {
+  if (!UUID.test(sessionId)) return false;
+  for (const entry of await desktopRecords(dirs, 'local_' + sessionId + '.json')) {
+    if (entry.updatedAt < since) continue;
+    const metadata = await desktopMetadata(entry, true);
+    if (metadata?.id === sessionId && metadata.updatedAt >= since && path.relative(metadata.cwd, cwd) === '') return true;
+  }
+  return false;
 }
 
 // File names and mtimes establish a lightweight recent-first snapshot. Read

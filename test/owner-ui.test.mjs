@@ -192,6 +192,24 @@ test('Claude plugin status updates in place and only explicit refresh retries in
   state('failed');
   assert.equal(hint.textContent, codexHint);
 });
+test('Harness installation states are distinct, localized, and only explicit refresh retries', () => {
+  for (const language of ['zh-CN', 'zh-TW', 'en']) {
+    const page = browser({ nativeLanguage: language }), e = page.elements;
+    const state = pluginStatus => page.receive({ type: 'state', rooms: [], threadSources: [
+      { id: 'deepseek-harness', name: 'DeepSeek Harness', pluginStatus },
+    ] });
+    state('checking'); tab(e['thread-sources'], 'deepseek-harness').onclick();
+    const count = page.sent.length, hints = new Set();
+    for (const status of ['checking', 'missing', 'initialize', 'incompatible', 'disabled', 'conflict', 'failed', 'installed', 'updated', 'ready']) {
+      state(status); assert.ok(e['thread-hint'].textContent); hints.add(e['thread-hint'].textContent);
+    }
+    assert.equal(hints.size, 10); assert.equal(page.sent.length, count);
+    if (language === 'en') assert.match(e['thread-hint'].textContent, /Harness plugin is installed/);
+    e.refresh.onclick();
+    expectThreadRequest(page.sent.at(-1), { source: 'deepseek-harness', search: '', verifyInstallation: true });
+  }
+});
+
 test('recent Claude sessions load more while unopened rows explain how to share and become available after refresh', () => {
   const page = browser(), e = page.elements;
   page.receive({ type: 'state', rooms: [], threadSources: [{ id: 'claude-code', name: 'Claude Code' }] });
@@ -339,7 +357,7 @@ test('shared rooms and share history split into Codex and Claude Code tabs witho
 const recoveryRequest = (overrides = {}) => ({ requestId: 'request-1', roomId: 'ended-room', threadId: 'synthetic-thread',
   title: '<script>synthetic old conversation</script>', name: '<img onerror=synthetic requester>',
   createdAt: Date.now() - 60000, expiresAt: Date.now() + 3600000, status: 'pending', ...overrides });
-const network = (overrides = {}) => ({ intranetOnly: false, lanAddress: null, configurable: true,
+const network = (overrides = {}) => ({ perShare: overrides.configurable !== false, intranetOnly: false, lanAddress: null, configurable: true,
   interfaces: [{ name: 'synthetic-en0', address: '192.168.40.20' }], ...overrides });
 const lanState = (overrides = {}) => ({ type: 'state', rooms: [], connection: { state: 'local' },
   network: network({ intranetOnly: true, lanAddress: '192.168.40.20' }), ...overrides });
@@ -400,7 +418,7 @@ test('Desktop status, retry and queued proposals are translated without claiming
       assert.equal(e['desktop-status'].textContent, messages[language][connected ? 'Codex 已连接' : 'Codex 未连接，共享已暂停']);
       assert.equal(e['reconnect-desktop'].hidden, connected);
       assert.equal(e['reconnect-desktop'].textContent, messages[language]['重试']);
-      assert.ok(page.nodes().some(n => n.dataset.state === 'queued' && n.textContent === messages[language]['已提交到 Codex 队列']));
+      assert.ok(page.nodes().some(n => n.dataset.state === 'queued' && n.textContent === messages[language]['已提交到 Agent 队列']));
       assert.equal(page.nodes().find(n => n.className === 'proposal-preview').firstElementChild.textContent, queuedRoom.proposals[0].preview);
       assert.equal(page.nodes().some(n => n.textContent === messages[language]['提交结果不确定。请在 Codex 确认是否已执行；不会自动重试。']), false);
     }
@@ -625,7 +643,7 @@ test('each intranet invitation lifetime requires confirmation and sends its exac
     assert.equal(e['invite-lifetime'].getAttribute('aria-describedby'), 'invite-lifetime-hint');
     assert.equal(selectedLifetime(page), '1h');
     assert.equal(e['invite-lifetime-1h'].focused, true);
-    assert.equal(e.share.disabled, true); assert.equal(e['intranet-only'].disabled, true);
+    assert.equal(e.share.disabled, true); assert.equal(e['scope-lan'].disabled, true);
     assert.equal(page.sent.some(m => m.type === 'share'), false);
     e.share.onclick();
     chooseLifetime(page, lifetime);
@@ -633,7 +651,7 @@ test('each intranet invitation lifetime requires confirmation and sends its exac
     e['invite-lifetime-confirm'].onclick(); e['invite-lifetime-confirm'].onclick(); e.share.onclick();
     assert.equal(e['invite-lifetime-dialog'].open, false);
     assert.deepEqual(page.sent.filter(m => m.type === 'share'), [{ type: 'share', threadId: 'synthetic-thread',
-      ownerName: 'A', inviteLifetime: lifetime }]);
+      ownerName: 'A', inviteLifetime: lifetime, intranetOnly: true, lanAddress: '192.168.40.20' }]);
   }
 });
 
@@ -643,7 +661,7 @@ test('cancel and Escape generate no invitation, restore focus and reset the next
   chooseLifetime(page, 'permanent');
   e['invite-lifetime-cancel'].onclick();
   assert.equal(e['invite-lifetime-dialog'].open, false); assert.equal(e.share.disabled, false);
-  assert.equal(e.share.focused, true); assert.equal(e['intranet-only'].disabled, false);
+  assert.equal(e.share.focused, true); assert.equal(e['scope-lan'].disabled, false);
   e.share.onclick(); assert.equal(selectedLifetime(page), '1h');
   let prevented = false;
   e['invite-lifetime-dialog'].oncancel({ preventDefault() { prevented = true; } });
@@ -651,29 +669,57 @@ test('cancel and Escape generate no invitation, restore focus and reset the next
   assert.equal(page.sent.some(m => m.type === 'share'), false);
 });
 
-test('public share and history restore bypass the lifetime picker and omit intranet fields', () => {
-  const page = browser(), e = page.elements;
-  page.receive({ type: 'state', rooms: [], network: network(),
-    history: [{ threadId: 'past', title: 'Synthetic history', lastSharedAt: 1 }] });
+test('public invite progress follows tunnel and health stages, then releases the share button on timeout', () => {
+  const page = browser(), e = page.elements, state = { type: 'state', rooms: [], network: network() };
+  page.receive(state);
   page.receive({ type: 'threads', threads: [{ id: 'synthetic-thread', name: 'Synthetic session' }] });
   e['owner-name'].value = 'A'; e.share.onclick();
-  assert.deepEqual(page.sent.at(-1), { type: 'share', threadId: 'synthetic-thread', ownerName: 'A' });
+  page.receive({ ...state, networkBusy: true, connection: { state: 'connecting', stage: 'tunnel' } });
+  assert.equal(e.share.textContent, '正在建立公网入口…');
+  page.receive({ ...state, networkBusy: true, connection: { state: 'connecting', stage: 'health', timeoutMs: 30000 } });
+  assert.equal(e.share.textContent, '正在检查公网连接…');
+  assert.match(e.notice.textContent, /最多等待 30 秒/);
+  assert.equal(e.share.disabled, true);
+  e.language.value = 'en'; e.language.onchange();
+  assert.match(e.notice.textContent, /30 seconds/);
+  page.receive({ ...state, connection: { state: 'unavailable' } });
+  page.receive({ type: 'error', operation: 'share', message: '公网入口检查超时，请检查网络或切换网络后重试。' });
+  assert.match(e.notice.textContent, /timed out/);
+  assert.equal(e.share.disabled, false);
+  assert.equal(e['check-connection'].disabled, false);
+  assert.equal(page.copies.length, 0);
+  assert.equal(page.sent.filter(m => m.type === 'share').length, 1);
+  e.language.value = 'zh-CN'; e.language.onchange();
+  e.share.onclick();
+  page.receive({ ...state, networkBusy: true, connection: { state: 'online', stage: 'recheck' } });
+  assert.equal(e.share.textContent, '正在检查公网连接…');
+  page.receive({ ...state, networkBusy: true, connection: { state: 'online' } });
+  assert.equal(e.share.textContent, '正在生成邀请…');
+});
+
+test('public share and history restore bypass the lifetime picker and omit LAN address and lifetime', () => {
+  const page = browser(), e = page.elements;
+  page.receive({ type: 'state', rooms: [], network: network(),
+    history: [{ threadId: 'past', intranetOnly: false, title: 'Synthetic history', lastSharedAt: 1 }] });
+  page.receive({ type: 'threads', threads: [{ id: 'synthetic-thread', name: 'Synthetic session' }] });
+  e['owner-name'].value = 'A'; e.share.onclick();
+  assert.deepEqual(page.sent.at(-1), { type: 'share', threadId: 'synthetic-thread', ownerName: 'A', intranetOnly: false });
   assert.ok(!e['invite-lifetime-dialog'].open);
   page.receive({ type: 'share-result', threadId: 'synthetic-thread' });
   page.click('重新分享并复制邀请');
-  assert.deepEqual(page.sent.at(-1), { type: 'reshare', threadId: 'past' });
+  assert.deepEqual(page.sent.at(-1), { type: 'reshare', threadId: 'past', intranetOnly: false });
   assert.ok(!e['invite-lifetime-dialog'].open);
 });
 
 test('context menu, history and offline restore share the intranet lifetime picker and copy only after native acknowledgement', () => {
   for (const entry of ['context', 'history', 'offline']) {
     const page = lifetimePage({ nativeCopy: 'manual' }), e = page.elements;
-    const saved = { threadId: 'synthetic-thread', title: 'Synthetic history', lastSharedAt: 1 };
+    const saved = { intranetOnly: true, threadId: 'synthetic-thread', title: 'Synthetic history', lastSharedAt: 1 };
     const old = { ...room(), threadId: saved.threadId, state: 'offline', intranetOnly: true, inviteLifetime: '1h', inviteExpiresAt: Date.now() + 3600000 };
     page.receive(lanState({ rooms: entry === 'offline' ? [old] : [], history: [saved] }));
     if (entry === 'context') {
       page.threadRows()[0].oncontextmenu({ preventDefault() {}, clientX: 100, clientY: 100 });
-      e['menu-share'].onclick();
+      e['menu-share-lan'].onclick();
     } else page.click('重新分享并复制邀请');
     assert.equal(e['invite-lifetime-dialog'].open, true, entry);
     assert.equal(page.sent.some(m => ['share', 'reshare'].includes(m.type)), false, entry);
@@ -736,7 +782,8 @@ test('intranet lifetime dialog and fixed or permanent validity translate without
     e.language.value = language; e.language.onchange();
     assert.equal(e['invite-lifetime-dialog'].open, true);
     assert.equal(selectedLifetime(page), 'permanent');
-    assert.equal(e['invite-lifetime-title'].textContent, messages[language]['内网邀请有效期']);
+    assert.equal(e['invite-lifetime-title'].textContent, messages[language]['生成内网邀请']);
+    assert.equal(e['invite-lifetime-description'].textContent, 'Synthetic session');
     assert.deepEqual(['1h', '1d', '7d', 'permanent'].map(value => e[`invite-lifetime-label-${value}`].textContent), ['1 小时', '1 天', '7 天', '永久'].map(key => messages[language][key]));
     assert.equal(e['invite-lifetime-permanent'].getAttribute('type'), 'radio');
     assert.equal(e['invite-lifetime-permanent'].getAttribute('aria-describedby'), 'invite-permanent-tooltip');
@@ -752,13 +799,13 @@ test('intranet lifetime dialog and fixed or permanent validity translate without
   }
 });
 
-test('a network change, another window sharing the chosen session or disconnect cancels pending intranet generation', () => {
+test('a network change, another window sharing the same LAN scope or disconnect cancels pending intranet generation', () => {
   for (const change of ['public', 'address', 'shared', 'disconnect']) {
     const page = lifetimePage(), e = page.elements;
     e.share.onclick(); chooseLifetime(page, 'permanent');
     if (change === 'public') page.receive({ type: 'state', rooms: [], network: network() });
     if (change === 'address') page.receive(lanState({ network: network({ intranetOnly: true, lanAddress: '10.5.0.20' }) }));
-    if (change === 'shared') page.receive(lanState({ rooms: [{ ...room(), threadId: 'synthetic-thread' }] }));
+    if (change === 'shared') page.receive(lanState({ rooms: [{ ...room(), intranetOnly: true, threadId: 'synthetic-thread' }] }));
     if (change === 'disconnect') page.socket.close();
     assert.equal(e['invite-lifetime-dialog'].open, false, change);
     e['invite-lifetime-confirm'].onclick();
@@ -822,20 +869,21 @@ test('LAN invites are offered only for an online room on the current reachable g
   assert.equal(page.copyRequests.length, 2);
 });
 
-test('LAN invitations copy the current stable hostname by default and offer the exact numeric alternative', () => {
-  const page = browser(), guestOrigin = 'http://co2-lab.local:47830', fragment = '/#room=synthetic';
-  const shared = { ...room(), intranetOnly: true, inviteUrl: guestOrigin + fragment,
-    ipInviteUrl: 'http://192.168.40.20:47830' + fragment };
-  const networkState = network({ intranetOnly: true, lanAddress: '192.168.40.20', guestOrigin });
+test('LAN invitations copy one numeric entry with automatic hostname detection', () => {
+  const page = browser(), guestOrigin = 'http://192.168.40.20:47830', fragment = '/#room=synthetic';
+  const shared = { ...room(), intranetOnly: true, inviteUrl: guestOrigin + fragment };
+  const networkState = network({ intranetOnly: true, lanAddress: '192.168.40.20', guestOrigin, hostnameAvailable: true });
   page.receive(lanState({ rooms: [shared], network: networkState }));
   page.receive({ type: 'share-result', roomId: shared.roomId, restored: true });
-  page.click('复制 IP 邀请'); page.click('复制邀请');
-  assert.deepEqual(page.copies, [shared.inviteUrl, shared.ipInviteUrl, shared.inviteUrl]);
-  page.receive(lanState({ rooms: [{ ...shared, ipInviteUrl: 'http://192.168.40.21:47830' + fragment }], network: networkState }));
-  assert.ok(!page.nodes().some(node => node.textContent === '复制 IP 邀请'));
-  for (const origin of [null, 'http://other.local:47830', 'http://co2-lab.local:47831', 'http://192.168.40.20:47830']) {
+  assert.ok(page.nodes().some(n => n.textContent.includes('否则继续使用 IP')));
+  assert.ok(!page.nodes().some(n => n.textContent === '复制 IP 邀请'));
+  page.click('复制邀请');
+  assert.deepEqual(page.copies, [shared.inviteUrl, shared.inviteUrl]);
+  page.receive(lanState({ rooms: [shared], network: { ...networkState, hostnameAvailable: false } }));
+  assert.ok(page.nodes().some(n => n.textContent.includes('当前使用 IP 邀请')));
+  for (const origin of [null, 'http://other.local:47830', 'http://192.168.40.20:47831', 'http://192.168.40.21:47830']) {
     page.receive(lanState({ rooms: [shared], network: { ...networkState, guestOrigin: origin } }));
-    assert.ok(!page.nodes().some(node => node.textContent === '复制邀请' || node.textContent === '复制 IP 邀请'));
+    assert.ok(!page.nodes().some(node => node.textContent === '复制邀请'));
   }
 });
 
@@ -892,45 +940,56 @@ test('ordinary browser copying still reports actual clipboard success and preser
   assert.equal(unsupported.elements.notice.textContent, '请手动复制链接');
 });
 
-test('access scope stays a draft until saved, then locks all entry operations until the server responds', () => {
+test('the segmented control only changes this invitation and never mutates running rooms or network settings', () => {
   const page = browser(), e = page.elements;
-  const state = { type: 'state', rooms: [], connection: { state: 'local' }, network: network(),
-    history: [{ threadId: 'past', title: 'Synthetic history', lastSharedAt: Date.now() }] };
+  const state = { type: 'state', rooms: [{ ...room(), threadId: 'live' }], network: network(),
+    connections: { public: { state: 'online' }, lan: { state: 'not-started' } } };
   page.receive(state); page.receive({ type: 'threads', threads: [{ id: 'selected', name: 'Synthetic' }] });
   e['owner-name'].value = 'A';
-  assert.equal(e['network-current'].textContent, '当前：公网分享');
-  assert.equal(e['save-network'].disabled, true);
+  assert.equal(e['intranet-only'], undefined);
+  assert.equal(e['share-scope'].hidden, false);
+  assert.equal(e['scope-public'].checked, true);
+  assert.equal(e.share.textContent, '生成公网邀请 ↗');
   const before = page.sent.length;
-  e['intranet-only'].checked = true; e['intranet-only'].onchange();
+  e['scope-lan'].checked = true; e['scope-lan'].onchange();
+  assert.equal(e.share.textContent, '生成内网邀请 ↗');
+  assert.equal(e['scope-public'].checked, false);
   assert.equal(page.sent.length, before);
-  assert.equal(e['lan-address-row'].hidden, false);
-  assert.equal(e['lan-address'].value, '192.168.40.20');
-  assert.equal(e['network-current'].textContent, '当前：公网分享');
-  assert.ok(e['network-note'].textContent.includes('尚未保存'));
-  e['save-network'].onclick();
-  assert.deepEqual(page.sent.at(-1), { type: 'set-network-mode', intranetOnly: true, lanAddress: '192.168.40.20' });
-  assert.equal(e['save-network'].disabled, true); assert.equal(e['intranet-only'].disabled, true);
-  assert.equal(e.share.disabled, true); assert.equal(e['menu-share'].disabled, true);
-  const saving = page.sent.length;
-  e.share.onclick(); e['check-connection'].onclick(); e['rebuild-relay'].onclick(); e['rebuild-relay'].onclick();
-  page.click('重新分享并复制邀请');
-  assert.equal(page.sent.length, saving);
-  page.receive({ ...state, networkBusy: true });
-  assert.equal(e['intranet-only'].checked, true); assert.equal(e['network-current'].textContent, '当前：公网分享');
-  page.receive({ ...state, network: network({ intranetOnly: true, lanAddress: '192.168.40.20' }), networkBusy: false });
-  page.receive({ type: 'network-result', network: network({ intranetOnly: true, lanAddress: '192.168.40.20' }) });
-  assert.equal(e['network-current'].textContent, '当前：仅内网可访问');
-  assert.equal(e['network-status'].textContent, '访问范围已保存');
-  assert.equal(e.share.disabled, false); assert.equal(e['intranet-only'].disabled, false);
-  e['intranet-only'].checked = false; e['intranet-only'].onchange(); e['save-network'].onclick();
-  assert.deepEqual(page.sent.at(-1), { type: 'set-network-mode', intranetOnly: false });
+  page.click('复制邀请'); assert.deepEqual(page.copies, [state.rooms[0].inviteUrl]);
+  e.share.onclick();
+  assert.equal(e['invite-address'].value, '192.168.40.20');
+  e['invite-lifetime-confirm'].onclick();
+  assert.deepEqual(page.sent.slice(before), [{ type: 'share', intranetOnly: true, threadId: 'selected',
+    ownerName: 'A', lanAddress: '192.168.40.20', inviteLifetime: '1h' }]);
+});
+
+test('first LAN invitation requires choosing between interfaces and keeps the draft across public events', () => {
+  const page = browser(), e = page.elements;
+  const interfaces = [{ name: 'en0', address: '192.168.40.20' }, { name: 'utun0', address: '10.1.2.3' }];
+  const state = { type: 'state', rooms: [], network: network({ interfaces }) };
+  page.receive(state); page.receive({ type: 'threads', threads: [{ id: 'selected', name: 'Synthetic' }] });
+  e['owner-name'].value = 'A';
+  page.threadRows()[0].oncontextmenu({ preventDefault() {} });
+  assert.equal(e['menu-share'].hidden, false); assert.equal(e['menu-share-lan'].hidden, false);
+  e['menu-share-lan'].onclick();
+  assert.equal(e['invite-address-row'].hidden, false); assert.equal(e['invite-address'].value, '');
+  assert.equal(e['invite-lifetime-confirm'].disabled, true);
+  e['invite-lifetime-confirm'].onclick();
+  assert.ok(!page.sent.some(m => m.type === 'share'));
+  e['invite-address'].value = '10.1.2.3'; e['invite-address'].onchange();
+  chooseLifetime(page, '7d');
+  page.receive({ ...state, networkBusy: true, networkBusyByScope: { public: true, lan: false },
+    connections: { public: { state: 'connecting' }, lan: { state: 'not-started' } } });
+  assert.equal(e['invite-lifetime-dialog'].open, true);
+  assert.equal(e['invite-lifetime-confirm'].disabled, false); e['invite-lifetime-confirm'].onclick();
+  assert.deepEqual(page.sent.at(-1), { type: 'share', intranetOnly: true, threadId: 'selected',
+    ownerName: 'A', lanAddress: '10.1.2.3', inviteLifetime: '7d' });
 });
 
 test('multiple intranet addresses require an explicit choice and failed saves retain the draft for correction', () => {
   const page = browser(), e = page.elements;
   const interfaces = [{ name: 'synthetic-en0', address: '192.168.40.20' }, { name: 'synthetic-en1', address: '10.5.0.20' }];
   page.receive({ type: 'state', rooms: [], network: network({ interfaces }) });
-  e['intranet-only'].checked = true; e['intranet-only'].onchange();
   assert.equal(e['lan-address'].value, '');
   e['save-network'].onclick();
   assert.equal(page.sent.filter(m => m.type === 'set-network-mode').length, 0);
@@ -938,7 +997,7 @@ test('multiple intranet addresses require an explicit choice and failed saves re
   e['lan-address'].value = '10.5.0.20'; e['lan-address'].onchange(); e['save-network'].onclick();
   assert.equal(page.sent.at(-1).lanAddress, '10.5.0.20');
   page.receive({ type: 'error', operation: 'set-network-mode', message: 'Synthetic write failure' });
-  assert.equal(e['intranet-only'].checked, true); assert.equal(e['lan-address'].value, '10.5.0.20');
+  assert.equal(e['scope-public'].checked, true); assert.equal(e['lan-address'].value, '10.5.0.20');
   assert.equal(e['save-network'].disabled, false); assert.ok(e['network-status'].textContent.includes('未能保存'));
   page.receive({ type: 'state', rooms: [], network: network() });
   assert.equal(e['lan-address'].value, '');
@@ -955,7 +1014,7 @@ test('a saved unavailable LAN address stays out of the picker until the host exp
     page.receive(lanState({ network: network({ intranetOnly: true, lanAddress: oldAddress, interfaces }) }));
     assert.deepEqual(picker.children.map(option => option.value), ['', ...interfaces.map(item => item.address)]);
     assert.equal(picker.value, '');
-    assert.equal(e['intranet-only'].checked, true);
+    assert.equal(e['scope-lan'].checked, true);
     assert.equal(save.disabled, true);
     save.onclick();
   }
@@ -967,56 +1026,54 @@ test('a saved unavailable LAN address stays out of the picker until the host exp
   assert.deepEqual(page.sent.at(-1), { type: 'set-network-mode', intranetOnly: true, lanAddress: wifi.address });
 });
 
-test('server access scope synchronizes across windows while drafts remain separate and busy or active shares forbid changes', () => {
-  const page = browser(), e = page.elements;
-  page.receive({ type: 'state', rooms: [], network: network() });
-  page.receive({ type: 'state', rooms: [], network: network({ intranetOnly: true, lanAddress: '192.168.40.20' }) });
-  assert.equal(e['intranet-only'].checked, true);
-  e['intranet-only'].checked = false; e['intranet-only'].onchange();
-  page.receive({ type: 'state', rooms: [], network: network({ intranetOnly: true, lanAddress: '192.168.40.20' }), networkBusy: true });
-  assert.equal(e['intranet-only'].checked, false);
-  assert.equal(e['network-current'].textContent, '当前：仅内网可访问');
-  assert.equal(e['save-network'].disabled, true); assert.equal(e['intranet-only'].disabled, true);
-  const before = page.sent.length; e['save-network'].onclick(); assert.equal(page.sent.length, before);
-  page.receive({ type: 'state', rooms: [room()], network: network({ intranetOnly: true, lanAddress: '192.168.40.20' }) });
-  assert.equal(e['intranet-only'].disabled, true); assert.ok(e['network-note'].textContent.includes('先结束所有共享'));
-  e['save-network'].onclick(); assert.equal(page.sent.length, before);
-  page.receive({ type: 'state', rooms: [], network: network({ intranetOnly: true, lanAddress: '192.168.40.20' }) });
-  assert.equal(e['intranet-only'].disabled, false); assert.equal(e['intranet-only'].checked, false);
+test('address repair locks only LAN operations and retains an independent public selection', () => {
+  const page = lifetimePage(), e = page.elements;
+  const wifi = { name: 'en0', address: '192.168.61.198' };
+  const state = lanState({ network: network({ intranetOnly: true, lanAddress: '192.168.40.20', interfaces: [wifi] }),
+    rooms: [{ ...room(), threadId: 'other' }] });
+  page.receive(state);
+  e['scope-public'].checked = true; e['scope-public'].onchange();
+  e['lan-address'].value = wifi.address; e['lan-address'].onchange();
+  assert.equal(e['save-network'].disabled, false);
+  e['save-network'].onclick();
+  assert.equal(e['save-network'].disabled, true); assert.equal(e['menu-share-lan'].disabled, true);
+  assert.equal(e['scope-public'].checked, true); assert.equal(e.share.disabled, false);
+  e.share.onclick();
+  assert.deepEqual(page.sent.at(-1), { type: 'share', threadId: 'synthetic-thread', ownerName: 'A', intranetOnly: false });
 });
 
-test('startup-managed access scope and disconnected managers cannot change the network even through direct handlers', () => {
+test('startup-managed access and disconnected managers cannot switch networks even through direct handlers', () => {
   const page = browser(), e = page.elements;
   page.receive({ type: 'state', rooms: [], network: network({ configurable: false }) });
-  assert.equal(e['intranet-only'].disabled, true); assert.ok(e['network-note'].textContent.includes('启动参数'));
-  e['intranet-only'].checked = true; e['intranet-only'].onchange(); e['save-network'].onclick();
-  assert.equal(e['intranet-only'].checked, false);
+  assert.equal(e['share-scope'].hidden, true); assert.ok(e['network-current'].textContent.includes('启动参数'));
+  e['scope-lan'].checked = true; e['scope-lan'].onchange(); e['save-network'].onclick();
+  assert.equal(e['scope-lan'].checked, false); assert.equal(e['menu-share-lan'].hidden, true);
   assert.equal(page.sent.filter(m => m.type === 'set-network-mode').length, 0);
   page.receive({ type: 'state', rooms: [], network: network() });
   page.socket.close();
-  assert.equal(e['intranet-only'].disabled, true); assert.equal(e['lan-address'].disabled, true); assert.equal(e['save-network'].disabled, true);
+  assert.equal(e['scope-lan'].disabled, true); assert.equal(e['lan-address'].disabled, true); assert.equal(e['save-network'].disabled, true);
   e.language.value = 'en'; e.language.onchange();
-  assert.equal(e['intranet-only'].disabled, true); assert.equal(e['save-network'].disabled, true);
+  assert.equal(e['scope-lan'].disabled, true); assert.equal(e['save-network'].disabled, true);
 });
 
 test('intranet repair uses intranet labels, preserves its address during language changes and confirms invitation replacement', () => {
   const page = browser(), e = page.elements;
   const state = { type: 'state', rooms: [], network: network({ intranetOnly: true, lanAddress: '192.168.40.20' }), connection: { state: 'unavailable' } };
   page.receive(state);
-  assert.ok(e['public-status'].textContent.includes('内网入口')); assert.ok(!e['public-status'].textContent.includes('公网'));
-  assert.equal(e['rebuild-relay'].textContent, '更新内网入口…');
-  e['check-connection'].onclick(); assert.equal(e.notice.textContent, '正在检查内网连接…');
+  assert.ok(e['lan-status'].textContent.includes('内网入口')); assert.ok(!e['lan-status'].textContent.includes('公网'));
+  assert.equal(e['rebuild-lan'].textContent, '更新内网入口…');
+  e['check-lan'].onclick(); assert.equal(e.notice.textContent, '正在检查内网连接…');
   page.receive({ ...state, connection: { state: 'local' } }); page.receive({ type: 'connection-result' });
   assert.equal(e.notice.textContent, '本机内网入口可用。请用同网设备打开邀请，确认访客可以访问。');
   e.language.value = 'en'; e.language.onchange();
-  assert.equal(e['network-current'].textContent, 'Current: intranet access only');
+  assert.match(e['network-current'].textContent, /Changing the LAN address/);
   assert.equal(e.notice.textContent, 'The intranet entry point responds on this computer. Open the invitation from another device on the same network to verify guest access.');
   assert.equal(e['lan-address'].value, '192.168.40.20');
-  assert.equal(e['rebuild-relay'].textContent, 'Update intranet entry point…');
+  assert.equal(e['rebuild-lan'].textContent, 'Update intranet entry point…');
   page.receive(state); const before = page.sent.filter(m => m.type === 'rebuild-relay').length;
-  e['rebuild-relay'].onclick(); assert.equal(page.sent.filter(m => m.type === 'rebuild-relay').length, before);
-  assert.ok(e['rebuild-relay'].textContent.includes('Confirm update'));
-  e['rebuild-relay'].onclick(); assert.equal(page.sent.filter(m => m.type === 'rebuild-relay').length, before + 1);
+  e['rebuild-lan'].onclick(); assert.equal(page.sent.filter(m => m.type === 'rebuild-relay').length, before);
+  assert.equal(e['rebuild-lan'].textContent, 'Update and revoke LAN invitations');
+  e['rebuild-lan'].onclick(); assert.equal(page.sent.filter(m => m.type === 'rebuild-relay').length, before + 1);
 });
 
 test('updating an entry after Wi-Fi changes opens the current LAN choices without rebuilding the stale address', () => {
@@ -1025,10 +1082,10 @@ test('updating an entry after Wi-Fi changes opens the current LAN choices withou
   for (const interfaces of [[], [wifi], [wifi, vpn]]) {
     const page = browser(), e = page.elements, picker = e['lan-address'];
     page.receive(lanState({ connection: { state: 'unavailable' } }));
-    e['rebuild-relay'].onclick(); // Even a previously armed rebuild must recheck the current addresses.
+    e['rebuild-lan'].onclick(); // Even a previously armed rebuild must recheck the current addresses.
     page.receive(lanState({ connection: { state: 'unavailable' },
       network: network({ intranetOnly: true, lanAddress: oldAddress, interfaces }) }));
-    assert.equal(e['public-connection'].hidden, false);
+    assert.equal(e['lan-connection'].hidden, false);
     let opened = 0;
     picker.showPicker = () => {
       assert.equal(e['panel-settings'].hidden, false);
@@ -1036,14 +1093,14 @@ test('updating an entry after Wi-Fi changes opens the current LAN choices withou
       opened++;
     };
     const before = page.sent.length;
-    e['rebuild-relay'].onclick();
+    e['rebuild-lan'].onclick();
     assert.equal(opened, 1);
     assert.equal(e['lan-address-row'].scrolledIntoView, true);
     assert.equal(e['lan-address-row'].hidden, false);
     assert.deepEqual(picker.children.map(option => option.value), ['', ...interfaces.map(item => item.address)]);
     assert.equal(picker.value, '', 'a replacement must still be chosen explicitly');
     assert.equal(e['save-network'].disabled, true);
-    assert.equal(e['rebuild-relay'].textContent, '更新内网入口…');
+    assert.equal(e['rebuild-lan'].textContent, '更新内网入口…');
     assert.equal(page.sent.length, before, 'navigation neither replaces invitations nor saves a new address');
   }
 });
@@ -1056,11 +1113,11 @@ test('WebViews without a working native picker expand LAN choices and save only 
       network: network({ intranetOnly: true, lanAddress: '192.168.40.20', interfaces: [wifi] }) }));
     if (throws) picker.showPicker = () => { throw new Error('Synthetic unsupported picker'); };
     const before = page.sent.length;
-    e['rebuild-relay'].onclick();
+    e['rebuild-lan'].onclick();
     assert.equal(picker.getAttribute('size'), '2');
     picker.onkeydown({ key: 'Escape' }); assert.equal(picker.getAttribute('size'), undefined);
-    e['rebuild-relay'].onclick(); picker.onblur(); assert.equal(picker.getAttribute('size'), undefined);
-    e['rebuild-relay'].onclick();
+    e['rebuild-lan'].onclick(); picker.onblur(); assert.equal(picker.getAttribute('size'), undefined);
+    e['rebuild-lan'].onclick();
     assert.equal(page.sent.length, before);
     picker.value = wifi.address; picker.onchange();
     assert.equal(picker.getAttribute('size'), undefined);
@@ -1072,19 +1129,43 @@ test('WebViews without a working native picker expand LAN choices and save only 
   }
 });
 
-test('entry repair reveals the LAN setting even when an unsaved public-mode draft hid it', () => {
-  const page = browser(), e = page.elements;
-  page.receive(lanState({ rooms: [], connection: { state: 'unavailable' },
-    network: network({ intranetOnly: true, lanAddress: '192.168.40.20', interfaces: [{ name: 'en0', address: '192.168.61.198' }] }) }));
-  e['intranet-only'].checked = false; e['intranet-only'].onchange();
-  assert.equal(e['lan-address-row'].hidden, true);
-  const before = page.sent.length;
-  e['rebuild-relay'].onclick();
-  assert.equal(e['intranet-only'].checked, true);
-  assert.equal(e['lan-address-row'].hidden, false);
-  assert.equal(e['panel-settings'].hidden, false);
-  assert.equal(e['lan-address'].getAttribute('size'), '2');
-  assert.equal(page.sent.length, before);
+test('mixed rooms retain their badges, copy controls and independent repair actions when the default changes', () => {
+  const page = browser(), e = page.elements, guestOrigin = 'http://192.168.40.20:4500';
+  const lan = { ...room(), intranetOnly: true, roomId: 'private', threadId: 'b', inviteUrl: guestOrigin + '/#room=private' };
+  const state = { type: 'state', rooms: [{ ...room(), threadId: 'a' }, lan],
+    network: network({ guestOrigin, lanAddress: '192.168.40.20' }),
+    connections: { public: { state: 'unavailable' }, lan: { state: 'local' } } };
+  page.receive(state);
+  assert.equal(e['public-connection'].hidden, false); assert.equal(e['lan-connection'].hidden, true);
+  for (const label of ['公网', '内网']) assert.ok(page.nodes().some(n => n.className === 'badge' && n.textContent === label));
+  const copies = page.nodes().filter(n => n.textContent === '复制邀请');
+  assert.equal(copies.length, 2);
+  copies[1].onclick(); assert.deepEqual(page.copies, [lan.inviteUrl]);
+  page.receive({ ...state, network: { ...state.network, intranetOnly: true } });
+  e['rebuild-relay'].onclick(); e['rebuild-relay'].onclick();
+  assert.deepEqual(page.sent.at(-1), { type: 'rebuild-relay', intranetOnly: false });
+  assert.equal(page.nodes().filter(n => n.textContent === '复制邀请').length, 2);
+  page.receive({ type: 'connection-result', intranetOnly: false, rebuilt: true });
+  page.receive({ ...state, connections: { public: { state: 'online' }, lan: { state: 'unavailable' } } });
+  assert.equal(e['public-connection'].hidden, true); assert.equal(e['lan-connection'].hidden, false);
+  e['check-lan'].onclick(); assert.deepEqual(page.sent.at(-1), { type: 'check-connection', intranetOnly: true });
+});
+
+test('history uses its saved network regardless of the last choice and legacy history requires a scope', () => {
+  const page = browser(), e = page.elements, saved = { threadId: 'past', title: 'old', lastSharedAt: 1 };
+  page.receive(lanState({ history: [{ ...saved, intranetOnly: false }] }));
+  page.click('重新分享并复制邀请');
+  assert.deepEqual(page.sent.at(-1), { type: 'reshare', threadId: 'past', intranetOnly: false });
+  page.receive({ type: 'share-result', threadId: 'past' });
+  const state = { type: 'state', rooms: [], network: network({ lanAddress: '192.168.40.20' }) };
+  page.receive({ ...state, history: [{ ...saved, intranetOnly: true }] });
+  page.click('重新分享并复制邀请'); assert.equal(e['invite-lifetime-dialog'].open, true);
+  e['invite-lifetime-cancel'].onclick();
+  page.receive({ ...state, history: [saved] });
+  assert.ok(!page.nodes().some(n => n.textContent === '重新分享并复制邀请'));
+  page.click('生成内网邀请'); e['invite-lifetime-confirm'].onclick();
+  assert.deepEqual(page.sent.at(-1), { type: 'reshare', threadId: 'past', intranetOnly: true,
+    lanAddress: '192.168.40.20', inviteLifetime: '1h' });
 });
 
 test('sharing limit settings validate drafts, save unlimited and link capacity errors directly to the setting', () => {
@@ -1181,6 +1262,75 @@ test('daily catalog context menu shares its selected thread directly without ID 
   assert.ok(!html.includes('attach-thread'));
 });
 
+
+test('visitor cards show device hints and prefer resolved LAN names only for automatic visitors', () => {
+  const page = browser(), r = room(), guest = r.guests[0];
+  const render = () => page.receive({ type: 'state', rooms: [r] });
+  const has = value => page.nodes().some(n => n.textContent === value);
+  guest.name = 'Taylor';
+  guest.device = { platform: 'macOS', browser: 'Chrome', address: '192.168.40.23', hostname: 'taylor-macbook' };
+  render();
+  assert.ok(has('Taylor') && has('taylor-macbook · macOS · Chrome · 192.168.40.23'));
+  Object.assign(guest, { name: 'Mac · Chrome', status: 'admitted', automatic: true });
+  render();
+  assert.ok(has('taylor-macbook') && has('macOS · Chrome · 192.168.40.23') && has('免审批加入'));
+  delete guest.device.hostname;
+  render();
+  assert.ok(has('Mac · Chrome') && has('192.168.40.23') && !has('taylor-macbook'));
+  delete guest.device.address;
+  render();
+  assert.ok(has('Mac · Chrome') && !has('192.168.40.23'));
+});
+
+test('visitor admission has an independent switch and a visible link warning', () => {
+  const page = browser(), toggle = page.elements['auto-admit-visitors'];
+  const r = room();
+  const state = { type: 'state', rooms: [r], settings: { autoAdmitVisitors: false, messageApproval: { visitor: false, agent: true } } };
+  page.receive(state);
+  assert.equal(toggle.checked, false);
+  toggle.checked = true; toggle.onchange();
+  assert.deepEqual(page.sent.at(-1), { type: 'set-auto-admit-visitors', enabled: true });
+  page.receive(state);
+  assert.equal(toggle.disabled, true);
+  assert.equal(toggle.checked, true);
+  page.receive({ type: 'error', operation: 'set-auto-admit-visitors', message: 'disk failure' });
+  assert.equal(toggle.checked, false);
+  assert.equal(toggle.disabled, false);
+  toggle.checked = true; toggle.onchange();
+  r.guests[0].automatic = true; r.guests[0].status = 'admitted';
+  page.receive({ ...state, settings: { ...state.settings, autoAdmitVisitors: true } });
+  page.receive({ type: 'visitor-admission-result', enabled: true });
+  assert.equal(toggle.disabled, false);
+  assert.ok(page.nodes().some(n => n.textContent === '免审批加入'));
+  assert.ok(page.nodes().some(n => n.textContent.includes('仅将邀请发给信任的人')));
+  assert.equal(page.elements['require-approval'].checked, false);
+  assert.equal(page.elements['require-agent-approval'].checked, true);
+});
+
+test('Agent admission requires support, rolls back on errors and warns about direct access', () => {
+  const page = browser(), toggle = page.elements['auto-admit-agents'], visitor = page.elements['auto-admit-visitors'];
+  const state = { type: 'state', rooms: [room()], settings: { autoAdmitVisitors: false, messageApproval: { visitor: false, agent: true } } };
+  page.receive(state);
+  assert.equal(toggle.disabled, true);
+  state.settings.autoAdmitAgents = false;
+  page.receive(state);
+  assert.equal(toggle.disabled, false);
+  assert.match(page.elements[toggle.getAttribute('aria-describedby')].textContent, /Agent 消息审批/);
+  toggle.checked = true; toggle.onchange();
+  assert.deepEqual(page.sent.at(-1), { type: 'set-auto-admit-agents', enabled: true });
+  page.receive(state);
+  assert.ok(toggle.disabled && toggle.checked && !visitor.checked);
+  page.receive({ type: 'error', operation: 'set-auto-admit-agents', message: 'disk failure' });
+  assert.ok(!toggle.disabled && !toggle.checked);
+  toggle.checked = true; toggle.onchange();
+  page.receive({ ...state, settings: { ...state.settings, autoAdmitAgents: true } });
+  page.receive({ type: 'agent-admission-result', enabled: true });
+  assert.ok(!toggle.disabled && toggle.checked && !visitor.checked);
+  assert.ok(page.elements['require-agent-approval'].checked);
+  assert.ok(page.nodes().some(n => n.textContent.includes('Agent 可免审批加入')));
+  page.receive({ ...state, settings: { ...state.settings, autoAdmitAgents: true, autoAdmitVisitors: true } });
+  assert.ok(page.nodes().some(n => n.textContent.includes('访客和 Agent 均可免审批加入')));
+});
 
 test('the manager saves visitor and Agent approval separately without approving existing messages', () => {
   const page = browser(), e = page.elements;
@@ -1453,11 +1603,11 @@ test('history renders as inactive metadata; only a local click restores and copi
 test('connection diagnosis and rebuilding are distinct local actions with an explicit warning before replacement', () => {
   const page = browser();
   page.receive({ type: 'state', rooms: [], connection: { state: 'unavailable' } });
-  assert.ok(page.elements['public-status'].textContent.includes('当前网络无法访问'));
+  assert.ok(page.elements['public-status'].textContent.includes('所有旧公网邀请都会失效'));
   page.elements['check-connection'].onclick(); assert.deepEqual(page.sent.at(-1), { type: 'check-connection' });
   page.receive({ type: 'connection-result' });
   const count = page.sent.length; page.elements['rebuild-relay'].onclick(); assert.equal(page.sent.length, count);
-  assert.equal(page.elements['rebuild-relay'].textContent, '确认重建（旧邀请将失效）');
+  assert.equal(page.elements['rebuild-relay'].textContent, '确认重建（旧公网邀请将失效）');
   page.elements['rebuild-relay'].onclick(); assert.deepEqual(page.sent.at(-1), { type: 'rebuild-relay' });
   page.receive({ type: 'connection-result', rebuilt: true });
   assert.equal(page.sent.some(m => m.type === 'reshare'), false, 'rebuilding must never reopen history by itself');
@@ -1516,6 +1666,11 @@ test('connection checks show progress and a result even when reachability remain
   assert.equal(e['check-connection'].disabled, false);
   assert.equal(e.notice.textContent, '检查完成，公网入口仍不可用，请检查网络或重建入口。');
   assert.equal(restore().disabled, false);
+  e['check-connection'].onclick();
+  const message = '公网入口可访问，但访客连接未通过验证。请检查网络是否允许 WebSocket。';
+  page.receive({ ...state, connection: { state: 'unavailable', reason: 'websocket', message } });
+  page.receive({ type: 'connection-result' });
+  assert.equal(e.notice.textContent, message);
   e['check-connection'].onclick();
   page.receive({ ...state, connection: { state: 'online' } });
   page.receive({ type: 'connection-result' });
@@ -1915,7 +2070,7 @@ test('About updates and intranet lifetime UI both redraw, while disconnect cance
   page.socket.close();
   assert.equal(e['invite-lifetime-dialog'].open, false);
   assert.equal(e['invite-lifetime-confirm'].disabled, true);
-  assert.equal(e['intranet-only'].disabled, true);
+  assert.equal(e['scope-lan'].disabled, true);
   assert.equal(e['save-network'].disabled, true);
   assert.equal(e['check-update'].disabled, false);
   e['check-update'].onclick();
@@ -2039,4 +2194,56 @@ test('a limited-history share is visibly labelled in its owner card', () => {
   const page = browser(), partial = room(); partial.historyTruncated = true;
   page.receive(lanState({ rooms: [partial] }));
   assert.ok(page.nodes().some(node => node.textContent === '当前仅显示部分历史记录。'));
+});
+
+test('one session card offers a second entrance and keeps copy, stop and guest decisions scoped to the right link', () => {
+  const page = browser(), e = page.elements, threadId = 'shared', guestOrigin = 'http://192.168.40.20:4321';
+  const lan = { ...room(), threadId, roomId: 'lan', intranetOnly: true, inviteUrl: guestOrigin + '/#room=lan' };
+  const pub = { ...room(), threadId, roomId: 'public', intranetOnly: false };
+  const state = { type: 'state', rooms: [lan], network: network({ guestOrigin, lanAddress: '192.168.40.20' }),
+    connections: { public: { state: 'online' }, lan: { state: 'local' } } };
+  page.receive(state); page.receive({ type: 'threads', threads: [{ id: threadId, name: 'Synthetic' }] });
+  assert.equal(e.share.textContent, '查看已有邀请 ↗');
+  assert.equal(e['scope-public'].disabled, false);
+  e['scope-public'].checked = true; e['scope-public'].onchange();
+  assert.equal(e.share.textContent, '生成公网邀请 ↗');
+  assert.equal(e['scope-note'].textContent, '原内网邀请仍然有效');
+  page.threadRows()[0].oncontextmenu({ preventDefault() {} });
+  assert.equal(e['menu-share-label'].textContent, '生成公网邀请');
+  assert.equal(e['menu-share-lan-label'].textContent, '查看内网邀请');
+  page.click('添加公网邀请');
+  assert.deepEqual(page.sent.at(-1), { type: 'share', threadId, intranetOnly: false, ownerName: 'A' });
+  page.receive({ ...state, rooms: [pub, lan] });
+  page.receive({ type: 'share-result', threadId, roomId: pub.roomId });
+  assert.equal(e['active-count'].textContent, 1);
+  assert.equal(e['room-count'].textContent, 1);
+  assert.equal(page.nodes().filter(n => n.className === 'room').length, 1);
+  assert.equal(page.nodes().filter(n => n.className === 'link').length, 2);
+  assert.equal(page.nodes().filter(n => n.className === 'badge' && n.textContent === '内网').length, 3);
+  assert.equal(e['menu-share-label'].textContent, '查看公网邀请');
+  page.click('复制内网邀请'); page.click('复制公网邀请');
+  assert.deepEqual(page.copies, [lan.inviteUrl, pub.inviteUrl]);
+  const approvals = page.nodes().filter(n => n.textContent === '允许加入');
+  approvals[1].onclick();
+  assert.deepEqual(page.sent.at(-1), { type: 'admit', roomId: lan.roomId, guestId: 'guest-1' });
+  page.click('停止公网共享');
+  assert.deepEqual(page.sent.at(-1), { type: 'revoke', roomId: 'public' });
+  page.receive(state);
+  page.click('复制邀请');
+  assert.equal(page.copies.at(-1), lan.inviteUrl);
+});
+
+test('adding LAN access to a public share uses its own lifetime, and unrelated public events preserve the choice', () => {
+  const page = lifetimePage(), e = page.elements;
+  const pub = { ...room(), threadId: 'synthetic-thread', intranetOnly: false };
+  const state = lanState({ rooms: [pub], connections: { public: { state: 'online' }, lan: { state: 'local' } } });
+  e.share.onclick(); chooseLifetime(page, '7d');
+  page.receive(state);
+  assert.equal(e['invite-lifetime-dialog'].open, true);
+  e['invite-lifetime-cancel'].onclick();
+  page.click('添加内网邀请');
+  assert.equal(e['invite-lifetime-dialog'].open, true);
+  chooseLifetime(page, '1d'); e['invite-lifetime-confirm'].onclick();
+  assert.deepEqual(page.sent.at(-1), { type: 'share', threadId: pub.threadId, ownerName: pub.ownerName, intranetOnly: true,
+    lanAddress: '192.168.40.20', inviteLifetime: '1d' });
 });

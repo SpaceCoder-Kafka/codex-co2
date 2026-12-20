@@ -162,6 +162,156 @@ test('direct inputs check admission again before queued dispatch and never retry
   assert.throws(() => room.setRequireApproval(false), /不可用/);
 });
 
+async function admissionFixture(t, operation, messageApproval) {
+  const registrationSecret = secret(), rpc = new Rpc();
+  const relay = await startRelay({ registrationSecret }); t.after(() => relay.close());
+  const owner = await startOwner({ relayUrl: relay.url, registrationSecret, rpcFactory: async () => rpc,
+    managerSettings: createManagerSettings({ messageApproval }),
+    ownerDir: new URL('../owner', import.meta.url).pathname }); t.after(() => owner.close());
+  const client = async (origin, path, key) => {
+    const ws = new WebSocket(origin.replace('http:', 'ws:') + path, { origin, headers: key ? {
+      'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) Version/17.2 Mobile/15E148 Safari/604.1',
+      'X-Forwarded-For': '192.168.40.23',
+    } : {} });
+    const messages = [];
+    t.after(() => ws.terminate());
+    if (key) sealedGuest(ws, { key });
+    ws.on('message', b => messages.push(JSON.parse(b))); await once(ws, 'open');
+    return { ws, messages, send: m => ws.send(JSON.stringify(m)), next: type => until(() => messages.find(m => m.type === type)) };
+  };
+  const unauth = await client(owner.baseUrl, '/owner');
+  const closed = once(unauth.ws, 'close'); unauth.send({ type: operation, enabled: true }); await closed;
+  const local = await client(owner.baseUrl, '/owner');
+  local.send({ type: 'auth', token: new URLSearchParams(new URL(owner.url).hash.slice(1)).get('owner') });
+  const { settings } = await local.next('state');
+  assert.equal(settings.autoAdmitVisitors, false);
+  assert.equal(settings.autoAdmitAgents, false);
+  for (const input of [{ enabled: 'true' }, { enabled: true, roomId: 'fake' }]) {
+    local.send({ type: operation, ...input });
+  }
+  await until(() => local.messages.filter(m => m.operation === operation).length === 2);
+  local.send({ type: 'share', threadId: 'synthetic-thread', autoAdmitVisitors: true, autoAdmitAgents: true });
+  const { roomId } = await local.next('share-result'), room = owner.rooms.get(roomId);
+  const join = async (sessionId, key = room.e2eeKey) => {
+    const peer = await client(relay.url, '/guest', key);
+    peer.send({ type: 'join', roomId, inviteToken: room.inviteToken, sessionId, name: '访客' });
+    const { guestId } = await peer.next('pending');
+    return { ...peer, guestId };
+  };
+  return { rpc, relay, owner, client, local, roomId, room, join };
+}
+
+test('only the local manager enables temporary browser admission after a valid sealed handshake', async t => {
+  const { rpc, relay, client, local, roomId, room, join } = await admissionFixture(t, 'set-auto-admit-visitors', { visitor: true, agent: false });
+  const approved = await join(secret());
+  await until(() => room.guests.get(approved.guestId)?.status === 'pending');
+  local.send({ type: 'admit', roomId, guestId: approved.guestId }); await approved.next('admitted');
+  const pending = await join(secret()); await until(() => room.guests.has(pending.guestId));
+  local.send({ type: 'set-auto-admit-visitors', enabled: true });
+  assert.equal((await local.next('visitor-admission-result')).enabled, true);
+  assert.equal(room.guests.get(pending.guestId).status, 'pending');
+  const status = async inviteToken => {
+    const probe = await client(relay.url, '/recovery');
+    probe.send({ type: 'status', roomId, inviteToken });
+    return probe.next('recovery-status');
+  };
+  assert.equal((await status(room.inviteToken)).autoAdmitVisitors, true);
+  assert.equal((await status(secret())).autoAdmitVisitors, undefined);
+  const invalid = await join(secret(), secret());
+  await invalid.next('e2ee-failed');
+  assert.equal(room.guests.has(invalid.guestId), false);
+  const missing = await join(undefined);
+  await until(() => room.guests.get(missing.guestId)?.status === 'pending');
+  const sessionId = secret();
+  const agent = new AgentClient({ invite: room.view().inviteUrl, name: 'Synthetic Agent', sessionId });
+  t.after(() => agent.close()); await agent.connect();
+  const agentGuest = await until(() => [...room.guests.values()].find(g => g.agent));
+  const first = await join(sessionId), second = await join(secret());
+  await first.next('admitted'); await second.next('admitted');
+  await until(() => first.messages.some(m => m.payload?.type === 'snapshot'));
+  assert.equal(agentGuest.status, 'pending', 'a matching pending Agent is never admitted by the switch');
+  const label = peer => room.view().guests.find(g => g.id === peer.guestId);
+  const visitor = label(first);
+  assert.equal(visitor.automatic, true);
+  assert.equal(visitor.name, 'iPhone · Safari');
+  assert.deepEqual(visitor.device, { platform: 'iPhone', browser: 'Safari' });
+  assert.equal(label(second).name, visitor.name);
+  assert.notEqual(room.guests.get(first.guestId).participantId, room.guests.get(second.guestId).participantId);
+  assert.equal(agentGuest.device, undefined);
+  assert.equal('resumeHash' in visitor || 'session' in visitor || 'visitorCode' in visitor, false);
+  assert.equal(first.messages.find(m => m.payload?.type === 'visitor-label').payload.name, visitor.name);
+  assert.equal(first.messages.some(m => m.payload?.type === 'visitor-recovery'), false);
+  assert.equal(room.permissions.grants(room.admissionScope).length, 1);
+  const requestId = randomUUID();
+  first.send({ type: 'proposal', requestId, text: 'Still requires approval' });
+  await until(() => first.messages.some(m => m.payload?.requestId === requestId && m.payload.status === 'pending'));
+  assert.equal(rpc.calls.length, 0);
+  local.send({ type: 'remove-guest', roomId, guestId: first.guestId });
+  await first.next('revoked');
+  const removed = await join(sessionId);
+  await until(() => room.guests.get(removed.guestId)?.status === 'pending');
+  assert.deepEqual(label(removed).device, visitor.device);
+  assert.equal(room.guests.get(second.guestId).status, 'admitted');
+  local.send({ type: 'set-auto-admit-visitors', enabled: false });
+  await second.next('revoked');
+  assert.equal(room.guests.get(approved.guestId).status, 'admitted');
+  assert.equal(room.guests.get(pending.guestId).status, 'pending');
+  const after = await join(secret());
+  await until(() => room.guests.get(after.guestId)?.status === 'pending');
+  assert.equal(after.messages.some(m => m.type === 'data'), false);
+});
+
+test('Agent auto-admission is temporary, role-specific and independent of message review', async t => {
+  const { rpc, owner, local, roomId, room, join } = await admissionFixture(t, 'set-auto-admit-agents', DEFAULT_MESSAGE_APPROVAL);
+  const connect = async (name, sessionId = secret(), target = room) => {
+    const agent = new AgentClient({ invite: target.view().inviteUrl, name, sessionId });
+    t.after(() => agent.close());
+    await agent.connect();
+    const guest = await until(() => [...target.guests.values()].find(g => g.name === name));
+    return { agent, guest };
+  };
+  const manual = await connect('Manual');
+  assert.equal(manual.guest.status, 'pending');
+  local.send({ type: 'admit', roomId, guestId: manual.guest.id });
+  await until(() => manual.agent.snapshot);
+  const waiting = await connect('Waiting');
+  const toggle = async (role, enabled) => {
+    local.send({ type: 'set-auto-admit-' + role + 's', enabled });
+    await until(() => local.messages.some(m => m.type === role + '-admission-result' && m.enabled === enabled));
+  };
+  await toggle('agent', true);
+  const duplicate = await connect('Duplicate', waiting.agent.sessionId);
+  assert.equal(waiting.guest.status, 'pending');
+  assert.equal(duplicate.guest.status, 'pending');
+  const browser = await join(secret());
+  await until(() => room.guests.get(browser.guestId)?.status === 'pending');
+  const sessionId = secret(), direct = await connect('Direct', sessionId);
+  await until(() => direct.agent.snapshot);
+  assert.equal(direct.guest.automatic, true);
+  assert.equal(room.permissions.grants(room.admissionScope).length, 1);
+  assert.equal(direct.agent.requireApproval, true);
+  const requestId = direct.agent.propose('Still needs approval');
+  await until(() => direct.agent.proposals.get(requestId)?.status === 'pending');
+  assert.equal(rpc.calls.length, 0);
+  await toggle('visitor', true);
+  const visitor = await join(sessionId);
+  await visitor.next('admitted');
+  assert.notEqual(room.guests.get(visitor.guestId).participantId, direct.guest.participantId);
+  local.send({ type: 'share', threadId: 'future-thread' });
+  const next = await until(() => [...owner.rooms.values()].find(r => r.threadId === 'future-thread' && r.state === 'online'));
+  const future = await connect('Future', secret(), next);
+  await until(() => future.agent.snapshot);
+  local.send({ type: 'remove-guest', roomId: next.roomId, guestId: future.guest.id });
+  await until(() => future.agent.endReason === 'revoked');
+  assert.equal((await connect('Removed', future.agent.sessionId, next)).guest.status, 'pending');
+  await toggle('agent', false);
+  await until(() => direct.agent.endReason === 'revoked');
+  assert.equal(manual.agent.state, 'admitted');
+  assert.equal(room.guests.get(visitor.guestId).status, 'admitted');
+  assert.equal((await connect('Returning', sessionId)).guest.status, 'pending');
+  assert.equal(waiting.guest.status, 'pending');
+});
+
 test('authenticated owner approval controls apply separately to existing and future shares', async t => {
   const registrationSecret = secret(), rpc = new Rpc();
   const relay = await startRelay({ registrationSecret }); t.after(() => relay.close());

@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import http from 'node:http';
 import { EventEmitter, once } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -10,7 +9,7 @@ import { PassThrough } from 'node:stream';
 import WebSocket from 'ws';
 import { SharingService } from '../lib/sharing-service.mjs';
 import { BackgroundService, connectBackground } from '../lib/background-service.mjs';
-import { startRelay } from '../lib/relay.mjs';
+import { checkLoopbackLan, startLoopbackLanRelay } from './helpers/lan-loopback.mjs';
 import { secret } from '../lib/host.mjs';
 import { lanEntryHostname } from '../lib/lan-network.mjs';
 import { openLanSettings } from '../lib/lan-settings.mjs';
@@ -25,24 +24,26 @@ async function until(predicate) {
   for (let i = 0; i < 400; i++) { const value = predicate(); if (value) return value; await delay(10); }
   throw new Error('Synthetic LAN recovery timed out');
 }
-async function peer(t, origin, route, lan = false) {
+async function peer(t, origin, route, lan = false, key) {
   const url = new URL(route, origin);
   if (lan) url.hostname = '127.0.0.1';
   url.protocol = 'ws:';
-  const ws = new WebSocket(url, { origin, ...(lan ? { headers: { Host: new URL(origin).host } } : {}) });
+  const ws = new WebSocket(url, { origin, ...(lan ? { headers: { Host: new URL(origin).host,
+    'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/140.0 Safari/537.36' } } : {}) });
   // LAN rooms derive their key from the service's registration secret and room ID.
-  if (route === '/guest') sealedGuest(ws, { key: roomId => lanE2eeKey(lanServices.at(-1).registrationSecret, roomId) });
+  if (route === '/guest') sealedGuest(ws, { key: key ?? (roomId => lanE2eeKey(lanServices.at(-1).registrationSecret, roomId)) });
   const messages = [];
   ws.on('message', bytes => messages.push(JSON.parse(bytes))); ws.on('error', () => {});
   t.after(() => ws.terminate()); await once(ws, 'open');
   return { ws, messages, send: value => ws.send(JSON.stringify(value)) };
 }
-async function fixture(t, { hostname = null } = {}) {
+async function fixture(t, { hostname = null, resolveVisitorHostname = async () => undefined } = {}) {
   const root = await fs.mkdtemp('/tmp/co2-lan-restart-'), runtimeDir = path.join(root, '.coop');
   const services = lanServices, daemons = [], calls = [];
   services.length = 0;
   let available = true, desktop = true, occupied = false, healthy = true, currentAddress = address;
   const dependencies = {
+    resolveVisitorHostname,
     publishLanBonjour: async selected => hostname && ({ hostname, entryHostname: lanEntryHostname(hostname, selected), isCurrent: async () => true, close: async () => {} }),
     lanInterfaces: () => available ? [{ name: 'synthetic', address: currentAddress }] : [],
     selectLanAddress: selected => {
@@ -54,14 +55,7 @@ async function fixture(t, { hostname = null } = {}) {
       assert.equal(direct, true);
       const target = new URL(origin);
       if (!healthy) return Promise.resolve({ ok: false });
-      return new Promise((resolve, reject) => {
-        http.get({ host: '127.0.0.1', port: target.port, path: '/health', headers: { Host: target.host }, agent: false, signal }, response => {
-          let body = '';
-          response.on('data', chunk => { body += chunk; });
-          response.on('end', () => resolve({ ok: response.statusCode === 200 && body === '{"ok":true}' }));
-          response.on('error', reject);
-        }).on('error', reject);
-      });
+      return checkLoopbackLan(target, signal);
     },
     attachDesktop: async () => {
       calls.push('attach'); if (!desktop) throw new Error('Synthetic Desktop is not running');
@@ -80,20 +74,7 @@ async function fixture(t, { hostname = null } = {}) {
     },
     startRelay: async options => {
       if (occupied) throw Object.assign(new Error('Synthetic port occupied'), { code: 'EADDRINUSE' });
-      let servers = 0;
-      // Real HTTP/WS transports on loopback; only the test fixture supplies
-      // synthetic local/peer addresses. This is not cross-device acceptance.
-      return startRelay({ ...options, createHttpServer(handler) {
-        const server = http.createServer(handler);
-        if (servers++ === 1) {
-          const listen = server.listen;
-          server.listen = function(port, host, callback) { assert.equal(host, options.lanAddress); return listen.call(this, port, '127.0.0.1', callback); };
-          for (const event of ['request', 'upgrade']) server.prependListener(event, req => Object.defineProperties(req.socket, {
-            localAddress: { configurable: true, value: options.lanAddress }, remoteAddress: { configurable: true, value: '192.168.44.12' },
-          }));
-        }
-        return server;
-      } });
+      return startLoopbackLanRelay(options);
     },
   };
   const create = (options = {}) => {
@@ -126,7 +107,7 @@ async function fixture(t, { hostname = null } = {}) {
 async function share(f, service, inviteLifetime = 'permanent') {
   await service.setNetwork({ intranetOnly: true, lanAddress: address });
   const local = await f.manager(service);
-  local.send({ type: 'share', threadId: 'synthetic-thread', ownerName: 'Synthetic owner', inviteLifetime });
+  local.send({ type: 'share', threadId: 'synthetic-thread', intranetOnly: true, ownerName: 'Synthetic owner', inviteLifetime });
   const response = await until(() => local.messages.find(message => message.type === 'share-result'));
   return { local, room: service.owner.rooms.get(response.roomId) };
 }
@@ -273,6 +254,78 @@ for (const crash of [false, true]) test(`returning LAN members reopen the same i
   const fourth = await f.start(), stopped = await join(firstMember);
   await until(() => stopped.messages.some(m => m.type === 'join-rejected'));
   assert.equal(fourth.owner.rooms.size, 0);
+});
+
+test('LAN visitor resolution starts after a sealed join and ignores late answers for departed guests', async t => {
+  const addresses = [];
+  let finishLookup;
+  const f = await fixture(t, { resolveVisitorHostname: ip => new Promise(resolve => {
+    addresses.push(ip); finishLookup = resolve;
+  }) });
+  const service = await f.start(), { room, local } = await share(f, service);
+  const join = async (inviteToken, name, key) => {
+    const client = await peer(t, service.inviteOrigin, '/guest', true, key);
+    client.send({ type: 'join', roomId: room.roomId, inviteToken, sessionId: secret(), name });
+    return client;
+  };
+  const invalid = await join(secret(), 'Uninvited');
+  await until(() => invalid.messages.some(m => m.type === 'join-rejected'));
+  const tampered = await join(room.inviteToken, 'Wrong key', secret());
+  await until(() => tampered.messages.some(m => m.type === 'e2ee-failed'));
+  assert.deepEqual(addresses, []);
+  const pending = await join(room.inviteToken, 'Taylor');
+  await until(() => pending.messages.some(m => m.approvalRequired));
+  assert.deepEqual(addresses, ['192.168.44.12']);
+  const [applicant] = room.guests.values();
+  assert.equal(applicant.name, 'Taylor');
+  assert.equal(applicant.device.address, '192.168.44.12');
+  local.send({ type: 'deny', roomId: room.roomId, guestId: applicant.id });
+  await until(() => !room.guests.size);
+  finishLookup('departed');
+  await delay(0);
+  assert.equal(applicant.device.hostname, undefined);
+  assert.deepEqual(room.view().guests, []);
+});
+
+test('restoring a LAN share keeps link admission separate from manual approvals and honors removals', async t => {
+  let finishLookup;
+  const lookup = new Promise(resolve => { finishLookup = resolve; });
+  const f = await fixture(t, { resolveVisitorHostname: () => lookup });
+  const first = await f.start(), { room, local } = await share(f, first, '1d');
+  const origin = first.inviteOrigin, invitation = { roomId: room.roomId, inviteToken: room.inviteToken };
+  const join = async sessionId => {
+    const client = await peer(t, origin, '/guest', true);
+    client.send({ type: 'join', ...invitation, sessionId, name: '访客' });
+    const { guestId } = await until(() => client.messages.find(m => m.type === 'pending'));
+    return { ...client, guestId };
+  };
+  local.send({ type: 'set-auto-admit-visitors', enabled: true });
+  await until(() => local.messages.find(m => m.type === 'visitor-admission-result' && m.enabled));
+  const removedToken = secret(), visitor = await join(removedToken);
+  await until(() => visitor.messages.some(m => m.payload?.type === 'snapshot'));
+  const device = { platform: 'macOS', browser: 'Chrome', address: '192.168.44.12' };
+  assert.deepEqual(room.view().guests[0].device, device, 'admission does not wait for reverse DNS');
+  finishLookup('taylor-macbook');
+  const card = await until(() => local.messages.flatMap(m => m.rooms?.[0]?.guests ?? []).find(g => g.device?.hostname));
+  assert.deepEqual(card.device, { ...device, hostname: 'taylor-macbook' });
+  assert.equal(card.name, 'Mac · Chrome');
+  assert.equal(visitor.messages.find(m => m.payload?.type === 'visitor-label').payload.name, 'Mac · Chrome');
+  assert.doesNotMatch(JSON.stringify(visitor.messages), /taylor-macbook|192\.168\.44\.12|Macintosh/);
+  assert.doesNotMatch(await fs.readFile(path.join(f.runtimeDir, 'lan-invite-recovery.json'), 'utf8'), /taylor-macbook|192\.168\.44\.12/);
+  assert.equal(first.permissions.grants(room.admissionScope).length, 0);
+  local.send({ type: 'remove-guest', roomId: room.roomId, guestId: visitor.guestId });
+  await until(() => visitor.messages.some(m => m.type === 'revoked'));
+  await first.close();
+  const second = await f.start();
+  await until(() => second.recovery.status(invitation, origin).status === 'active');
+  const probe = await peer(t, origin, '/recovery', true);
+  probe.send({ type: 'status', ...invitation });
+  assert.equal((await until(() => probe.messages.find(m => m.type === 'recovery-status'))).autoAdmitVisitors, true);
+  const returning = await join(removedToken), fresh = await join(secret());
+  await until(() => fresh.messages.some(m => m.payload?.type === 'snapshot'));
+  await until(() => returning.messages.some(m => m.approvalRequired === true));
+  assert.equal(returning.messages.some(m => m.type === 'data'), false);
+  assert.equal(second.permissions.grants(room.admissionScope).length, 0);
 });
 
 test('missing LAN address and occupied fixed port wait without changing origin, then recover automatically', async t => {
@@ -435,9 +488,9 @@ for (const cold of [false, true]) test(`explicit DHCP address migration preserve
   const { room, local } = await share(f, first, '1h');
   const advertised = name => local.messages.filter(m => m.type === 'state').flatMap(m => m.rooms)
     .find(r => r.roomId === room.roomId && r.inviteUrl && new URL(r.inviteUrl).hostname === name);
-  const before = await until(() => advertised(hostname ? lanEntryHostname(hostname, address) : address));
+  const before = await until(() => advertised(address));
   const browserOrigin = first.relay.guestOrigin;
-  if (hostname) assert.equal(before.ipInviteUrl, room.view().inviteUrl);
+  assert.equal(before.inviteUrl, room.view().inviteUrl);
   const sessionId = secret(), guest = await peer(t, browserOrigin, '/guest', true);
   const original = { roomId: room.roomId, inviteToken: room.inviteToken };
   guest.send({ type: 'join', ...original, sessionId, name: 'Migrating visitor' });
@@ -469,10 +522,10 @@ for (const cold of [false, true]) test(`explicit DHCP address migration preserve
   const afterOrigin = service.relay.guestOrigin;
   if (hostname) {
     assert.equal(afterOrigin, browserOrigin);
-    assert.equal(new URL(offered.inviteUrl).hostname, lanEntryHostname(hostname, movedAddress));
+    assert.equal(new URL(offered.inviteUrl).hostname, movedAddress);
     assert.notEqual(new URL(offered.inviteUrl).origin, new URL(before.inviteUrl).origin);
-    assert.equal(offered.ipInviteUrl, target.view().inviteUrl);
-    assert.notEqual(offered.ipInviteUrl, before.ipInviteUrl);
+    assert.equal(offered.inviteUrl, target.view().inviteUrl);
+    assert.equal('ipInviteUrl' in offered, false);
   } else assert.equal(afterOrigin, service.inviteOrigin);
   const join = async (roomId, inviteToken, member) => {
     const client = await peer(t, afterOrigin, '/guest', true);
@@ -521,4 +574,19 @@ test('address migration resumes when interrupted before or after the checkpoint 
   const resumed = await until(() => [...third.owner.rooms.values()].find(candidate => candidate.historyStarted && !candidate.closed));
   assert.equal(resumed.view().inviteUrl, moved.view().inviteUrl);
   assert.equal((await openLanSettings(file)).previousAddress(), null);
+});
+
+test('restoring a LAN invitation after a public share keeps the original link and does not start the public endpoint', async t => {
+  const f = await fixture(t), first = await f.start(), { room } = await share(f, first);
+  const original = room.view().inviteUrl;
+  first.history.remember({ threadId: room.threadId, intranetOnly: false, title: 'Synthetic', ownerName: 'Owner',
+    requireApproval: false, lastSharedAt: Date.now() }, { explicit: true });
+  await first.close();
+  const second = await f.start();
+  const restored = await until(() => [...second.owner.rooms.values()].find(entry => entry.state === 'online'));
+  assert.equal(restored.view().inviteUrl, original);
+  assert.equal(second.getNetwork().intranetOnly, false);
+  assert.equal(second.publicEndpoint.connection.state, 'not-started');
+  assert.equal(second.lan.connection.state, 'local');
+  assert.equal(second.history.list().filter(entry => entry.threadId === room.threadId).length, 2);
 });

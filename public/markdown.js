@@ -21,6 +21,79 @@
     state.line = close + 1; return true;
   });
   const tags = new Set(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'ul', 'ol', 'li', 'em', 'strong', 's', 'table', 'thead', 'tbody', 'tr', 'th', 'td']);
+
+  // A selection can start in a highlighted span and end outside the block.
+  // Leave drags that start in the surrounding transcript alone.
+  document.addEventListener?.('selectionchange', () => {
+    const selection = document.getSelection();
+    if (!selection?.rangeCount || selection.isCollapsed) return;
+    const { anchorNode, anchorOffset, focusNode } = selection;
+    const anchor = anchorNode.nodeType === 1 ? anchorNode : anchorNode.parentElement;
+    const pre = anchor?.closest('.code-block > pre');
+    if (!pre || pre.contains(focusNode)) return;
+    const code = pre.firstElementChild;
+    const backwards = selection.getRangeAt(0).startContainer === focusNode;
+    selection.setBaseAndExtent(anchorNode, anchorOffset, code, backwards ? 0 : code.childNodes.length);
+  });
+
+  function codeBlock(pre, code, document) {
+    const block = document.createElement('div');
+    block.className = 'code-block';
+    block.append(pre);
+    block.addEventListener?.('keydown', event => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'a') return;
+      event.preventDefault();
+      const range = document.createRange();
+      range.selectNodeContents(code);
+      const selection = document.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    });
+
+    // System overlay scrollbars may be invisible until the first gesture.
+    // Keep native scrolling and mirror its position with a persistent thumb.
+    if (!window.ResizeObserver) return block;
+    const bar = document.createElement('div'), thumb = document.createElement('div');
+    bar.className = 'code-scrollbar'; bar.hidden = true;
+    bar.setAttribute('aria-hidden', 'true');
+    bar.append(thumb); block.append(bar);
+    let limit = 0, travel = 0;
+    const sync = () => {
+      if (limit > 0) thumb.style.transform = `translateX(${travel * pre.scrollLeft / limit}px)`;
+    };
+    const resize = new window.ResizeObserver(() => {
+      const width = pre.clientWidth, full = pre.scrollWidth;
+      limit = full - width;
+      bar.hidden = !width || limit <= 0;
+      if (bar.hidden) return;
+      const track = bar.clientWidth, size = Math.min(track, Math.max(28, track * width / full));
+      travel = track - size;
+      thumb.style.width = `${size}px`;
+      sync();
+    });
+    resize.observe(pre);
+    resize.observe(code);
+    pre.addEventListener('scroll', sync, { passive: true });
+    // Listen on the window during a drag: reparenting a block on sync can
+    // cancel pointer capture even if the very same thumb is kept alive.
+    bar.addEventListener('pointerdown', event => {
+      if (event.button !== 0 || !event.isPrimary || !travel) return;
+      event.preventDefault();
+      pre.focus({ preventScroll: true });
+      const left = bar.getBoundingClientRect().left;
+      const grab = event.target === thumb ? event.clientX - thumb.getBoundingClientRect().left : thumb.clientWidth / 2;
+      const drag = new AbortController();
+      const move = e => {
+        if (e.pointerId === event.pointerId && travel) pre.scrollLeft = (e.clientX - left - grab) * limit / travel;
+      };
+      const stop = e => { if (e.type === 'blur' || e.pointerId === event.pointerId) drag.abort(); };
+      window.addEventListener('pointermove', move, { signal: drag.signal });
+      for (const name of ['pointerup', 'pointercancel', 'blur']) window.addEventListener(name, stop, { signal: drag.signal });
+      move(event);
+    });
+    return block;
+  }
+
   function singleLink(tokens) {
     const content = tokens.filter(token => token.type !== 'text' || token.content.trim());
     if (content[0]?.type !== 'link_open' || content.at(-1)?.type !== 'link_close') return false;
@@ -98,7 +171,8 @@
         if (language === 'mermaid' && completeFence) pre.setAttribute('data-mermaid', '');
         if (['math', 'latex'].includes(language)) { pre.setAttribute('data-math', ''); pre.setAttribute('data-display', 'true'); }
         pre.setAttribute('tabindex', '0');
-        pre.append(code); current.append(pre);
+        pre.append(code);
+        current.append(language === 'mermaid' || ['math', 'latex'].includes(language) ? pre : codeBlock(pre, code, document));
       } else if (token.type === 'code_inline') {
         const code = document.createElement('code'); code.textContent = token.content; current.append(code);
       } else if (token.type === 'hardbreak') current.append(document.createElement('br'));

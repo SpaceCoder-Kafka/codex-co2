@@ -32,12 +32,12 @@ class Rpc extends EventEmitter {
     if (method === 'turn/start') { this.calls.push(params); return { turn: { id: randomUUID() } }; }
     return { thread: { id: params.threadId, name: 'Synthetic title', status: { type: 'idle' }, turns: [{ id: 'turn', status: 'completed', items: [
       { id: 'user', type: 'userMessage', content: [{ type: 'text', text: 'Synthetic opening' }] },
-      { id: 'reply', type: 'agentMessage', text: PRIVATE_REPLY }] }] } };
+      { id: 'reply', type: 'agentMessage', text: this.reply ?? PRIVATE_REPLY }] }] } };
   }
   close() {}
 }
 
-async function fixture(t, { requireApproval = false, lan = false } = {}) {
+async function fixture(t, { requireApproval = false, lan = false, inviteLifetime, autoAdmitAgents, reply } = {}) {
   const address = '192.168.20.10', hostname = 'synthetic-co2.local';
   let listeners = 0, pageRequests = 0;
   const registrationSecret = secret(), relay = await startRelay({ registrationSecret, ...(lan ? {
@@ -62,9 +62,10 @@ async function fixture(t, { requireApproval = false, lan = false } = {}) {
   } : {}) });
   if (lan) relay.setLanHostname(hostname, lanEntryHostname(hostname, address));
   const rpc = new Rpc(), permissions = new GuestPermissions();
+  rpc.reply = reply;
   const room = await new SharedRoom({ relayUrl: relay.url, registrationSecret, threadId: 'synthetic-thread', requireApproval,
-    permissions, rpcFactory: async () => rpc,
-    ...(lan ? { intranetOnly: true, inviteOrigin: relay.inviteOrigin } : {}) }).start();
+    autoAdmitAgents, permissions, rpcFactory: async () => rpc,
+    ...(lan ? { intranetOnly: true, inviteOrigin: relay.inviteOrigin, inviteLifetime } : {}) }).start();
   const hostFrames = [], hostSend = room.ws.send.bind(room.ws);
   room.ws.send = (data, ...rest) => { hostFrames.push(String(data)); return hostSend(data, ...rest); };
   room.ws.on('message', bytes => hostFrames.push(String(bytes)));
@@ -151,12 +152,35 @@ test('an Agent using a LAN landing invitation reaches approval, reads only after
   server.close();
   const resumed = createAgentMcp(options);
   t.after(() => resumed.close());
-  const connected = await callTool(resumed, 'co2_connect', { invite, wait_seconds: 2 });
+  const connected = await callTool(resumed, 'co2_connect', { invite: f.invite, wait_seconds: 2 });
   assert.equal(connected.isError, false);
   assert.match(connected.text, /已加入/);
   assert.equal(resumed.clients.get(f.room.roomId).sessionId, sessionId);
   assert.equal(f.pageRequests(), 0, 'neither the landing page nor invitation fragment is fetched');
   assert.equal(f.rpc.calls.length, 0, 'joining and reading never start a host Agent turn');
+});
+
+test('LAN MCP auto-admission allows reading without granting future access', async t => {
+  let enabled = true;
+  const f = await fixture(t, { lan: true, autoAdmitAgents: () => enabled });
+  const server = createAgentMcp({ stateDir: f.stateDir, WebSocketImpl: f.WebSocketImpl, connectionProtection: protection() });
+  t.after(() => server.close());
+  const joined = await callTool(server, 'co2_connect', { invite: f.invite, wait_seconds: 5 });
+  assert.match(joined.text, /已加入/);
+  assert.equal(JSON.parse((await callTool(server, 'co2_read', { roles: ['assistant'] })).text).items[0].text, PRIVATE_REPLY);
+  const client = server.clients.get(f.room.roomId);
+  assert.equal(client.recovery, undefined);
+  assert.equal(f.room.permissions.grants(f.room.admissionScope).length, 0);
+  f.room.publishAdmission('visitor');
+  assert.equal(f.room.view().guests[0].automatic, true);
+  enabled = false;
+  f.room.publishAdmission('agent');
+  await until(() => client.endReason === 'revoked');
+  await callTool(server, 'co2_connect', { invite: f.invite, wait_seconds: 0 });
+  await until(() => pendingGuest(f.room));
+  assert.equal((await callTool(server, 'co2_read')).isError, true);
+  assert.equal(f.pageRequests(), 0);
+  assert.equal(f.rpc.calls.length, 0);
 });
 
 test('a rejected socket upgrade reports a failed join rather than a successful disconnect', async t => {
@@ -305,6 +329,131 @@ test('the MCP server lists tools, connects, reads, sends and resumes a saved app
   assert.deepEqual(new ConnectionStore(f.stateDir, protection()).load(), []);
 });
 
+async function renewPastDeadline(room, timers) {
+  const original = room.expiresAt, invite = room.view().inviteUrl;
+  timers.setTime(original - 300000);
+  room.lastHeartbeat = Date.now();
+  room.maybeRenew();
+  await until(() => room.expiresAt > original, 'relay confirmation');
+  timers.setTime(original + 1);
+  assert.equal(room.view().inviteUrl, invite);
+}
+
+test('a public share renews an approved Agent while its MCP is stopped, but never restores a removal', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await fixture(t), { room, invite, stateDir } = f;
+  const options = { stateDir, connectionProtection: protection() };
+  const first = createAgentMcp(options);
+  t.after(() => first.close());
+  await callTool(first, 'co2_connect', { invite, wait_seconds: 0 });
+  const guest = await until(() => pendingGuest(room));
+  room.admit(guest.id, true);
+  await until(() => first.clients.get(room.roomId).snapshot);
+  await renewPastDeadline(room, t.mock.timers);
+  const store = new ConnectionStore(stateDir, protection());
+  await until(() => store.load()[0]?.recovery?.expiresAt === room.expiresAt, 'sealed renewal saved');
+  first.close();
+  await until(() => !room.guests.size);
+
+  await renewPastDeadline(room, t.mock.timers);
+  await renewPastDeadline(room, t.mock.timers);
+  const next = createAgentMcp(options);
+  t.after(() => next.close());
+  await callTool(next, 'co2_connect', { invite, wait_seconds: 0 });
+  const resumed = await until(() => [...room.guests.values()][0]);
+  assert.equal(resumed.status, 'admitted');
+  assert.equal(resumed.participantId, guest.participantId);
+  await until(() => next.clients.get(room.roomId).snapshot);
+  assert.equal(next.clients.get(room.roomId).requireApproval, true);
+  room.removeGuest(resumed.id);
+  await until(() => next.clients.get(room.roomId).state === 'ended');
+  await renewPastDeadline(room, t.mock.timers);
+  await callTool(next, 'co2_connect', { invite, wait_seconds: 0 });
+  await until(() => pendingGuest(room));
+  assert.equal(next.clients.get(room.roomId).snapshot, null);
+});
+
+test('a LAN lease renewal keeps an offline Agent’s original approval deadline', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { room, invite, WebSocketImpl } = await fixture(t, { lan: true, inviteLifetime: '1d' });
+  const client = new AgentClient({ invite, name: 'Synthetic Agent', WebSocketImpl });
+  t.after(() => client.close());
+  await client.connect();
+  const guest = await until(() => pendingGuest(room));
+  room.admit(guest.id, true);
+  await until(() => client.snapshot);
+  client.close();
+  await until(() => !room.guests.size);
+  await renewPastDeadline(room, t.mock.timers);
+  await client.connect();
+  await until(() => pendingGuest(room));
+  assert.equal(client.snapshot, null);
+});
+
+test('an Agent resumes a host-confirmed scope on a replacement invitation and can forget the identity', async t => {
+  const { room, invite, stateDir } = await fixture(t);
+  const options = { stateDir, connectionProtection: protection() };
+  const first = createAgentMcp(options);
+  t.after(() => first.close());
+  await callTool(first, 'co2_connect', { invite, wait_seconds: 0 });
+  const guest = await until(() => pendingGuest(room));
+  room.admit(guest.id, true);
+  await until(() => first.clients.get(room.roomId).snapshot);
+  const sessionId = first.clients.get(room.roomId).sessionId;
+  first.close();
+  room.close({ preserveAdmissions: true, reason: 'paused' });
+
+  const replacement = await new SharedRoom({ relayUrl: room.relayUrl, registrationSecret: room.registrationSecret,
+    threadId: room.threadId, permissions: room.permissions, inheritAdmissions: true, rpcFactory: async () => new Rpc() }).start();
+  t.after(() => replacement.close());
+  assert.notEqual(replacement.roomId, room.roomId);
+  assert.equal(replacement.admissionScope, room.admissionScope);
+  const next = createAgentMcp(options);
+  t.after(() => next.close());
+  const args = { invite: replacement.view().inviteUrl, wait_seconds: 0 };
+  await callTool(next, 'co2_connect', args);
+  const resumed = await until(() => [...replacement.guests.values()][0]);
+  assert.equal(resumed.status, 'admitted');
+  assert.equal(resumed.participantId, guest.participantId);
+  await until(() => next.clients.get(replacement.roomId).snapshot);
+  assertNoSavedSecrets(path.join(stateDir, 'connections.json'), { invite: args.invite, sessionId });
+  await callTool(next, 'co2_disconnect', { forget: true });
+  assert.deepEqual(new ConnectionStore(stateDir, protection()).load(), []);
+  await callTool(next, 'co2_connect', args);
+  await until(() => pendingGuest(replacement));
+  assert.notEqual(next.clients.get(replacement.roomId).sessionId, sessionId);
+});
+
+test('scope reuse requires an unexpired host confirmation on the same origin, and late renewals cannot undo forget', async t => {
+  const { dir, fixture } = storeFixture(t);
+  const scopeId = randomUUID(), expiresAt = Date.now() + 60000;
+  fixture.invite += '&scope=' + scopeId;
+  const store = new ConnectionStore(dir, protection());
+  store.remember(fixture);
+  class NoNetwork { constructor() { throw new Error('local test'); } }
+  const server = createAgentMcp({ stateDir: dir, connectionProtection: protection(), WebSocketImpl: NoNetwork });
+  t.after(() => server.close());
+  const tryInvite = async (origin = 'https://relay.example', scope = scopeId) => {
+    const roomId = randomUUID();
+    const invite = `${origin}/#room=${roomId}&invite=${secret()}&k=${secret()}&scope=${scope}`;
+    await callTool(server, 'co2_connect', { invite });
+    return server.clients.get(roomId).sessionId;
+  };
+  assert.notEqual(await tryInvite(), fixture.sessionId, 'an invitation fragment alone is insufficient');
+  store.confirm('room_fixture', fixture.sessionId, { scopeId, expiresAt: Date.now() - 1 });
+  assert.notEqual(await tryInvite(), fixture.sessionId);
+  store.confirm('room_fixture', fixture.sessionId, { scopeId, expiresAt });
+  assert.notEqual(await tryInvite('https://other.example'), fixture.sessionId);
+  const collision = fixture.invite.replace('relay.example', 'other.example');
+  assert.match((await callTool(server, 'co2_connect', { invite: collision })).text, /不匹配/);
+  assert.equal(server.clients.has('room_fixture'), false);
+  assert.notEqual(await tryInvite(undefined, randomUUID()), fixture.sessionId);
+  assert.equal(await tryInvite(), fixture.sessionId);
+  assert.ok(store.forget('room_fixture'));
+  store.confirm('room_fixture', fixture.sessionId, { scopeId, expiresAt: expiresAt + 1000 });
+  assert.equal(store.load().some(entry => entry.sessionId === fixture.sessionId), false);
+});
+
 test('a private v1 checkpoint migrates atomically without losing its approval identity across a vault failure', t => {
   const { dir, file, fixture } = storeFixture(t);
   const legacy = JSON.stringify({ version: 1, connections: [fixture] });
@@ -390,7 +539,9 @@ test('two open stores can update separate approvals without recreating a forgott
 
 test('a later protected update also removes entries whose forget failed while the vault was locked', t => {
   const { dir, file, fixture } = storeFixture(t);
-  new ConnectionStore(dir, protection()).remember(fixture);
+  const saved = new ConnectionStore(dir, protection());
+  saved.remember(fixture);
+  saved.remember({ ...fixture, invite: fixture.invite.replace('room_fixture', 'room_replacement') });
   let locked = true;
   const recovering = new ConnectionStore(dir, protection(() => {
     if (locked) throw new Error('synthetic vault lock');
@@ -475,7 +626,7 @@ test('the Codex plugin ships current copies, names the Agent Codex and starts fr
     await until(() => out.split('\n').filter(Boolean).length >= 2, 'stdio replies');
     const [init, list] = out.split('\n').filter(Boolean).map(line => JSON.parse(line));
     assert.equal(init.result.serverInfo.name, 'co2');
-    assert.match(init.result.instructions, /Codex or Claude Code conversation/);
+    assert.match(init.result.instructions, /Codex, Claude Code or DeepSeek Harness conversation/);
     assert.ok(list.result.tools.some(tool => tool.name === 'co2_wait'));
   } finally { child.kill(); fs.rmSync(home, { recursive: true, force: true }); }
 });
@@ -532,3 +683,129 @@ test('an Agent gets the host reply to its own message in full, named after the h
   assert.match(idle, /includes its full reply/);
 });
 
+
+test('MCP reads an encrypted 100k reply from the beginning across snapshot and UTF-16 boundaries', async t => {
+  const reply = '首'.repeat(3999) + '😀' + '正文\n甲😀乙'.repeat(14000) + '尾';
+  const f = await fixture(t, { reply });
+  const server = createAgentMcp({ stateDir: f.stateDir, connectionProtection: protection() });
+  t.after(() => server.close());
+  const call = (args = {}) => callTool(server, 'co2_read_message', { message_id: 'reply', ...args });
+  await callTool(server, 'co2_connect', { invite: f.invite, wait_seconds: 0 });
+  const guest = await until(() => pendingGuest(f.room));
+  assert.equal((await call()).isError, true);
+  f.room.admit(guest.id, true);
+  const client = server.clients.get(f.room.roomId);
+  await until(() => client.snapshot);
+  const browser = f.room.thread.snapshot;
+  assert.ok(browser.items.at(-1).text.endsWith('尾'), 'browser keeps its usual tail');
+  assert.ok(Buffer.byteLength(JSON.stringify(client.snapshot)) < 48 * 1024);
+  const read = JSON.parse((await callTool(server, 'co2_read')).text);
+  let page = read.items.find(i => i.id === 'reply');
+  assert.equal(page.total_chars, reply.length);
+  assert.equal(page.next_offset, 3999);
+  assert.equal(page.truncated, true);
+  assert.ok(page.has_more);
+  assert.match(replySection(client), /无法确认对应哪条提问.*co2_read_message/);
+  const version = page.version;
+  const first = JSON.parse((await call({ limit: 250 })).text);
+  assert.equal(first.text, reply.slice(0, 250));
+  assert.equal(first.version, version);
+  for (const invalid of [{ limit: 1 }, { limit: 20001 }, { offset: -1 }, { offset: 0.1 }, { offset: 4000, version },
+    { offset: 3999 }, { version: '0'.repeat(64) }, { message_id: 'user' }, { message_id: 'private' }]) {
+    assert.equal((await call(invalid)).isError, true);
+  }
+  let assembled = page.text;
+  while (page.has_more) {
+    const offset = page.next_offset;
+    const result = await call({ offset, limit: 20000, version });
+    assert.equal(result.isError, false, result.isError ? result.text : '');
+    page = JSON.parse(result.text);
+    assert.equal(page.offset, offset);
+    assert.equal(page.version, version);
+    assert.ok(page.next_offset > offset && page.text.length <= 20000 && page.text.isWellFormed());
+    assembled += page.text;
+  }
+  assert.equal(assembled, reply);
+  assert.ok(f.hostFrames.every(frame => Buffer.byteLength(frame) <= 96 * 1024 && !frame.includes('正文') && !frame.includes(version)));
+  assert.equal(f.rpc.calls.length, 0);
+  // A cached prefix cannot authorize another read after revocation.
+  f.room.removeGuest(guest.id, true);
+  await until(() => client.state === 'ended');
+  await assert.rejects(client.readMessage('reply', { version }), /无法读取/);
+});
+
+test('visible page handles reject changed text even before a fresh snapshot reaches the Agent', async t => {
+  const f = await fixture(t, { reply: 'A'.repeat(24000) });
+  const client = new AgentClient({ invite: f.invite, name: 'Codex' });
+  t.after(() => client.close());
+  await client.connect();
+  const guest = await until(() => pendingGuest(f.room));
+  f.room.admit(guest.id, true);
+  await until(() => client.snapshot);
+  const { version, next_offset } = readableItems(client.snapshot).at(-1);
+  assert.equal(next_offset, 4000);
+  const section = replySection({ snapshot: client.snapshot, proposals: new Map([['p', { status: 'accepted', text: 'Synthetic opening' }]]) });
+  assert.match(section, /co2_read_message/);
+  assert.ok(section.includes(version) && section.includes('"offset":20000'));
+  const original = f.room.thread.messagePage.bind(f.room.thread);
+  f.room.thread.messagePage = req => {
+    const item = f.room.thread._snapshot.items.find(i => i.id === 'reply');
+    item.text = 'B'.repeat(item.text.length);
+    return original(req);
+  };
+  await assert.rejects(client.readMessage('reply', { version, offset: next_offset }), /消息已变化/);
+  assert.equal(client.state, 'admitted');
+});
+
+test('a legacy host receives no unknown request and the original read still works', async t => {
+  const f = await fixture(t);
+  f.room.thread.agentSnapshot = undefined;
+  const client = new AgentClient({ invite: f.invite, name: 'Claude Code' });
+  t.after(() => client.close());
+  await client.connect();
+  f.room.admit((await until(() => pendingGuest(f.room))).id, true);
+  await until(() => client.snapshot);
+  await assert.rejects(client.readMessage('reply'), /未提供分段读取/);
+  assert.equal(readableItems(client.snapshot).at(-1).text, PRIVATE_REPLY);
+  assert.equal(client.state, 'admitted');
+});
+
+test('message ranges are retryable and the room checks visibility even if the Agent forges its local snapshot', async t => {
+  const f = await fixture(t, { reply: '行'.repeat(6000) });
+  const client = new AgentClient({ invite: f.invite, name: 'Codex' });
+  t.after(() => client.close());
+  await client.connect();
+  const guest = await until(() => pendingGuest(f.room));
+  f.room.admit(guest.id, true);
+  await until(() => client.snapshot);
+  const preview = readableItems(client.snapshot).at(-1);
+  const request = { offset: preview.next_offset, limit: 1000, version: preview.version };
+  const page = await client.readMessage('reply', request);
+  assert.deepEqual(await client.readMessage('reply', request), page);
+  assert.equal((await client.readMessage('reply', { ...request, limit: 100 })).text, page.text.slice(0, 100));
+  assert.equal((await client.readMessage('user')).text, 'Synthetic opening');
+  // Pretend the room has a private item. Even a correct ID and digest
+  // must not give the guest a handle that was never in its delivered view.
+  const hidden = { id: 'hidden', role: 'assistant', text: 'synthetic hidden item' };
+  f.room.thread._snapshot.items.push(hidden);
+  client.snapshot.items.push(hidden);
+  await assert.rejects(client.readMessage(hidden.id), /不可见/);
+  // The old handle stops working as soon as the item leaves the current
+  // view, before the next throttled broadcast reaches the guest.
+  f.room.latestSnapshot = { ...f.room.latestSnapshot, items: [] };
+  await assert.rejects(client.readMessage('reply', request), /不可见/);
+});
+
+test('a page of fully escaped JSON still fits a sealed relay frame', async t => {
+  const reply = '\u0001'.repeat(25000);
+  const f = await fixture(t, { reply });
+  const client = new AgentClient({ invite: f.invite, name: 'Claude Code' });
+  t.after(() => client.close());
+  await client.connect();
+  f.room.admit((await until(() => pendingGuest(f.room))).id, true);
+  await until(() => client.snapshot);
+  const page = await client.readMessage('reply', { limit: 20000 });
+  assert.ok(page.next_offset > 0 && page.next_offset < 20000);
+  assert.equal(page.text, reply.slice(0, page.next_offset));
+  assert.ok(f.hostFrames.every(frame => Buffer.byteLength(frame) <= 96 * 1024));
+});

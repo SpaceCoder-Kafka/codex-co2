@@ -30,8 +30,29 @@ class Element {
   set innerHTML(_value) { throw new Error('Guest messages must not use innerHTML'); }
   set textContent(value) { this.valueText = value; this.children = []; }
   get textContent() { return (this.valueText ?? '') + this.children.map(child => child.textContent).join(''); }
+  get firstElementChild() { return this.children[0]; }
+  get childNodes() { return this.children; }
+  get nodeType() { return this.tag === '#text' ? 3 : 1; }
+  get parentElement() { return this.parentNode; }
+  closest(selector) {
+    assert.equal(selector, '.code-block > pre');
+    return this.tag === 'pre' && this.parentNode?.className === 'code-block' ? this : this.parentNode?.closest(selector);
+  }
+  querySelectorAll(selector) {
+    if (selector === '.code-block') return nodesByClass(this, 'code-block');
+    assert.equal(selector, '[data-message-id], [data-plan-for]');
+    return this.children.flatMap(child => child.dataset.messageId || child.dataset.planFor ? [child] : child.querySelectorAll(selector));
+  }
   append(...children) {
-    this.children.push(...children.flatMap(child => child.tag === '#fragment' ? child.children : [child]));
+    for (const child of children.flatMap(child => child.tag === '#fragment' ? child.children : [child])) {
+      Object.defineProperty(child, 'parentNode', { value: this, configurable: true });
+      this.children.push(child);
+    }
+  }
+  insertBefore(child, target) {
+    child.remove();
+    Object.defineProperty(child, 'parentNode', { value: this, configurable: true });
+    this.children.splice(this.children.indexOf(target), 0, child);
   }
   replaceChildren(...children) { this.children = []; this.append(...children); }
   addEventListener(name, listener) { this.listeners.set(name, listener); }
@@ -48,14 +69,17 @@ class Element {
   pause() { this.paused = true; }
   play() { this.paused = false; return Promise.resolve(); }
   load() { this.loadCalls = (this.loadCalls ?? 0) + 1; }
-  remove() { this.removed = true; }
+  remove() {
+    this.removed = true;
+    if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this);
+  }
 }
 
 function nodesByClass(node, name) {
   return [...(node.className?.split(' ').includes(name) ? [node] : []), ...node.children.flatMap(child => nodesByClass(child, name))];
 }
 
-function browser({ storage = new Map(), persistentStorage = new Map(), storageBlocked = false, sessionStorageBlocked = false, viewport = null, notification = null, focused = true, markdown = false, inviteRecovery = false, previewLoader = undefined,
+function browser({ storage = new Map(), persistentStorage = new Map(), storageBlocked = false, sessionStorageBlocked = false, viewport = null, notification = null, focused = true, markdown = false, inviteRecovery = false, previewLoader = undefined, ResizeObserver,
   invitation: requestedInvitation = `#room=synthetic-room&invite=${'x'.repeat(43)}`, rawInvitation = false, e2eeLoaded = true } = {}) {
   const invitation = rawInvitation ? requestedInvitation : withKey(requestedInvitation);
   const urls = { created: [], revoked: [] };
@@ -123,7 +147,17 @@ function browser({ storage = new Map(), persistentStorage = new Map(), storageBl
     reload() { reloadCount++; },
   };
   const documentListeners = new Map();
+  const selection = {
+    removeAllRanges() { this.rangeCount = 0; },
+    addRange(range) { this.setBaseAndExtent(range.node, 0, range.node, range.node.childNodes.length); },
+    getRangeAt() { return { startContainer: this.backwards ? this.focusNode : this.anchorNode }; },
+    setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
+      Object.assign(this, { rangeCount: 1, anchorNode, anchorOffset, focusNode, focusOffset });
+    },
+  };
   const document = {
+    getSelection: () => selection,
+    createRange: () => ({ selectNodeContents(node) { this.node = node; } }),
     body: new Element('body'), documentElement: new Element('html'),
     visibilityState: 'visible', hasFocus: () => focused,
     addEventListener(name, listener) { documentListeners.set(name, listener); },
@@ -146,6 +180,7 @@ function browser({ storage = new Map(), persistentStorage = new Map(), storageBl
     URLSearchParams, URL: PreviewURL, WebSocket: Socket, crypto: webcrypto, Uint8Array, Blob, TextDecoder, atob, btoa,
     document,
     window: {
+      ResizeObserver,
       ...(viewport ? { visualViewport: viewport } : {}),
       ...(notification ? { Notification: notification } : {}),
       location, focus() {}, co2PreviewLoader: previewLoader, ...(e2eeLoaded ? { Co2E2EE: e2ee } : {}),
@@ -329,9 +364,9 @@ test('queued guest submissions remain queued across disconnect and are never rep
   assert.equal(reconnected.sent.some(m => m.type === 'proposal'), false);
 });
 
-test('download is available before an explicit native launch, which requires a fresh scoped ticket', () => {
+test('one click opens the local picker with a fresh ticket, never an Agent list or a target in the browser', () => {
   const page = browser(), ui = page.elements;
-  const button = ui['import-to-codex'];
+  const button = ui['import-to-agent'];
   assert.equal(button.hidden, true);
   const socket = page.join();
   button.click();
@@ -342,21 +377,16 @@ test('download is available before an explicit native launch, which requires a f
     title: '合成会话', items: [prompt, reply('synthetic private response')], historyTruncated: true } });
   assert.equal(button.disabled, false);
   button.click();
-  assert.equal(ui['codex-import-dialog'].open, true);
-  assert.match(ui['codex-import-scope'].textContent, /截断/);
+  assert.equal(ui['agent-import-dialog'].open, true);
+  assert.match(html, /id="import-to-agent"[^>]*>导入到其他Agent<\/button>/);
+  assert.doesNotMatch(html.match(/<dialog id="agent-import-dialog"[\s\S]*?<\/dialog>/)[0], /Claude Code|DeepSeek|Codex Desktop/);
+  assert.equal(page.appLaunches.length, 1);
+  assert.equal(socket.sent.filter(message => message.type === 'import-offer').length, 1);
+  assert.match(ui['agent-import-scope'].textContent, /截断/);
   assert.match(html, /id="download-co2" href="https:\/\/github\.com\/SpaceCoder-Kafka\/codex-co2"[^>]*>前往 GitHub 下载 Co²<\/a>/);
   for (const id of ['powered-by-link', 'help-project-link']) {
     assert.match(html, new RegExp(`id="${id}" href="https://github\\.com/SpaceCoder-Kafka/codex-co2" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer"`));
   }
-  ui['download-co2'].click();
-  page.tick(3000);
-  ui['close-codex-import'].click();
-  ui['retry-codex-import'].click();
-  button.click();
-  assert.equal(page.appLaunches.length, 0);
-  assert.equal(socket.sent.filter(message => message.type === 'import-offer').length, 0);
-
-  ui['retry-codex-import'].click();
   const ticket = socket.sent.at(-1).ticket;
   assert.deepEqual(socket.sent.at(-1), { type: 'import-offer', ticket });
   assert.match(ticket, /^[a-f0-9]{64}$/);
@@ -369,16 +399,22 @@ test('download is available before an explicit native launch, which requires a f
   assert.equal(target.hostname, 'import');
   assert.deepEqual([...target.searchParams], [['origin', 'https://synthetic.invalid'], ['ticket', ticket], ['key', key]]);
   assert.equal(target.hash, '');
-  ui['retry-codex-import'].click();
+  ui['download-co2'].click();
+  page.tick(3000);
+  assert.equal(page.appLaunches.length, 1);
+  ui['retry-agent-import'].click();
   const next = socket.sent.at(-1).ticket;
   assert.notEqual(next, ticket);
+  assert.notEqual(socket.sent.at(-2).key, key);
   socket.receive({ type: 'import-claimed', ticket });
-  assert.equal(ui['retry-codex-import'].hidden, false);
+  assert.equal(ui['agent-import-actions'].hidden, false);
   socket.receive({ type: 'import-claimed', ticket: next });
-  assert.equal(ui['retry-codex-import'].hidden, true);
-  assert.match(ui['codex-import-status'].textContent, /已领取/);
+  assert.equal(ui['agent-import-actions'].hidden, true);
+  assert.match(ui['agent-import-status'].textContent, /已领取/);
+  ui['retry-agent-import'].click();
+  assert.equal(page.appLaunches.length, 2);
   socket.receive({ type: 'revoked' });
-  assert.equal(ui['codex-import-dialog'].open, false);
+  assert.equal(ui['agent-import-dialog'].open, false);
   assert.equal(button.hidden, true);
   button.click();
   assert.equal(page.appLaunches.length, 2);
@@ -391,7 +427,7 @@ test('import includes attachment-only conversation messages and excludes activit
   const show = (items, capabilities = []) => socket.receive({ type: 'data', payload: {
     type: 'snapshot', status: 'idle', revision: ++revision, title: '合成附件会话', items, capabilities,
   } });
-  const button = ui['import-to-codex'];
+  const button = ui['import-to-agent'];
   show([{ id: 'a', role: 'activity', text: '工具结果', files: [ref] }], ['activity-details', 'file-original']);
   assert.equal(button.disabled, true);
   const image = { id: '8'.repeat(64), name: '合成图片.png' };
@@ -403,12 +439,13 @@ test('import includes attachment-only conversation messages and excludes activit
     show([{ id: 'u', role: 'user', text: '', files: [ref] }], capabilities);
     assert.equal(button.disabled, false);
     button.click();
-    assert.equal(ui['codex-import-dialog'].open, true);
-    assert.match(ui['codex-import-scope'].textContent, /附件/);
-    ui['close-codex-import'].click();
+    assert.equal(ui['agent-import-dialog'].open, true);
+    assert.match(ui['agent-import-scope'].textContent, /附件/);
+    ui['close-agent-import'].click();
+    ui['retry-agent-import'].click();
   }
-  assert.equal(page.appLaunches.length, 0);
-  assert.equal(socket.sent.some(message => message.type === 'import-offer'), false);
+  assert.equal(page.appLaunches.length, 2);
+  assert.equal(socket.sent.filter(message => message.type === 'import-offer').length, 2);
 });
 
 function offerInviteRecovery(page, reason = 'expired') {
@@ -528,6 +565,36 @@ test('recoverable expired invitation offers a request only after server verifica
   assert.match(page.elements['invite-recovery-feedback'].textContent, /申请已送达/);
   assert.equal(page.elements['invite-recovery-form'].hidden, true);
   assert.equal(page.elements['send-button'].disabled, true);
+});
+
+test('an active link can start a sealed join without typing, with a distinct per-room browser identity', () => {
+  const persistentStorage = new Map();
+  const visit = (options = {}) => {
+    const page = browser({ inviteRecovery: true, persistentStorage, ...options });
+    const probe = page.sockets[0]; probe.open();
+    probe.receive({ type: 'recovery-status', status: 'active', autoAdmitVisitors: true });
+    const guest = page.sockets[1]; guest.open(); guest.receive({ type: 'pending', guestId: 'fresh' });
+    assert.deepEqual(guest.identity, { type: 'identity', name: '访客' });
+    assert.equal(guest.join.name, undefined);
+    assert.equal(page.elements['proposal-text'].disabled, true);
+    guest.receive({ type: 'admitted', guestId: 'fresh' });
+    guest.receive({ type: 'data', payload: { type: 'visitor-label', name: 'Mac · Chrome' } });
+    assert.equal(page.elements['member-name'].textContent, 'Mac · Chrome');
+    assert.equal(page.elements['open-backup'].disabled, true);
+    return guest.join.sessionId;
+  };
+  const id = visit();
+  assert.equal(visit(), id);
+  assert.notEqual(visit({ invitation: '#room=other-room&invite=' + 'x'.repeat(43) }), id);
+  assert.notEqual(visit({ persistentStorage: new Map() }), id);
+  assert.notEqual(visit({ storageBlocked: true }), id);
+  assert.equal(persistentStorage.has('co2.visitor-identities'), false);
+  for (const secret of [KEY, 'x'.repeat(43)]) assert.equal(JSON.stringify([...persistentStorage]).includes(secret), false);
+  for (const message of [{ status: 'active' }, { status: 'active', autoAdmitVisitors: 'true' }, { status: 'temporarily-offline', autoAdmitVisitors: true }]) {
+    const page = browser({ inviteRecovery: true, persistentStorage });
+    page.sockets[0].open(); page.sockets[0].receive({ type: 'recovery-status', ...message });
+    assert.equal(page.sockets.length, 1, 'a browser identifier does not carry approval');
+  }
 });
 
 test('the original link tries the saved admission before probing for manual recovery', () => {
@@ -1388,6 +1455,27 @@ test('drafts survive reopening the same invitation in a tab but never cross room
   const socket = same.join(); snapshot(socket, 1, [], 'idle'); same.elements['proposal-form'].trigger('submit');
   assert.equal(storage.size, 0); assert.equal(socket.sent.filter(m => m.type === 'proposal').length, 1);
   same.elements['proposal-form'].trigger('submit'); assert.equal(socket.sent.filter(m => m.type === 'proposal').length, 1);
+});
+
+test('a stalled guest handshake reconnects, while a completed handshake can wait for owner approval', () => {
+  const page = browser();
+  page.elements['display-name'].value = 'Synthetic guest';
+  page.elements['join-form'].trigger('submit');
+  const first = page.sockets.at(-1);
+  first.open();
+  page.tick(30000);
+  assert.equal(first.readyState, 3);
+  page.tick(1000);
+  const next = page.sockets.at(-1);
+  assert.notEqual(next, first);
+  next.open();
+  next.receive({ type: 'pending', guestId: 'synthetic-guest' });
+  page.tick(60000);
+  assert.equal(page.sockets.length, 2);
+  assert.equal(next.readyState, 1);
+  assert.equal(next.url, first.url);
+  assert.deepEqual(next.sent.map(m => m.type), ['join']);
+  assert.equal(page.elements['send-button'].disabled, true);
 });
 
 test('wake detects a half-open browser connection, retries the same URL and sends no proposal', () => {
@@ -2275,6 +2363,82 @@ test('a rich preview interrupted before its module loads can be rebuilt on recon
   update(2); for (let n = 0; n < 8; n++) await Promise.resolve();
   assert.equal(mounted, 1); assert.match(page.elements.messages.textContent, /已渲染/);
   socket.receive({ type: 'revoked' }); assert.equal(disposed, 1);
+});
+
+test('overflowing code has a visible scrollbar before any scroll, and fitting code has none', () => {
+  let measure;
+  class Observer {
+    constructor(callback) { measure = callback; }
+    observe() {}
+  }
+  const page = browser({ markdown: true, ResizeObserver: Observer }), socket = page.join();
+  snapshot(socket, 1, [reply('~~~\n' + 'long '.repeat(80) + '\n~~~')]);
+  const [pre, bar] = nodesByClass(page.elements.messages, 'code-block')[0].children;
+  Object.assign(pre, { clientWidth: 200, scrollWidth: 800, scrollLeft: 0 });
+  bar.clientWidth = 160;
+  measure();
+  assert.equal(bar.hidden, false);
+  assert.equal(bar.firstElementChild.style.width, '40px');
+  pre.scrollLeft = 300; pre.trigger('scroll');
+  assert.equal(bar.firstElementChild.style.transform, 'translateX(60px)');
+  pre.clientWidth = 800; measure();
+  assert.equal(bar.hidden, true);
+});
+
+test('code blocks retain independent positions and selected nodes across snapshots and streaming appends', () => {
+  const page = browser({ markdown: true }), socket = page.join();
+  const text = '~~~\nfirst\n~~~\n\n~~~js\nconst a = 1;';
+  const blocks = () => nodesByClass(page.elements.messages, 'code-block');
+  snapshot(socket, 1, [reply(text)]);
+  const [first, second] = blocks();
+  first.firstElementChild.scrollLeft = 145;
+  const pre = second.firstElementChild, code = pre.firstElementChild;
+  pre.scrollLeft = 270;
+  page.document.activeElement = pre;
+  const selection = page.document.getSelection();
+  const token = page.document.createTextNode(code.textContent);
+  code.textContent = ''; code.append(token);
+  selection.setBaseAndExtent(token, 1, token, 5);
+  snapshot(socket, 2, [prompt, reply(text + '\nconst b = 2;')]);
+  assert.equal(blocks()[0].firstElementChild.scrollLeft, 145);
+  assert.equal(blocks()[1].firstElementChild.scrollLeft, 270);
+  assert.equal(blocks()[1].firstElementChild.firstElementChild.firstElementChild, selection.anchorNode);
+  assert.equal(code.textContent, 'const a = 1;\nconst b = 2;');
+  snapshot(socket, 3, [reply('~~~\nreplacement\n~~~')]);
+  assert.notEqual(blocks()[0], first);
+  assert.equal(blocks()[0].textContent, 'replacement\n');
+  snapshot(socket, 4, []);
+  snapshot(socket, 5, [reply(text)]);
+  assert.notEqual(blocks()[1], second);
+});
+
+test('code select-all and drag boundaries stay local, including selection from a highlighted span', () => {
+  const page = browser({ markdown: true }), socket = page.join();
+  snapshot(socket, 1, [reply('above\n\n~~~js\nconst a = 1;\n~~~\n\nbelow')]);
+  const [block] = nodesByClass(page.elements.messages, 'code-block');
+  const code = block.firstElementChild.firstElementChild, selection = page.document.getSelection();
+  const span = new Element('span'), token = page.document.createTextNode('const');
+  span.append(token); code.replaceChildren(span, page.document.createTextNode(' a = 1;\n'));
+  for (const modifier of ['ctrlKey', 'metaKey']) {
+    let prevented = false;
+    block.trigger('keydown', { key: 'a', [modifier]: true, preventDefault() { prevented = true; } });
+    assert.ok(prevented);
+    assert.equal(selection.anchorNode, code);
+    assert.equal(selection.focusNode, code);
+    assert.equal(selection.focusOffset, 2);
+  }
+  for (const backwards of [true, false]) {
+    selection.backwards = backwards;
+    selection.setBaseAndExtent(token, 2, page.elements.messages, 0);
+    page.documentEvent('selectionchange');
+    assert.equal(selection.anchorNode, token);
+    assert.equal(selection.anchorOffset, 2);
+    assert.equal(selection.focusNode, code);
+    assert.equal(selection.focusOffset, backwards ? 0 : 2);
+  }
+  selection.setBaseAndExtent(page.elements.messages, 0, token, 2);
+  page.documentEvent('selectionchange');
+  assert.equal(selection.focusNode, token, 'selecting from outside the block still works');
 });
 
 test('long user messages fold at twenty lines and retain the user choice through redraw', () => {

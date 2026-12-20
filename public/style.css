@@ -18,15 +18,16 @@ button:disabled { cursor: not-allowed; opacity: .4; }
 .page-shell { position: fixed; top: var(--viewport-top); width: 100%; height: var(--viewport-height); display: flex; flex-direction: column; }
 .masthead { flex-shrink: 0; min-height: 56px; display: flex; align-items: center; border-bottom: 1px solid var(--border); z-index: 2; }
 .masthead-content { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-.masthead .import-to-codex { flex-shrink: 0; font-size: 12px; min-height: 36px; padding: 6px 12px; }
-.codex-import-dialog { width: min(380px, calc(100% - 32px)); border: 1px solid var(--border); border-radius: 16px; padding: 20px; color: var(--ink); box-shadow: 0 12px 40px #0002; }
-.codex-import-dialog::backdrop { background: #0005; }
-.codex-import-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.codex-import-heading h2 { margin: 0; }
-.codex-import-dialog p { font-size: 13px; line-height: 1.6; }
-.codex-import-actions { display: grid; gap: 8px; margin-top: 16px; }
-.codex-import-actions .button { display: grid; place-items: center; min-height: 44px; text-decoration: none; }
-#codex-import-status:empty { margin: 0; }
+.masthead .import-to-agent { flex-shrink: 0; font-size: 12px; min-height: 36px; padding: 6px 12px; }
+.agent-import-dialog { width: min(380px, calc(100% - 32px)); border: 1px solid var(--border); border-radius: 16px; padding: 20px; color: var(--ink); box-shadow: 0 12px 40px #0002; }
+.agent-import-dialog::backdrop { background: #0005; }
+.agent-import-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.agent-import-heading h2 { margin: 0; }
+.agent-import-dialog p { font-size: 13px; line-height: 1.6; }
+.agent-import-actions { display: grid; gap: 8px; margin-top: 16px; }
+.agent-import-actions p { margin: 0; }
+.agent-import-actions .button { display: grid; place-items: center; min-height: 44px; text-decoration: none; }
+#agent-import-status:empty { margin: 0; }
 .heading { flex: 1; min-width: 0; display: flex; align-items: center; gap: 16px; }
 h1 { font-size: 16px; line-height: 1.5; font-weight: 600; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 h2 { font-size: 18px; font-weight: 600; margin: 0 0 8px; }
@@ -153,6 +154,24 @@ summary { cursor: pointer; color: #666; line-height: 1.6; }
 .markdown code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .86em; padding: 2px 5px; background: #f0f0f0; border-radius: 4px; white-space: pre-wrap; }
 .markdown pre { max-width: 100%; background: #f6f6f6; border: 1px solid #eee; border-radius: 12px; padding: 18px; overflow-x: auto; line-height: 1.6; }
 .markdown pre code { padding: 0; background: none; white-space: pre; overflow-wrap: normal; }
+.code-block { position: relative; margin: 1em 0; --track: #0001; --thumb: #969696; }
+.message-user .code-block { --track: #fff2; --thumb: #aaa; }
+.markdown .code-block > pre { margin: 0; overscroll-behavior-x: contain; }
+.markdown .code-block > pre > code { display: block; width: max-content; min-width: 100%; line-height: 1.85; }
+/* Reserve the track before ResizeObserver runs. Changing block height after
+   restoring the transcript scroll position can accumulate drift on every sync. */
+.markdown .code-block:has(> .code-scrollbar) > pre { padding-bottom: 23px; }
+.code-block:has(> .code-scrollbar) > pre::-webkit-scrollbar:horizontal { height: 0; }
+@supports not selector(::-webkit-scrollbar) {
+  .code-block:has(> .code-scrollbar) > pre { scrollbar-width: none; }
+}
+.code-scrollbar {
+  position: absolute; bottom: 1px; left: 12px; right: 12px; height: 22px;
+  display: flex; align-items: center; cursor: pointer; touch-action: none; user-select: none;
+}
+.code-scrollbar::before, .code-scrollbar > div { height: 7px; border-radius: 4px; }
+.code-scrollbar::before { content: ""; position: absolute; width: 100%; background: var(--track); }
+.code-scrollbar > div { background: var(--thumb); }
 .markdown blockquote { margin: 16px 0; padding: 0 16px; border-left: 3px solid #ddd; color: #777; }
 .markdown hr { border: 0; border-top: 1px solid var(--border); margin: 24px 0; }
 .table-scroll { max-width: 100%; overflow-x: auto; margin: 20px 0; }
@@ -202,14 +221,14 @@ textarea:disabled { color: #aaa; }
 .toast-actions { display: flex; justify-content: space-between; align-items: center; margin-top: 4px; }
 .toast-actions .text-button { padding-left: 0; color: var(--ink); }
 @media (pointer: coarse) {
-  .collaboration-toggle, .text-button, .close-button, .masthead .import-to-codex { min-height: 44px; }
+  .collaboration-toggle, .text-button, .close-button, .masthead .import-to-agent { min-height: 44px; }
   .close-button { min-width: 44px; }
   #send-button { width: 44px; height: 44px; }
 }
 @keyframes breathe { 50% { opacity: .35; } }
 @media(max-width: 600px) {
   .masthead-content { gap: 10px; }
-  .masthead .import-to-codex { padding-inline: 9px; }
+  .masthead .import-to-agent { padding-inline: 9px; }
   .heading { gap: 8px; }
   h1 { font-size: 14px; }
   .agent-status { font-size: 11px; }

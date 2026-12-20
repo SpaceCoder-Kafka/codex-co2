@@ -1,11 +1,12 @@
 const $ = s => document.querySelector(s);
 const i18n = window.Co2I18n, t = i18n.t;
 let activeTab = 'sessions', lastState = null, disconnected = false;
-let connectionAction = '', rebuildArmed = false;
+let connectionAction = null, rebuildArmed = null;
+let scopeDraft = null;
 let desktopReconnectBusy = false;
 let desktopRefreshRequested = false;
 let shareLimitDirty = false, shareLimitSaving = false, shareLimitStatus = '', shareLimitAlert = null;
-let pendingMessageApproval = null;
+let pendingMessageApproval = null, pendingAdmission = null;
 let networkDraft = null, networkDirty = false, networkSaving = false, networkStatus = '';
 let nameHint = '用于新共享会话中的消息署名，1–40 个字符。';
 let noticeState = { text: '正在连接…', tone: 'ready', values: {} };
@@ -17,7 +18,7 @@ const notice = (text, tone = 'ready', values = {}) => { noticeState = { text, to
 const send = data => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data)); };
 const el = (tag, text, cls) => { const node = document.createElement(tag); if (text != null) node.textContent = text; if (cls) node.className = cls; return node; };
 const button = (text, fn, cls) => { const b = el('button', t(text), cls); b.onclick = fn; return b; };
-const labels = { online: '共享中', offline: '连接中断', connecting: '正在连接', revoked: '已停止', pending: '待确认', admitted: '已加入', denied: '已拒绝', processing: '提交中', queued: '已提交到 Codex 队列', accepted: '已交给 Agent', rejected: '未采纳', failed: '未发送', unknown: '结果待核实' };
+const labels = { online: '共享中', offline: '连接中断', connecting: '正在连接', revoked: '已停止', pending: '待确认', admitted: '已加入', denied: '已拒绝', processing: '提交中', queued: '已提交到 Agent 队列', accepted: '已交给 Agent', rejected: '未采纳', failed: '未发送', unknown: '结果待核实' };
 const desktopErrors = new Map([
   ['desktop_bridge_connect_timeout', 'Codex 尚未连接桥接。请在 Codex 插件管理中确认 Co² 已安装并启用，再回 Co² 点「重试」。'],
   ['DESKTOP_BRIDGE_UPDATE_FAILED', '桥接插件更新未完成，请点「更新插件」重试。'],
@@ -120,13 +121,37 @@ const attentionTargets = new Map();
 const recoveryDecisions = new Map();
 const attentionCopy = {
   guest: '访客申请加入', proposal: '协作消息待审批',
-  unknown: '消息提交结果待核实', offline: '共享连接中断', connection: '公网入口不可用', 'share-stopped': '共享已异常结束或到期', 'invite-recovery': '邀请恢复申请',
+  unknown: '消息提交结果待核实', offline: '共享连接中断', connection: '公网入口不可用', 'lan-connection': '内网入口不可用', 'share-stopped': '共享已异常结束或到期', 'invite-recovery': '邀请恢复申请',
 };
-const intranetMode = () => Boolean(lastState?.network?.intranetOnly);
-const networkWorkBusy = () => networkSaving || Boolean(lastState?.networkBusy);
+const perShare = () => lastState?.network?.perShare === true;
+const defaultLan = () => lastState?.network?.intranetOnly === true;
+const connectionFor = (lan, state = lastState) => state?.connections?.[lan ? 'lan' : 'public']
+  ?? (lan === Boolean(state?.network?.intranetOnly) ? state?.connection : undefined);
+const scopeFields = lan => perShare() ? { intranetOnly: lan } : {};
+const networkWorkBusy = lan => (lan && networkSaving) || connectionAction?.lan === lan
+  || Boolean(lastState?.networkBusyByScope?.[lan ? 'lan' : 'public'] ?? lastState?.networkBusy);
+const scopeAllowed = lan => perShare() || lan === defaultLan();
+const activeRoom = (threadId, lan) => threadId && (lastState?.rooms.find(room => room.threadId === threadId
+  && room.state !== 'revoked' && (lan === undefined || Boolean(room.intranetOnly) === lan))
+  ?? (lan !== false && lastState?.waitingLanRooms?.find(room => room.threadId === threadId)));
+const threadCount = rooms => new Set(rooms.map(room => room.threadId ?? room.roomId)).size;
+const savedScope = threadId => lastState?.history?.find(entry => entry.threadId === threadId)?.intranetOnly;
+function selectedLan() {
+  if (!perShare()) return defaultLan();
+  const id = threadList().selectedId;
+  if (scopeDraft?.threadId === id) return scopeDraft.lan;
+  const active = activeRoom(id);
+  if (active) return activeRoom(id, true) === active;
+  return savedScope(id) ?? defaultLan();
+}
+function scopeBadge(lan) {
+  const tag = el('span', t(lan ? '内网' : lastState?.network?.localOnly ? '本机' : '公网'), 'badge');
+  tag.dataset.state = lan ? 'lan' : 'public';
+  return tag;
+}
 function attentionLabel(kind, room) {
   if (kind === 'tool') return t('{host} 工具等待审批', { host: roomHostName(room) });
-  return t(kind === 'connection' && intranetMode() ? '内网入口不可用' : attentionCopy[kind]);
+  return t(attentionCopy[kind]);
 }
 function openAttention(id) {
   if (!lastState) return false;
@@ -135,7 +160,7 @@ function openAttention(id) {
   if (!item) { notice('该提醒已处理或失效。'); return true; }
   const room = lastState.rooms.find(room => room.roomId === item.roomId);
   if (room && sourceOfRoom(room) !== roomSource) { roomSource = sourceOfRoom(room); renderRooms(lastState); }
-  const target = item.kind === 'connection' ? $('#public-connection')
+  const target = item.kind === 'connection' ? $('#public-connection') : item.kind === 'lan-connection' ? $('#lan-connection')
     : attentionTargets.get(`${item.id}:${item.itemId}`) ?? attentionTargets.get(item.roomId);
   if (target) {
     target.setAttribute('tabindex', '-1'); target.focus({ preventScroll: true });
@@ -417,6 +442,25 @@ $('#save-share-limit').onclick = () => {
   shareLimitDirty = true; shareLimitSaving = true; shareLimitStatus = '正在保存…'; renderShareLimit();
   send({ type: 'set-share-limit', shareLimit });
 };
+const admissionSwitches = {
+  visitor: { control: $('#auto-admit-visitors'), setting: 'autoAdmitVisitors', operation: 'set-auto-admit-visitors' },
+  agent: { control: $('#auto-admit-agents'), setting: 'autoAdmitAgents', operation: 'set-auto-admit-agents' },
+};
+function renderAdmission() {
+  for (const { control, setting } of Object.values(admissionSwitches)) {
+    const enabled = lastState?.settings?.[setting];
+    control.checked = pendingAdmission?.setting === setting ? pendingAdmission.enabled : enabled === true;
+    control.disabled = typeof enabled !== 'boolean' || disconnected || Boolean(pendingAdmission) || ws.readyState !== WebSocket.OPEN;
+  }
+}
+for (const { control, setting, operation } of Object.values(admissionSwitches)) {
+  control.onchange = () => {
+    if (control.disabled) { renderAdmission(); return; }
+    pendingAdmission = { setting, operation, enabled: control.checked };
+    renderAdmission();
+    send({ type: operation, enabled: pendingAdmission.enabled });
+  };
+}
 const messageApprovalSwitches = { visitor: $('#require-approval'), agent: $('#require-agent-approval') };
 function renderMessageApproval(policy = lastState?.settings?.messageApproval) {
   for (const [role, control] of Object.entries(messageApprovalSwitches)) {
@@ -432,14 +476,13 @@ for (const [role, control] of Object.entries(messageApprovalSwitches)) {
     send({ type: 'set-message-approval', ...pendingMessageApproval });
   };
 }
-function networkChangeBlocked(allowLanMove = false) {
-  return disconnected || ws.readyState !== WebSocket.OPEN || !lastState?.network || !lastState.network.configurable
-    || networkWorkBusy() || Boolean(connectionAction) || lastState.connection?.state === 'connecting'
-    || Boolean(pendingShare) || Boolean(pendingInviteLifetime)
-    || (!(allowLanMove && intranetMode() && networkDraft?.intranetOnly) && lastState.rooms.some(room => room.state !== 'revoked'));
+function networkChangeBlocked() {
+  return disconnected || ws.readyState !== WebSocket.OPEN || !lastState?.network?.configurable
+    || networkWorkBusy(true) || connectionFor(true)?.state === 'connecting'
+    || Boolean(pendingShare && (pendingShare.intranetOnly ?? defaultLan())) || Boolean(pendingInviteLifetime);
 }
 function openLanAddressPicker() {
-  networkDraft.intranetOnly = true;
+  if (!lastState?.network?.configurable) { notice('访问范围由启动参数管理，请退出后调整启动参数。', 'error'); return; }
   renderNetwork(); selectTab('settings');
   const picker = $('#lan-address');
   $('#lan-address-row').scrollIntoView({ block: 'center' }); picker.focus();
@@ -453,64 +496,61 @@ function openLanAddressPicker() {
   $('#lan-address-row').scrollIntoView({ block: 'center' });
 }
 const closeLanAddressPicker = () => $('#lan-address').removeAttribute('size');
-function renderNetwork() {
-  const network = lastState?.network;
-  if (!networkDraft || (!networkDirty && !networkSaving)) {
-    networkDraft = { intranetOnly: Boolean(network?.intranetOnly), lanAddress: network?.lanAddress ?? '' };
-  }
-  const candidates = new Map((network?.interfaces ?? []).map(item => [item.address, item]));
-  if (networkDraft.intranetOnly && !network?.lanAddress && !networkDraft.lanAddress && candidates.size === 1) {
-    networkDraft.lanAddress = candidates.keys().next().value;
-  }
-  const selected = candidates.has(networkDraft.lanAddress) ? networkDraft.lanAddress : '';
+const lanCandidates = () => new Map((lastState?.network?.interfaces ?? []).map(item => [item.address, item]));
+function fillAddresses(picker, address) {
+  const candidates = lanCandidates();
+  const selected = candidates.has(address) ? address : '';
   const options = [el('option', t(candidates.size ? '选择内网地址' : '未找到可用内网地址'))]; options[0].value = '';
   for (const item of candidates.values()) {
     const option = el('option', `${item.address} (${item.name})`); option.value = item.address; options.push(option);
   }
-  $('#lan-address').replaceChildren(...options); $('#lan-address').value = selected;
-  $('#intranet-only').checked = networkDraft.intranetOnly;
-  $('#lan-address-row').hidden = !networkDraft.intranetOnly;
-  const moving = Boolean(network?.intranetOnly && networkDraft.intranetOnly && network.lanAddress && selected && selected !== network.lanAddress);
-  const blocked = networkChangeBlocked(moving);
-  $('#intranet-only').disabled = networkChangeBlocked(); $('#lan-address').disabled = networkChangeBlocked(true);
-  $('#save-network').disabled = blocked || !networkDirty || (networkDraft.intranetOnly && !selected);
+  if (picker.children.length !== options.length || options.some((option, index) =>
+    option.value !== picker.children[index].value || option.textContent !== picker.children[index].textContent)) {
+    picker.replaceChildren(...options);
+  }
+  if (picker.value !== selected) picker.value = selected;
+}
+function renderNetwork() {
+  const network = lastState?.network, candidates = lanCandidates();
+  if (!networkDirty && !networkSaving) {
+    networkDraft = network?.lanAddress ?? (candidates.size === 1 ? candidates.keys().next().value : '');
+  }
+  fillAddresses($('#lan-address'), networkDraft);
+  const selected = $('#lan-address').value;
+  const moving = Boolean(network?.lanAddress && selected && selected !== network.lanAddress);
+  const blocked = networkChangeBlocked();
+  $('#lan-address-row').hidden = $('#network-actions').hidden = !network?.configurable;
+  $('#lan-address').disabled = blocked;
+  $('#save-network').disabled = blocked || !selected || selected === network?.lanAddress;
   $('#save-network').setAttribute('aria-busy', String(networkSaving));
-  $('#save-network').textContent = t(networkSaving ? '正在保存…' : moving ? '在新地址继续共享' : '保存访问范围');
-  $('#network-current').textContent = t(!network ? '正在读取访问范围…' : network.intranetOnly ? '当前：仅内网可访问' : '当前：公网分享');
-  $('#network-hint').textContent = t(networkDraft.intranetOnly
-    ? '访客通过内网主机名或 IP 加入。会话内容已端到端加密，但页面经 HTTP 传输，可能被同一网络中的攻击者篡改；访客系统通知不可用。'
-    : '使用现有公网分享方式，同事可通过公网邀请加入。');
-  const note = !network ? '正在读取访问范围…'
-    : !network.configurable ? '访问范围由启动参数管理，请退出后调整启动参数。'
-    : networkWorkBusy() || connectionAction || lastState.connection?.state === 'connecting' ? '网络操作进行中，请稍候…'
-    : moving || (network.intranetOnly && network.lanAddress && !candidates.has(network.lanAddress))
+  $('#save-network').textContent = t(networkSaving ? '正在保存…' : moving ? '在新地址继续共享' : '保存内网地址');
+  $('#network-current').textContent = t(!network ? '正在读取访问范围…' : perShare()
+    ? '生成邀请时选择访问范围。更改内网地址或重建入口只影响对应网络的邀请。'
+    : '访问范围由启动参数管理，请退出后调整启动参数。');
+  const note = !network?.configurable ? ''
+    : networkWorkBusy(true) || connectionFor(true)?.state === 'connecting' ? '网络操作进行中，请稍候…'
+    : moving || (network.lanAddress && !candidates.has(network.lanAddress))
       ? '换址后请发送新邀请。使用名称邀请的访客只需打开一次，页面会自动连接并核验已保存的身份。'
-    : pendingShare || lastState.rooms.some(room => room.state !== 'revoked') ? '请先结束所有共享，再更改访问范围。'
-    : networkDirty ? '尚未保存，当前邀请仍沿用已保存的访问范围。'
-    : '保存后用于新邀请并保留。模型与工具的网络访问沿用原会话。';
+    : networkDirty ? '尚未保存，内网邀请仍使用原地址。'
+    : '访客通过内网主机名或 IP 加入。会话内容已端到端加密，但页面经 HTTP 传输，可能被同一网络中的攻击者篡改；访客系统通知不可用。';
   $('#network-note').textContent = t(note); $('#network-status').textContent = t(networkStatus);
 }
-$('#intranet-only').onchange = () => {
-  if (networkChangeBlocked()) { renderNetwork(); return; }
-  networkDraft.intranetOnly = $('#intranet-only').checked; networkDirty = true; networkStatus = ''; renderNetwork();
-};
 $('#lan-address').onchange = () => {
   closeLanAddressPicker();
-  if (networkChangeBlocked(true)) { renderNetwork(); return; }
-  networkDraft.lanAddress = $('#lan-address').value; networkDirty = true; networkStatus = ''; renderNetwork();
+  if (networkChangeBlocked()) { renderNetwork(); return; }
+  networkDraft = $('#lan-address').value; networkDirty = true; networkStatus = ''; renderNetwork();
 };
 $('#lan-address').onblur = closeLanAddressPicker;
 $('#lan-address').onkeydown = event => {
   if (event.key === 'Escape') closeLanAddressPicker();
 };
 $('#save-network').onclick = () => {
-  if (networkChangeBlocked(networkDraft?.lanAddress !== lastState?.network?.lanAddress) || !networkDirty) return;
-  if (networkDraft.intranetOnly && !(lastState.network.interfaces ?? []).some(item => item.address === networkDraft.lanAddress)) {
+  if (networkChangeBlocked() || networkDraft === lastState?.network?.lanAddress) return;
+  if (!lanCandidates().has(networkDraft)) {
     networkStatus = '请选择当前可用的内网地址。'; renderNetwork(); $('#lan-address').focus(); return;
   }
-  networkSaving = true; networkStatus = '正在保存…'; renderRooms(lastState); updateShare();
-  send({ type: 'set-network-mode', intranetOnly: networkDraft.intranetOnly,
-    ...(networkDraft.intranetOnly ? { lanAddress: networkDraft.lanAddress } : {}) });
+  networkSaving = true; networkStatus = '正在保存…'; renderRooms(lastState);
+  send({ type: 'set-network-mode', intranetOnly: true, lanAddress: networkDraft });
 };
 const updateProfileName = () => { $('#profile-name').textContent = $('#owner-name').value.trim() || t('前往设置填写名称'); };
 $('#owner-name').oninput = () => {
@@ -526,14 +566,56 @@ window.setCo2SuggestedName = name => {
   $('#owner-name').value = trimmed; updateProfileName();
   nameHint = '已使用本机用户名，可修改新共享的消息署名。'; $('#name-hint').textContent = t(nameHint);
 };
+function publicProgress(state) {
+  if (pendingShare?.intranetOnly || (!pendingShare && connectionAction?.lan)) return;
+  const current = connectionFor(false, state);
+  if (current?.stage === 'recheck') return '正在检查公网连接…';
+  if (current?.state !== 'connecting') return;
+  if (current.stage === 'health') return '正在检查公网连接…';
+  if (current.stage === 'tunnel') return '正在建立公网入口…';
+}
+const shareBlocked = lan => disconnected || ws.readyState !== WebSocket.OPEN || Boolean(pendingShare)
+  || Boolean(pendingInviteLifetime) || !scopeAllowed(lan) || networkWorkBusy(lan) || connectionFor(lan)?.state === 'connecting';
 const updateShare = () => {
   const selected = threadList().threads.find(thread => thread.id === threadList().selectedId);
-  $('#share').disabled = ws.readyState !== WebSocket.OPEN || !selected || selected.available === false || Boolean(pendingShare) || Boolean(pendingInviteLifetime) || networkWorkBusy();
-  $('#menu-share').disabled = ws.readyState !== WebSocket.OPEN || selected?.available === false || Boolean(pendingShare) || Boolean(pendingInviteLifetime) || networkWorkBusy();
-  $('#share').textContent = t(pendingShare ? '正在生成邀请…' : '生成邀请 ↗');
-  $('#invite-lifetime-confirm').disabled = disconnected || ws.readyState !== WebSocket.OPEN || Boolean(pendingShare) || networkWorkBusy() || Boolean(connectionAction) || lastState?.connection?.state === 'connecting';
+  const lan = selectedLan();
+  const active = activeRoom(selected?.id, lan), other = activeRoom(selected?.id, !lan);
+  const local = lastState?.network?.localOnly;
+  $('#share-scope').hidden = !perShare();
+  $('#scope-public-label').textContent = t(local ? '本机访问' : '公网访问');
+  $('#scope-public').checked = !lan;
+  $('#scope-lan').checked = lan;
+  const locked = disconnected || !perShare() || !!pendingShare || !!pendingInviteLifetime;
+  $('#scope-public').disabled = $('#scope-lan').disabled = locked;
+  const disabled = scope => activeRoom(selected?.id, scope) ? disconnected || !!pendingShare
+    : !selected || selected.available === false || shareBlocked(scope);
+  $('#share').disabled = disabled(lan);
+  $('#menu-share').hidden = !scopeAllowed(false);
+  $('#menu-share').disabled = disabled(false);
+  $('#menu-share-lan').hidden = !scopeAllowed(true);
+  $('#menu-share-lan').disabled = disabled(true);
+  $('#menu-share-label').textContent = t(activeRoom(selected?.id, false) ? local ? '查看已有邀请' : '查看公网邀请'
+    : local ? '生成本机邀请' : '生成公网邀请');
+  $('#menu-share-lan-label').textContent = t(activeRoom(selected?.id, true) ? '查看内网邀请' : '生成内网邀请');
+  $('#scope-note').textContent = t(!other || local ? '访客仅能访问这一条会话'
+    : active ? '公网和内网访客可看到同一会话' : lan ? '原公网邀请仍然有效' : '原内网邀请仍然有效');
+  $('#share').textContent = t(pendingShare ? publicProgress(lastState) ?? '正在生成邀请…'
+    : active ? '查看已有邀请 ↗' : lan ? '生成内网邀请 ↗' : local ? '生成本机邀请 ↗' : '生成公网邀请 ↗');
+  const picker = $('#invite-address');
+  const firstAddress = pendingInviteLifetime && !pendingInviteLifetime.lanAddress;
+  $('#invite-address-row').hidden = !firstAddress;
+  if (firstAddress) fillAddresses(picker, pendingInviteLifetime.address);
+  $('#invite-lifetime-confirm').disabled = disconnected || ws.readyState !== WebSocket.OPEN || Boolean(pendingShare)
+    || !scopeAllowed(true) || networkWorkBusy(true) || connectionFor(true)?.state === 'connecting' || Boolean(firstAddress && !picker.value);
   renderNetwork();
 };
+for (const lan of [false, true]) {
+  const radio = $(lan ? '#scope-lan' : '#scope-public');
+  radio.onchange = () => {
+    if (!radio.disabled && radio.checked) scopeDraft = { threadId: threadList().selectedId, lan };
+    updateShare();
+  };
+}
 const closeMenu = () => { $('#thread-menu').hidden = true; menuThreadId = ''; };
 function selectThread(id) {
   threadList().selectedId = id;
@@ -563,9 +645,17 @@ function updateSelection() {
 function openMenu(event, id) {
   event.preventDefault(); selectThread(id); menuThreadId = id;
   const menu = $('#thread-menu'); menu.hidden = false;
-  menu.style.left = `${Math.max(8, Math.min(event.clientX || 24, window.innerWidth - 170))}px`;
-  menu.style.top = `${Math.max(8, Math.min(event.clientY || 80, window.innerHeight - 60))}px`;
-  $('#menu-share').focus();
+  menu.style.left = `${Math.max(8, Math.min(event.clientX || 24, window.innerWidth - (menu.offsetWidth || 180) - 8))}px`;
+  menu.style.top = `${Math.max(8, Math.min(event.clientY || 80, window.innerHeight - (menu.offsetHeight || 88) - 8))}px`;
+  const items = [$('#menu-share'), $('#menu-share-lan')].filter(item => !item.hidden && !item.disabled);
+  const preferred = $(selectedLan() ? '#menu-share-lan' : '#menu-share');
+  (items.includes(preferred) ? preferred : items[0])?.focus();
+  menu.onkeydown = event => {
+    if (!items.length || !['ArrowDown', 'ArrowUp'].includes(event.key)) return;
+    event.preventDefault();
+    const index = items.indexOf(document.activeElement);
+    items[(index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus();
+  };
 }
 function renderThreads() {
   const { threads, search, selectedId, error, total, collapsedProjects, searchCollapsedProjects } = threadList();
@@ -667,40 +757,62 @@ function createInvite(request) {
   notice(request.type === 'reshare' ? '正在重新分享，完成后将复制新邀请…' : '正在接入所选会话并生成邀请…');
   send(request);
 }
-function chooseInviteLifetime(request) {
-  if (!intranetMode()) { createInvite(request); return; }
-  pendingInviteLifetime = { request, lanAddress: lastState.network.lanAddress,
-    activeRoomIds: new Set(lastState.rooms.filter(room => room.threadId === request.threadId && room.state !== 'revoked').map(room => room.roomId)),
-    trigger: document.activeElement?.id === 'menu-share' ? $('#share') : document.activeElement };
+function chooseInviteLifetime(request, lan) {
+  if (!lan) { createInvite(request); return; }
+  const candidates = lanCandidates(), lanAddress = lastState.network.lanAddress;
+  if (lanAddress && !candidates.has(lanAddress)) {
+    openLanAddressPicker(); notice('所选内网地址已不可用，请重新选择当前网络地址。', 'error'); return;
+  }
+  if (!candidates.size) { notice('未找到可用的内网 IPv4 地址，请先连接公司内网。', 'error'); return; }
+  pendingInviteLifetime = { request, lanAddress,
+    address: lanAddress ?? (candidates.size === 1 ? candidates.keys().next().value : ''),
+    activeRoomId: activeRoom(request.threadId, true)?.roomId,
+    trigger: document.activeElement?.id?.startsWith('menu-share') ? $('#share') : document.activeElement };
+  $('#invite-lifetime-description').textContent = activeRoom(request.threadId)?.title
+    || threadList().threads.find(thread => thread.id === request.threadId)?.name
+    || lastState.history?.find(entry => entry.threadId === request.threadId)?.title || '';
   for (const value of inviteLifetimeValues) $(`#invite-lifetime-${value}`).checked = value === '1h';
   renderInviteLifetimeHint(); updateShare();
-  $('#invite-lifetime-dialog').showModal(); $('#invite-lifetime-1h').focus();
+  $('#invite-lifetime-dialog').showModal();
+  $(pendingInviteLifetime.address ? '#invite-lifetime-1h' : '#invite-address').focus();
 }
+$('#invite-address').onchange = () => {
+  if (pendingInviteLifetime) pendingInviteLifetime.address = $('#invite-address').value;
+  updateShare();
+};
 for (const value of inviteLifetimeValues) $(`#invite-lifetime-${value}`).onchange = renderInviteLifetimeHint;
 $('#invite-lifetime-cancel').onclick = cancelInviteLifetime;
 $('#invite-lifetime-dialog').oncancel = event => { event.preventDefault(); cancelInviteLifetime(); };
 $('#invite-lifetime-dialog').onclose = () => { if (pendingInviteLifetime && !$('#invite-lifetime-dialog').open) cancelInviteLifetime(); };
 $('#invite-lifetime-confirm').onclick = () => {
-  if (!pendingInviteLifetime || !intranetMode() || disconnected || ws.readyState !== WebSocket.OPEN || pendingShare
-    || networkWorkBusy() || connectionAction || lastState?.connection?.state === 'connecting') return;
+  if (!pendingInviteLifetime || $('#invite-lifetime-confirm').disabled || !scopeAllowed(true)
+    || disconnected || pendingShare || networkWorkBusy(true) || connectionFor(true)?.state === 'connecting') return;
+  const { address } = pendingInviteLifetime;
+  if (!lanCandidates().has(address)) return;
   const inviteLifetime = selectedInviteLifetime();
   if (!inviteLifetimeValues.includes(inviteLifetime)) return;
-  const request = { ...pendingInviteLifetime.request, inviteLifetime };
+  const request = { ...pendingInviteLifetime.request, inviteLifetime, ...(perShare() && { lanAddress: address }) };
   cancelInviteLifetime(); createInvite(request);
 };
-function shareThread(id) {
+function shareThread(id, lan = selectedLan()) {
   closeMenu();
   roomSource = sourceOfThread(id);
-  if (pendingShare || pendingInviteLifetime || networkWorkBusy() || ws.readyState !== WebSocket.OPEN || !threadList().threads.some(t => t.id === id)) return;
+  if (!threadList().threads.some(t => t.id === id) || disconnected || pendingShare || pendingInviteLifetime) return;
+  const active = activeRoom(id, lan);
+  if (active) {
+    selectTab('shared', true); renderRooms(lastState);
+    attentionTargets.get(active.roomId)?.scrollIntoView?.({ block: 'nearest' }); return;
+  }
+  if (shareBlocked(lan)) return;
   selectThread(id);
   if (threadList().threads.find(thread => thread.id === id)?.available === false) {
     notice('请先在 Claude Desktop 或命令行中打开这条会话，再刷新列表后分享。'); return;
   }
-  const ownerName = $('#owner-name').value.trim();
+  const ownerName = activeRoom(id, !lan)?.ownerName || $('#owner-name').value.trim();
   if (!ownerName || [...ownerName].length > 40 || /[\u0000-\u001f\u007f-\u009f]/u.test($('#owner-name').value)) {
     notice('请先设置 1–40 个字符的显示名称。', 'error'); selectTab('settings'); $('#owner-name').focus(); return;
   }
-  chooseInviteLifetime({ type: 'share', threadId: id, ownerName });
+  chooseInviteLifetime({ type: 'share', threadId: id, ownerName, ...scopeFields(lan) }, lan);
 }
 let copySequence = 0, pendingInviteCopy = null;
 const currentInviteInput = url => [...invitationInputs.values()].find(input => input.value === url);
@@ -728,12 +840,12 @@ function inviteInput(id, url) {
 }
 function currentLanInvite(room, state) {
   const network = state.network;
-  if (room.state !== 'online' || state.connection?.state !== 'local' || !network?.intranetOnly
+  if (room.state !== 'online' || connectionFor(true, state)?.state !== 'local' || !(network?.perShare || network?.intranetOnly)
     || !network.interfaces?.some(item => item.address === network.lanAddress)) return false;
   try {
     const url = new URL(room.inviteUrl);
     if (url.protocol !== 'http:' || url.username || url.password || !url.port || url.pathname !== '/' || url.search || !url.hash) return false;
-    return Object.hasOwn(network, 'guestOrigin') ? url.origin === network.guestOrigin : url.hostname === network.lanAddress;
+    return url.hostname === network.lanAddress && (!Object.hasOwn(network, 'guestOrigin') || url.origin === network.guestOrigin);
   } catch { return false; }
 }
 function copyInvite(url) {
@@ -753,27 +865,27 @@ function copyInvite(url) {
   if (!navigator.clipboard) { manualInviteCopy(url); return; }
   navigator.clipboard.writeText(url).then(() => { if (currentInviteInput(url)) notice('邀请链接已复制'); }).catch(() => manualInviteCopy(url));
 }
-function reshare(threadId) {
-  if (pendingShare || pendingInviteLifetime || networkWorkBusy() || disconnected || ws.readyState !== WebSocket.OPEN || connectionAction || lastState?.connection?.state === 'connecting') return;
-  chooseInviteLifetime({ type: 'reshare', threadId });
+function reshare(threadId, lan) {
+  if (shareBlocked(lan)) return;
+  chooseInviteLifetime({ type: 'reshare', threadId, ...scopeFields(lan) }, lan);
 }
-function reshareButton(threadId, cls) {
-  const connecting = !disconnected && lastState?.connection?.state === 'connecting';
+function reshareButton(threadId, cls, lan = savedScope(threadId) ?? defaultLan(), choiceLabel) {
+  const connecting = !disconnected && connectionFor(lan)?.state === 'connecting';
+  const action = connectionAction?.lan === lan && connectionAction.type;
   const resharing = pendingShare?.type === 'reshare';
-  const activeReshare = resharing && pendingShare.threadId === threadId;
-  const label = activeReshare ? '正在重新分享…'
+  const activeReshare = resharing && pendingShare.threadId === threadId && (pendingShare.intranetOnly ?? defaultLan()) === lan;
+  const label = activeReshare ? publicProgress(lastState) ?? '正在重新分享…'
     : resharing ? '请等待当前分享完成'
-    : connectionAction === 'rebuild' ? '入口重建中，稍后可重新分享…'
+    : action === 'rebuild' ? '入口重建中，稍后可重新分享…'
     : connecting ? '入口建立中，稍后可重新分享…'
-    : connectionAction === 'check' ? '正在检查连接，请稍候…' : '重新分享并复制邀请';
-  const restore = button(label, () => reshare(threadId), cls);
-  restore.disabled = disconnected || Boolean(pendingShare) || Boolean(pendingInviteLifetime) || Boolean(connectionAction) || networkWorkBusy() || connecting;
-  restore.setAttribute('aria-busy', String(resharing ? activeReshare : Boolean(connectionAction) || connecting));
+    : action === 'check' ? '正在检查连接，请稍候…' : choiceLabel ?? '重新分享并复制邀请';
+  const restore = button(label, () => reshare(threadId, lan), cls);
+  restore.disabled = shareBlocked(lan);
+  restore.setAttribute('aria-busy', String(resharing ? activeReshare : Boolean(action) || connecting));
   return restore;
 }
 function renderHistory(m) {
-  const activeIds = new Set(m.rooms.filter(room => room.state !== 'revoked').map(room => room.threadId));
-  const entries = (m.history ?? []).filter(entry => !activeIds.has(entry.threadId) && inRoomSource(m, sourceOfThread(entry.threadId)));
+  const entries = (m.history ?? []).filter(entry => !activeRoom(entry.threadId) && inRoomSource(m, sourceOfThread(entry.threadId)));
   if (!entries.length) return;
   const section = el('section', null, 'share-history');
   section.append(el('h2', t('分享历史')), el('p', t('重新分享会生成新邀请；有效的个人恢复凭据可沿用准入，停止共享或移除后失效。'), 'muted'));
@@ -781,8 +893,24 @@ function renderHistory(m) {
     const row = el('div', null, 'history-entry'), info = el('div');
     info.append(el('strong', entry.title), el('p', t('未共享 · 旧邀请已失效'), 'muted'),
       el('p', t('上次分享：{time}', { time: new Date(entry.lastSharedAt).toLocaleString(i18n.language) }), 'muted'));
-    const restore = reshareButton(entry.threadId, 'primary');
-    row.append(info, restore); section.append(row);
+    row.append(info);
+    if (entry.localOnly && !m.network?.localOnly) {
+      info.firstElementChild.append(el('span', t('本机'), 'badge'));
+      row.append(el('p', t('请从会话列表重新选择访问范围。'), 'muted'));
+      section.append(row); continue;
+    }
+    if (typeof entry.intranetOnly === 'boolean') info.firstElementChild.append(scopeBadge(entry.intranetOnly));
+    if (perShare() && entry.intranetOnly === undefined) {
+      // Old history has no reliable scope. Never guess that it was public.
+      const choices = el('div', null, 'history-choices');
+      info.append(el('p', t('请为这条历史会话选择访问范围。'), 'muted'));
+      choices.append(reshareButton(entry.threadId, '', false, m.network.localOnly ? '生成本机邀请' : '生成公网邀请'),
+        reshareButton(entry.threadId, '', true, '生成内网邀请'));
+      row.append(choices);
+    } else if (entry.intranetOnly !== undefined && !scopeAllowed(entry.intranetOnly)) {
+      row.append(el('p', t('当前启动参数管理分享地址，无法在此切换'), 'muted'));
+    } else row.append(reshareButton(entry.threadId, 'primary', entry.intranetOnly ?? defaultLan()));
+    section.append(row);
   }
   $('#rooms').append(section);
 }
@@ -790,17 +918,18 @@ const recoveryLabels = {
   pending: '等待处理', processing: '正在恢复邀请…', failed: '恢复未完成', approved: '已同意恢复',
   rejected: '已拒绝恢复', expired: '申请已到期', unavailable: '申请已失效',
 };
+const recoveryKey = request => `${request.intranetOnly === true}:${request.requestId}`;
 function recoveryActionBlocked(type, request) {
-  return disconnected || ws.readyState !== WebSocket.OPEN || recoveryDecisions.has(request.requestId)
+  const lan = request.intranetOnly ?? defaultLan();
+  return disconnected || ws.readyState !== WebSocket.OPEN || recoveryDecisions.has(recoveryKey(request))
     || !['pending', 'failed'].includes(request.status) || request.expiresAt <= Date.now()
-    || (type === 'approve-recovery' && (networkWorkBusy() || Boolean(connectionAction) || Boolean(pendingShare)
-      || Boolean(pendingInviteLifetime) || lastState?.connection?.state === 'connecting'));
+    || (type === 'approve-recovery' && shareBlocked(lan));
 }
-function decideRecovery(type, requestId) {
-  const request = (lastState?.recoveryRequests ?? []).find(item => item.requestId === requestId);
+function decideRecovery(type, item) {
+  const request = lastState?.recoveryRequests?.find(r => recoveryKey(r) === recoveryKey(item) && r.roomId === item.roomId);
   if (!request || recoveryActionBlocked(type, request)) return;
-  recoveryDecisions.set(requestId, type);
-  send({ type, requestId });
+  recoveryDecisions.set(recoveryKey(request), type);
+  send({ type, requestId: request.requestId, ...scopeFields(request.intranetOnly ?? defaultLan()) });
   renderRooms(lastState);
 }
 function renderRecoveryRequests(m) {
@@ -818,6 +947,7 @@ function renderRecoveryRequests(m) {
     const status = el('span', t(recoveryLabels[request.status] ?? '申请已失效'), 'badge');
     status.dataset.state = request.status;
     heading.append(el('strong', request.name), status);
+    if (request.intranetOnly !== undefined) heading.append(scopeBadge(request.intranetOnly));
     card.append(heading, el('p', t('申请者填写的昵称，身份未经核验。'), 'muted'),
       el('p', request.title, 'recovery-thread'),
       el('p', t('申请时间：{time}', { time: new Date(request.createdAt).toLocaleString(i18n.language) }), 'muted'),
@@ -826,12 +956,12 @@ function renderRecoveryRequests(m) {
     if (request.status === 'approved') card.append(el('p', t('已向本次申请者提供有效邀请并允许加入。'), 'muted'));
     if (['pending', 'failed'].includes(request.status)) {
       const row = el('div', null, 'row');
-      const approve = button(request.status === 'failed' ? '重试并同意' : '同意并允许加入', () => decideRecovery('approve-recovery', request.requestId), 'primary');
-      const reject = button('拒绝', () => decideRecovery('reject-recovery', request.requestId));
+      const approve = button(request.status === 'failed' ? '重试并同意' : '同意并允许加入', () => decideRecovery('approve-recovery', request), 'primary');
+      const reject = button('拒绝', () => decideRecovery('reject-recovery', request));
       approve.disabled = recoveryActionBlocked('approve-recovery', request);
       reject.disabled = recoveryActionBlocked('reject-recovery', request);
-      approve.setAttribute('aria-busy', String(recoveryDecisions.get(request.requestId) === 'approve-recovery'));
-      reject.setAttribute('aria-busy', String(recoveryDecisions.get(request.requestId) === 'reject-recovery'));
+      approve.setAttribute('aria-busy', String(recoveryDecisions.get(recoveryKey(request)) === 'approve-recovery'));
+      reject.setAttribute('aria-busy', String(recoveryDecisions.get(recoveryKey(request)) === 'reject-recovery'));
       row.append(approve, reject); card.append(row);
     }
     section.append(card);
@@ -841,35 +971,47 @@ function renderRecoveryRequests(m) {
 }
 const connectionLabels = {
   recovering: '公网连接波动，正在检查；暂不更换链接',
-  unavailable: '当前网络无法访问公网入口。请先检查连接；重建会使旧邀请失效。',
-  stopped: '隧道已退出，旧邀请已停止。请重建入口后重新分享。',
+  unavailable: '公网入口不可用，请先检查连接。重建后，所有旧公网邀请都会失效。',
+  stopped: '隧道已退出，公网邀请已失效。请重建公网入口后重新分享。',
 };
 const intranetConnectionLabels = {
   recovering: '内网连接波动，正在检查；暂不更换链接',
   unavailable: '当前内网入口不可用，请检查所选网络地址和网络连接。',
   stopped: '内网入口已停止，请检查网络后更新入口并重新分享。',
 };
+const networkControls = [
+  { lan: false, name: 'public', check: '#check-connection', rebuild: '#rebuild-relay', labels: connectionLabels },
+  { lan: true, name: 'lan', check: '#check-lan', rebuild: '#rebuild-lan', labels: intranetConnectionLabels },
+];
 function renderConnection(m) {
-  const state = m.connection?.state;
-  const rebuilding = connectionAction === 'rebuild';
-  const labels = intranetMode() ? intranetConnectionLabels : connectionLabels;
-  if (!labels[state]) rebuildArmed = false;
-  $('#public-connection').hidden = !labels[state] && !rebuilding;
-  $('#public-connection').dataset.state = state || '';
-  $('#public-status').textContent = t(rebuilding
-    ? intranetMode() ? '内网入口更新中，稍后可重新分享…' : '入口重建中，稍后可重新分享…' : labels[state] || '');
-  $('#check-connection').disabled = disconnected || networkWorkBusy() || Boolean(connectionAction) || state === 'connecting';
-  const checkLabel = connectionAction === 'check' ? '正在检查…' : '检查连接';
-  $('#check-connection').setAttribute('data-i18n', checkLabel);
-  $('#check-connection').textContent = t(checkLabel);
-  $('#check-connection').setAttribute('aria-busy', String(connectionAction === 'check'));
-  $('#rebuild-relay').disabled = disconnected || networkWorkBusy() || Boolean(connectionAction) || Boolean(pendingShare) || state === 'connecting';
-  const rebuildLabel = intranetMode()
-    ? rebuilding ? '正在更新…' : rebuildArmed ? '确认更新（旧邀请将失效）' : '更新内网入口…'
-    : rebuilding ? '正在重建…' : rebuildArmed ? '确认重建（旧邀请将失效）' : '重建入口…';
-  $('#rebuild-relay').setAttribute('data-i18n', rebuildLabel);
-  $('#rebuild-relay').textContent = t(rebuildLabel);
-  $('#rebuild-relay').setAttribute('aria-busy', String(rebuilding));
+  for (const { lan, name, check, rebuild, labels } of networkControls) {
+    const state = connectionFor(lan, m)?.state ?? 'not-started';
+    const action = connectionAction?.lan === lan && connectionAction.type;
+    const rebuilding = action === 'rebuild';
+    const allowed = scopeAllowed(lan) && (lan || !m.network?.localOnly);
+    const banner = $('#' + name + '-connection');
+    banner.hidden = !allowed || (!labels[state] && !rebuilding);
+    banner.dataset.state = state;
+    $('#' + name + '-status').textContent = t(rebuilding
+      ? lan ? '内网入口更新中，稍后可重新分享…' : '入口重建中，稍后可重新分享…' : labels[state] || '');
+    $('#' + name + '-settings').hidden = !allowed;
+    $('#' + name + '-health').textContent = t(labels[state] ?? (state === 'connecting' ? '正在连接'
+      : state === 'not-started' ? lan ? '首次生成内网邀请时启动' : '首次生成公网邀请时启动' : '连接正常'));
+    const blocked = !allowed || disconnected || networkWorkBusy(lan) || Boolean(connectionAction) || state === 'connecting'
+      || Boolean(pendingShare && (pendingShare.intranetOnly ?? defaultLan()) === lan) || (lan && !!pendingInviteLifetime);
+    for (const [test, replace] of [[$(check), $(rebuild)], [$('#settings-check-' + name), $('#settings-rebuild-' + name)]]) {
+      if (rebuildArmed === replace && (blocked || (replace === $(rebuild) && banner.hidden))) rebuildArmed = null;
+      const armed = rebuildArmed === replace;
+      test.disabled = replace.disabled = blocked;
+      replace.hidden = state === 'not-started' && !rebuilding;
+      test.textContent = t(action === 'check' ? '正在检查…' : '检查连接');
+      test.setAttribute('aria-busy', String(action === 'check'));
+      replace.textContent = t(lan
+        ? rebuilding ? '正在更新…' : armed ? '确认更新（旧内网邀请将失效）' : '更新内网入口…'
+        : rebuilding ? '正在重建…' : armed ? '确认重建（旧公网邀请将失效）' : '重建入口…');
+      replace.setAttribute('aria-busy', String(rebuilding));
+    }
+  }
 }
 const canReconnectDesktop = m => m?.desktop?.transport === 'desktop-app-tools' || m?.desktop?.canReconnect === true;
 function refreshDesktopCatalog() {
@@ -953,7 +1095,7 @@ function renderUsageTips() {
   if (!lastState) return;
   availableTips = [approvalTip];
   if (lastState.desktop?.capabilities?.uploads === true) availableTips.push(uploadsTip);
-  if (lastState.network?.configurable === true) availableTips.push(networkTip);
+  if (lastState.network?.configurable && lastState.network.perShare !== false && !lastState.network.localOnly) availableTips.push(networkTip);
   if (nativeBackground && backgroundState?.supported === true && backgroundState.foregroundOnly !== true) availableTips.push(backgroundTip);
   if (nativeNotifications) availableTips.push(notificationTip);
   availableTips.push(shareLimitTip);
@@ -982,21 +1124,29 @@ usageTips.addEventListener('focusout', event => {
 document.addEventListener('visibilitychange', syncTipRotation);
 reducedTipMotion?.addEventListener('change', syncTipRotation);
 
-$('#check-connection').onclick = () => {
-  if (disconnected || networkWorkBusy() || connectionAction || lastState?.connection?.state === 'connecting') return;
-  connectionAction = 'check'; if (lastState) renderRooms(lastState);
-  notice(intranetMode() ? '正在检查内网连接…' : '正在检查公网连接…'); send({ type: 'check-connection' });
-};
-$('#rebuild-relay').onclick = () => {
-  if (disconnected || networkWorkBusy() || connectionAction || pendingShare || lastState?.connection?.state === 'connecting') return;
-  if (intranetMode() && lastState.network.configurable
-    && !lastState.network.interfaces?.some(item => item.address === lastState.network.lanAddress)) {
-    rebuildArmed = false; renderConnection(lastState); openLanAddressPicker(); return;
+function connectionOperation(lan, type, trigger) {
+  if (trigger.disabled || trigger.hidden || !scopeAllowed(lan) || networkWorkBusy(lan) || connectionAction || disconnected) return;
+  if (lan && lastState.network.configurable && (type === 'rebuild' || lanCandidates().size)
+    && !lanCandidates().has(lastState.network.lanAddress)) {
+    rebuildArmed = null; renderConnection(lastState); openLanAddressPicker(); return;
   }
-  if (!rebuildArmed) { rebuildArmed = true; renderConnection(lastState ?? {}); return; }
-  rebuildArmed = false; connectionAction = 'rebuild'; if (lastState) renderRooms(lastState);
-  notice(intranetMode() ? '内网入口更新中，稍后可重新分享…' : '入口重建中，稍后可重新分享…'); send({ type: 'rebuild-relay' });
-};
+  if (type === 'rebuild' && rebuildArmed !== trigger) {
+    rebuildArmed = trigger; renderConnection(lastState); return;
+  }
+  rebuildArmed = null; connectionAction = { type, lan }; renderRooms(lastState);
+  notice(type === 'check' ? lan ? '正在检查内网连接…' : '正在检查公网连接…'
+    : lan ? '内网入口更新中，稍后可重新分享…' : '入口重建中，稍后可重新分享…');
+  send({ type: type === 'check' ? 'check-connection' : 'rebuild-relay', ...scopeFields(lan) });
+}
+for (const { lan, name, check, rebuild } of networkControls) {
+  for (const control of [$(check), $('#settings-check-' + name)]) control.onclick = () => connectionOperation(lan, 'check', control);
+  for (const control of [$(rebuild), $('#settings-rebuild-' + name)]) {
+    control.onclick = () => connectionOperation(lan, 'rebuild', control);
+    control.onblur = () => {
+      if (control === rebuildArmed) { rebuildArmed = null; renderConnection(lastState); }
+    };
+  }
+}
 window.co2ManagerOpened = () => requestThreads({ verifyInstallation: true });
 ws.onopen = () => {
   if (!token) { notice('缺少本机管理凭据，请重新打开助手生成的管理链接。', 'error'); ws.close(); return; }
@@ -1008,7 +1158,7 @@ const disableDisconnectedControls = () => {
   });
 };
 ws.onclose = () => {
-  disconnected = true; pendingShare = null; pendingMessageApproval = null;
+  disconnected = true; pendingShare = null; pendingMessageApproval = null; pendingAdmission = null;
   for (const list of threadLists.values()) { clearTimeout(list.searchTimer); list.searchTimer = null; list.request = null; }
   pendingThreadRequests.clear();
   closeMenu(); cancelInviteLifetime(); notice('本地助手已断开，请从菜单栏重新连接。', 'error');
@@ -1056,7 +1206,8 @@ $('#thread-search').oninput = () => {
   updateThreadPaging();
 };
 $('#share').onclick = () => shareThread(threadList().selectedId);
-$('#menu-share').onclick = () => shareThread(menuThreadId);
+$('#menu-share').onclick = () => shareThread(menuThreadId, false);
+$('#menu-share-lan').onclick = () => shareThread(menuThreadId, true);
 document.addEventListener('pointerdown', event => { if (!$('#thread-menu').contains(event.target)) closeMenu(); });
 document.addEventListener('keydown', event => { if (event.key === 'Escape') closeMenu(); });
 window.addEventListener('resize', closeMenu);
@@ -1070,17 +1221,25 @@ function group(title, items, render, emptyText) {
 }
 // Agent clients connect through the Co² MCP package instead of the guest page.
 const agentTag = () => { const tag = el('span', 'Agent', 'badge'); tag.dataset.state = 'agent'; return tag; };
-function guestCard(room, guest) {
+function guestCard(room, guest, dual) {
   const card = el('div', null, 'card guest'), heading = el('div', null, 'card-heading');
   attentionTargets.set(`${room.roomId}:guest:${guest.id}`, card);
-  const avatar = el('span', [...guest.name][0], 'avatar'); avatar.setAttribute('aria-hidden', 'true');
-  heading.append(avatar, el('strong', guest.name), ...(guest.agent ? [agentTag()] : []), badge(guest.status));
+  const { hostname, address, platform, browser } = guest.device ?? {};
+  const name = guest.automatic && hostname ? hostname : guest.name;
+  const details = [!guest.automatic && hostname, ...(!guest.automatic || hostname ? [platform, browser] : []), address]
+    .filter(Boolean).join(' · ');
+  const avatar = el('span', [...name][0], 'avatar'); avatar.setAttribute('aria-hidden', 'true');
+  const status = badge(guest.status);
+  if (guest.automatic) status.textContent = t('免审批加入');
+  if (dual) heading.append(scopeBadge(room.intranetOnly));
+  heading.append(el('strong', name), ...(guest.agent ? [agentTag()] : []), status);
+  if (details) heading.append(el('span', details, 'muted'));
   const row = el('div', null, 'row');
   if (guest.status === 'pending') row.append(
     button('允许加入', () => send({ type: 'admit', roomId: room.roomId, guestId: guest.id }), 'primary'),
     button('拒绝', () => send({ type: 'deny', roomId: room.roomId, guestId: guest.id })));
   else row.append(button('移除访客', () => send({ type: 'remove-guest', roomId: room.roomId, guestId: guest.id }), 'danger'));
-  card.append(heading, row); return card;
+  card.append(avatar, heading, row); return card;
 }
 // Older WebKit supports the standard ellipsis but needs a separate four-dot marker.
 const proposalPreviewObserver = window.CSS?.supports('text-overflow', '"...."') || !window.ResizeObserver
@@ -1089,10 +1248,11 @@ const proposalPreviewObserver = window.CSS?.supports('text-overflow', '"...."') 
       target.dataset.overflow = String(target.firstElementChild.scrollWidth > target.clientWidth);
     }
   });
-function proposalCard(room, proposal, expandedProposals) {
+function proposalCard(room, proposal, expandedProposals, dual) {
   const card = el('div', null, 'card proposal'), heading = el('div', null, 'card-heading');
   for (const kind of ['proposal', 'unknown']) attentionTargets.set(`${room.roomId}:${kind}:${proposal.id}`, card);
   card.dataset.state = proposal.status;
+  if (dual) heading.append(scopeBadge(room.intranetOnly));
   heading.append(el('strong', t('{name} 的建议', { name: proposal.name })), ...(proposal.agent ? [agentTag()] : []), badge(proposal.status)); card.append(heading);
   const previewText = proposal.preview || proposal.text;
   if (previewText) {
@@ -1136,26 +1296,35 @@ ws.onmessage = event => {
       return;
     }
     if (['approve-recovery', 'reject-recovery'].includes(m.operation)) {
-      for (const [requestId, operation] of recoveryDecisions) if (operation === m.operation) recoveryDecisions.delete(requestId);
+      if (m.requestId !== undefined) recoveryDecisions.delete(recoveryKey(m));
+      else for (const [requestId, operation] of recoveryDecisions) if (operation === m.operation) recoveryDecisions.delete(requestId);
     }
     if (['share', 'reshare'].includes(m.operation)) { pendingShare = null; updateShare(); }
-    if (['check-connection', 'rebuild-relay'].includes(m.operation)) connectionAction = '';
+    if (['check-connection', 'rebuild-relay'].includes(m.operation)) connectionAction = null;
     if (m.operation === 'reconnect-desktop') desktopReconnectBusy = false;
     if (m.operation === 'set-message-approval') pendingMessageApproval = null;
-    if (m.operation === 'set-network-mode') { networkSaving = false; networkStatus = '访问范围未能保存，请重试。'; }
+    if (m.operation === pendingAdmission?.operation) pendingAdmission = null;
+    if (m.operation === 'set-network-mode') { networkSaving = false; networkStatus = '内网地址未能保存，请重试。'; }
     if (lastState) renderRooms(lastState);
     if (m.operation === 'set-share-limit') { shareLimitSaving = false; shareLimitStatus = '共享上限未能保存，请重试。'; }
     if (m.code === 'SHARE_LIMIT_REACHED') shareLimitAlert = { limit: m.values.limit };
     renderShareLimit(); notice(message, 'error', m.values ?? {}); return;
   }
   if (m.type === 'recovery-result') {
-    recoveryDecisions.delete(m.requestId);
+    recoveryDecisions.delete(recoveryKey(m));
     if (lastState) renderRooms(lastState);
     notice('邀请恢复申请已处理'); return;
   }
   if (m.type === 'settings-result') {
     shareLimitDirty = false; shareLimitSaving = false; shareLimitAlert = null; shareLimitStatus = '共享上限已保存';
     renderShareLimit(m.settings); notice('共享上限已保存'); return;
+  }
+  if (m.type === 'visitor-admission-result' || m.type === 'agent-admission-result') {
+    const agent = m.type === 'agent-admission-result';
+    const { setting } = agent ? admissionSwitches.agent : admissionSwitches.visitor;
+    pendingAdmission = null;
+    if (lastState) lastState.settings = { ...lastState.settings, [setting]: m.enabled };
+    renderAdmission(); notice(agent ? 'Agent 加入设置已保存' : '访客加入设置已保存'); return;
   }
   if (m.type === 'message-approval-result') {
     pendingMessageApproval = null;
@@ -1164,17 +1333,19 @@ ws.onmessage = event => {
     notice('消息审批设置已保存'); return;
   }
   if (m.type === 'network-result') {
-    networkDirty = false; networkSaving = false; networkDraft = null; networkStatus = '访问范围已保存';
+    networkDirty = false; networkSaving = false; networkDraft = null; networkStatus = '内网地址已保存';
     if (lastState) { lastState = { ...lastState, network: m.network }; renderRooms(lastState); }
     if (m.moved) { selectTab('shared', true); notice('内网地址已更新，请复制新邀请。访客打开后，页面会自动连接。'); }
-    else notice('访问范围已保存');
+    else notice('内网地址已保存');
     return;
   }
   if (m.type === 'connection-result') {
-    connectionAction = ''; if (lastState) renderRooms(lastState);
-    if (m.rebuilt) notice(intranetMode() ? '内网入口已更新，请重新分享并发送新邀请' : '入口已重建，请从分享历史重新分享并发送新邀请');
-    else if (['online', 'local'].includes(lastState?.connection?.state)) notice(intranetMode() ? '本机内网入口可用。请用同网设备打开邀请，确认访客可以访问。' : '检查完成，公网入口连接正常');
-    else notice(intranetMode() ? '检查完成，内网入口仍不可用，请检查网络或更新入口。' : '检查完成，公网入口仍不可用，请检查网络或重建入口。', 'error');
+    const lan = m.intranetOnly ?? connectionAction?.lan ?? defaultLan(), current = connectionFor(lan);
+    connectionAction = null; if (lastState) renderRooms(lastState);
+    if (m.rebuilt) notice(lan ? '内网入口已更新，请重新分享并发送新邀请' : '公网入口已重建，请重新分享并发送新公网邀请');
+    else if (['online', 'local'].includes(current?.state)) notice(lan ? '本机内网入口可用。请用同网设备打开邀请，确认访客可以访问。' : '检查完成，公网入口连接正常');
+    else if (!lan && current?.reason && current.message) notice(current.message, 'error');
+    else notice(lan ? '检查完成，内网入口仍不可用，请检查网络或更新入口。' : '检查完成，公网入口仍不可用，请检查网络或重建入口。', 'error');
     return;
   }
   if (m.type === 'desktop-result') {
@@ -1189,6 +1360,7 @@ ws.onmessage = event => {
   }
   if (m.type === 'share-result') {
     shareLimitAlert = null; renderShareLimit();
+    if (scopeDraft?.threadId === m.threadId) scopeDraft = null;
     pendingShare = null; updateShare(); if (lastState) renderRooms(lastState);
     selectTab('shared', true); $('#rooms').scrollTop = 0;
     const input = invitationInputs.get(m.roomId);
@@ -1238,12 +1410,20 @@ ws.onmessage = event => {
   }
   if (previousPluginStatus !== currentPluginStatus()) updateThreadHint();
   const desktopRecovered = lastState?.desktop?.connected === false && m.desktop?.connected === true;
+  const previousProgress = publicProgress(lastState), progress = publicProgress(m);
   if (m.desktop?.connected === false) desktopRefreshRequested = false;
   if (!nativeUpdates && m.appInfo) { appInfo = m.appInfo; renderAbout(); }
   renderRooms(m);
   if (desktopRecovered) {
     notice(m.desktop.state ? 'Codex 已连接；已停止的共享需重新分享，已发送的消息不会重发。' : 'Codex 已连接');
     refreshDesktopCatalog();
+  }
+  if ((pendingShare || connectionAction) && previousProgress !== progress) {
+    const current = connectionFor(false, m);
+    if (progress && current?.stage === 'health') {
+      notice('正在检查公网入口，最多等待 {seconds} 秒…', 'ready', { seconds: Math.ceil(current.timeoutMs / 1000) });
+    } else if (progress) notice(progress);
+    else if (pendingShare && current?.state === 'online') notice('正在生成邀请…');
   }
 };
 function desktopUploadPolicy(room, showRoomTitle) {
@@ -1253,14 +1433,16 @@ function desktopUploadPolicy(room, showRoomTitle) {
     : t('此会话的执行环境或连接不支持访客附件。'), 'muted');
   hint.id = 'desktop-upload-hint-' + room.roomId;
   const label = el('strong', t('允许访客发送截图/附件'));
-  if (showRoomTitle) label.append(el('span', ` · ${room.title}`, 'upload-policy-title'));
+  const title = activeRoom(room.threadId, !room.intranetOnly)
+    ? room.title + ' · ' + scopeBadge(room.intranetOnly).textContent : room.title;
+  if (showRoomTitle) label.append(el('span', ` · ${title}`, 'upload-policy-title'));
   description.append(label, hint);
   const enabled = configurable && room.desktopUploads === true;
   const toggle = button(configurable ? (enabled ? '已开启' : '已关闭') : '不可用', () => {
     if (!toggle.disabled) send({ type: 'set-desktop-uploads', roomId: room.roomId, enabled: !enabled });
   }, 'policy-toggle');
   toggle.setAttribute('aria-pressed', String(enabled));
-  toggle.setAttribute('aria-label', t('{title}：允许访客发送截图/附件', { title: room.title }));
+  toggle.setAttribute('aria-label', t('{title}：允许访客发送截图/附件', { title }));
   toggle.setAttribute('aria-describedby', hint.id);
   toggle.disabled = !configurable || disconnected || room.state !== 'online';
   row.append(description, toggle);
@@ -1278,7 +1460,7 @@ function renderRoomSources(m, active) {
   $('#room-sources').replaceChildren(...ids.map(id => {
     const rooms = active.filter(room => sourceOfRoom(room) === id);
     const tab = sourceTab(id, id === roomSource, selectRoomSource, move);
-    tab.append(el('span', sourceName(id)), el('span', rooms.length, 'count'));
+    tab.append(el('span', sourceName(id)), el('span', threadCount(rooms), 'count'));
     // A waiting decision in the other tab stays visible from this one.
     if (rooms.some(room => room.guests.some(guest => guest.status === 'pending') || room.proposals.some(p => p.status === 'pending'))) {
       const dot = el('span', null, 'source-pending'); dot.setAttribute('aria-label', t('有待处理事项')); dot.setAttribute('title', t('有待处理事项')); tab.append(dot);
@@ -1292,21 +1474,93 @@ function selectRoomSource(source, focus = false) {
   roomSource = source;
   if (lastState) renderRooms(lastState);
 }
+function additionalInvite(room) {
+  const lan = !room.intranetOnly;
+  const previous = lastState.history?.some(entry => entry.threadId === room.threadId && entry.intranetOnly === lan && !entry.localOnly);
+  const row = el('div', null, 'additional-invite');
+  const add = button(lan ? '添加内网邀请' : '添加公网邀请', () => {
+    if (shareBlocked(lan) || activeRoom(room.threadId, lan) || activeRoom(room.threadId, !lan)?.roomId !== room.roomId) return;
+    if (previous) return reshare(room.threadId, lan);
+    chooseInviteLifetime({ type: 'share', threadId: room.threadId, intranetOnly: lan, ownerName: room.ownerName }, lan);
+  }, 'text-button');
+  add.disabled = shareBlocked(lan);
+  row.append(add, el('span', t('两种邀请的访客可看到同一会话，原链接保持有效。'), 'muted'));
+  return row;
+}
+function appendAdmissionWarning(parent, settings) {
+  if (!settings?.autoAdmitVisitors && !settings?.autoAdmitAgents) return;
+  const warning = settings.autoAdmitAgents
+    ? (settings.autoAdmitVisitors ? t('访客和 Agent 均可免审批加入。仅将邀请发给信任的人。') : t('Agent 可免审批加入。仅将邀请发给信任的人。'))
+    : t('访客可免审批加入。仅将邀请发给信任的人。');
+  parent.append(el('p', warning, 'muted'));
+}
+function roomInvitation(room, m, dual) {
+  const invite = el('div', null, 'invite'), row = el('div', null, 'invite-row');
+  const lanReady = room.intranetOnly !== true || currentLanInvite(room, m);
+  if (dual) {
+    row.append(scopeBadge(room.intranetOnly));
+    if (!lanReady || room.state !== 'online') row.append(badge(lanReady ? room.state : 'offline'));
+    attentionTargets.set(room.roomId, invite);
+  }
+  if (lanReady) {
+    const copy = !dual ? '复制邀请' : room.intranetOnly ? '复制内网邀请' : m.network?.localOnly ? '复制本机邀请' : '复制公网邀请';
+    const input = inviteInput(room.roomId, room.inviteUrl);
+    if (dual) input.setAttribute('aria-label', t(copy));
+    row.append(input, button(copy, () => copyInvite(room.inviteUrl)));
+  } else {
+    invite.append(el('p', t('共享已暂停，正在等待内网地址和 Desktop 可用。'), 'muted'));
+    row.append(button('选择内网地址', openLanAddressPicker));
+  }
+  const stop = !dual ? '停止共享' : room.intranetOnly ? '停止内网共享' : m.network?.localOnly ? '停止本机共享' : '停止公网共享';
+  row.append(button(stop, () => send({ type: 'revoke', roomId: room.roomId }), 'danger'));
+  if (room.state === 'offline') {
+    if (lanReady) invite.append(el('p', t('连接中断，正在恢复原邀请；也可重新分享，新邀请需重新发送。'), 'muted'));
+    if (room.threadId && (m.history ?? []).some(entry => entry.threadId === room.threadId
+      && (entry.intranetOnly === undefined || entry.intranetOnly === Boolean(room.intranetOnly)))) {
+      row.append(reshareButton(room.threadId, '', room.intranetOnly === true));
+    }
+  }
+  invite.append(row);
+  if (!dual && lanReady) appendAdmissionWarning(invite, m.settings);
+  if (room.intranetOnly === true && lanReady && m.network.guestOrigin) {
+    invite.append(el('p', m.network.hostnameAvailable
+      ? t('邀请先通过 IP 打开。访客浏览器能连接主机名时会自动切换，否则继续使用 IP。')
+      : t('当前使用 IP 邀请。地址变更后，访客可能需要导入原身份或重新申请。'), 'muted'));
+  }
+  if (room.intranetOnly === true) {
+    invite.append(el('p', room.inviteExpiresAt === null
+      ? t('不设固定到期时间 · 包含本会话中已展示的文本记录')
+      : t('有效至 {time} · 到期后自动结束共享', { time: new Date(room.inviteExpiresAt).toLocaleString(i18n.language) }), 'muted'));
+    if (m.network?.restartRecoverySupported === false) invite.append(el('p', t(restartInviteHint), 'muted'));
+    else if (room.inviteExpiresAt === null) invite.append(el('p', t('不设固定到期时间；停止共享会撤销邀请。重启恢复取决于后台运行设置及原地址是否可用。'), 'muted'));
+  } else {
+    invite.append(el('p', t('有效至 {time} · 包含本会话中已展示的文本记录', { time: new Date(room.expiresAt).toLocaleTimeString(i18n.language) }), 'muted'));
+    if (room.renewalSupported === true) invite.append(el('p', t('连接正常时自动续期'), 'muted'));
+    else if (room.renewalSupported === false) invite.append(el('p', t('当前中继不支持自动续期'), 'muted'));
+  }
+  if (perShare() && !m.network.localOnly && !dual && room.threadId && room.state === 'online' && !activeRoom(room.threadId, !room.intranetOnly)) {
+    invite.append(additionalInvite(room));
+  }
+  return invite;
+}
 function renderRooms(m) {
   lastState = m;
   updateThreadHint();
   for (const requestId of recoveryDecisions.keys()) {
-    const request = (m.recoveryRequests ?? []).find(item => item.requestId === requestId);
+    const request = (m.recoveryRequests ?? []).find(item => recoveryKey(item) === requestId);
     if (!request || !['pending', 'failed'].includes(request.status)) recoveryDecisions.delete(requestId);
   }
-  if (pendingInviteLifetime && (!intranetMode() || pendingInviteLifetime.lanAddress !== m.network.lanAddress)) {
+  if (pendingInviteLifetime && (!scopeAllowed(true) || pendingInviteLifetime.lanAddress !== m.network.lanAddress
+    || (pendingInviteLifetime.lanAddress && !lanCandidates().has(pendingInviteLifetime.lanAddress)))) {
     cancelInviteLifetime(); notice('访问范围已变更，请重新生成邀请。');
   }
-  if (pendingInviteLifetime && m.rooms.some(room => room.threadId === pendingInviteLifetime.request.threadId && room.state !== 'revoked' && !pendingInviteLifetime.activeRoomIds.has(room.roomId))) {
+  const currentLan = pendingInviteLifetime && activeRoom(pendingInviteLifetime.request.threadId, true);
+  if (currentLan && currentLan.roomId !== pendingInviteLifetime.activeRoomId) {
     cancelInviteLifetime(); notice('此会话已在共享，请在「共享会话」中查看邀请。');
   }
   updateShare();
   renderShareLimit(m.settings);
+  renderAdmission();
   renderMessageApproval(m.settings?.messageApproval);
   attentionTargets.clear(); renderAttention(m);
   renderConnection(m);
@@ -1318,8 +1572,8 @@ function renderRooms(m) {
   invitationInputs.clear();
   const active = m.rooms.filter(room => room.state !== 'revoked');
   renderRoomSources(m, active);
-  $('#room-count').textContent = active.filter(room => inRoomSource(m, sourceOfRoom(room))).length;
-  $('#active-count').textContent = active.length;
+  $('#room-count').textContent = threadCount(active.filter(room => inRoomSource(m, sourceOfRoom(room))));
+  $('#active-count').textContent = threadCount(active);
   $('#guest-count').textContent = active.reduce((n, room) => n + room.guests.filter(guest => guest.status === 'admitted').length, 0);
   const pending = active.reduce((n, room) => n + room.guests.filter(guest => guest.status === 'pending').length + room.proposals.filter(p => p.status === 'pending').length, 0)
     + (m.recoveryRequests ?? []).filter(request => ['pending', 'failed'].includes(request.status)).length;
@@ -1330,13 +1584,22 @@ function renderRooms(m) {
   const waiting = m.waitingLanRooms ?? [];
   for (const room of waiting) {
     const card = el('section', null, 'room');
-    card.append(el('h2', room.title), el('p', t('共享已暂停，正在等待内网地址和 Desktop 可用。'), 'muted'),
+    attentionTargets.set(room.roomId, card);
+    const title = el('h2', room.title); title.append(scopeBadge(true));
+    card.append(title, el('p', t('共享已暂停，正在等待内网地址和 Desktop 可用。'), 'muted'),
       button('选择内网地址', openLanAddressPicker),
       button('停止共享', () => send({ type: 'stop-waiting-lan-room', roomId: room.roomId }), 'danger'));
     $('#rooms').append(card);
   }
   const visible = m.rooms.filter(room => !waiting.some(saved => saved.roomId === room.roomId)
     && (room.state !== 'revoked' || (m.attention ?? []).some(item => item.roomId === room.roomId)) && inRoomSource(m, sourceOfRoom(room)));
+  const grouped = new Map();
+  for (const room of visible) {
+    // An ended entrance can still have its own alert and dismissal action.
+    const key = room.state === 'revoked' || !room.threadId ? room : room.threadId;
+    if (!grouped.has(key)) grouped.set(key, []);
+    grouped.get(key).push(room);
+  }
   const attachmentRooms = visible.filter(room => room.state !== 'revoked' && (room.canConfigureDesktopUploads === false
     || room.canConfigureDesktopUploads === true && typeof room.desktopUploads === 'boolean'));
   $('#room-policies').replaceChildren(...attachmentRooms.map(room => desktopUploadPolicy(room, attachmentRooms.length > 1)));
@@ -1350,12 +1613,14 @@ function renderRooms(m) {
     if (m.authorHistoryFailed) $('#rooms').append(el('p', t('消息作者信息未能保存，重新分享后部分署名可能无法恢复。'), 'muted'));
     return;
   }
-  for (const room of visible) {
+  for (const entrances of grouped.values()) {
+    const [room] = entrances, dual = entrances.length > 1;
     const section = el('section', null, 'room'), heading = el('div', null, 'room-heading'), title = el('div'), identity = el('div', null, 'room-identity');
     attentionTargets.set(room.roomId, section);
     section.dataset.state = room.state;
     const mark = el('span', '↗', 'session-icon'); mark.setAttribute('aria-hidden', 'true');
     const roomHeading = el('h2', room.title);
+    if (!dual) roomHeading.append(scopeBadge(room.intranetOnly === true));
     if (room.state === 'revoked') roomHeading.append(badge(room.state));
     if (sourceOfRoom(room) !== 'codex') { const tag = el('span', sourceName(sourceOfRoom(room)), 'badge'); tag.dataset.state = 'host-source'; roomHeading.append(tag); }
     title.append(roomHeading, el('p', t('分享者：{name}', { name: room.ownerName || t('分享者') }), 'muted'));
@@ -1363,60 +1628,28 @@ function renderRooms(m) {
     const lanReady = room.intranetOnly !== true || currentLanInvite(room, m);
     if (room.state === 'revoked') {
       heading.append(button('我知道了', () => send({ type: 'dismiss-room', roomId: room.roomId })));
-    } else heading.append(badge(lanReady ? room.state : 'offline'));
+    } else if (!dual) heading.append(badge(lanReady ? room.state : 'offline'));
+    else if (entrances.every(entry => entry.state === 'online' && (!entry.intranetOnly || currentLanInvite(entry, m)))) {
+      heading.append(badge('online'));
+    }
     section.append(heading);
     if (room.historyTruncated === true) section.append(el('p', t('当前仅显示部分历史记录。'), 'muted'));
     if (room.state !== 'revoked') {
-      const invite = el('div', null, 'invite'), row = el('div', null, 'invite-row');
-      if (lanReady) {
-        row.append(inviteInput(room.roomId, room.inviteUrl), button('复制邀请', () => copyInvite(room.inviteUrl)));
-      } else {
-        invite.append(el('p', t('共享已暂停，正在等待内网地址和 Desktop 可用。'), 'muted'));
-        row.append(button('选择内网地址', openLanAddressPicker));
-      }
-      row.append(button('停止共享', () => send({ type: 'revoke', roomId: room.roomId }), 'danger'));
-      if (room.state === 'offline') {
-        if (lanReady) invite.append(el('p', t('连接中断，正在恢复原邀请；也可重新分享，新邀请需重新发送。'), 'muted'));
-        if (room.threadId && (m.history ?? []).some(entry => entry.threadId === room.threadId)) {
-          row.append(reshareButton(room.threadId));
-        }
-      }
-      invite.append(row);
-      let alternateInvite;
-      if (room.intranetOnly === true && lanReady && room.ipInviteUrl) {
-        const numeric = new URL(room.inviteUrl);
-        numeric.hostname = m.network.lanAddress;
-        if (numeric.href === room.ipInviteUrl && numeric.href !== room.inviteUrl) {
-          invite.append(el('p', t('邀请会打开当前地址，再回到保存访客身份的页面。同一浏览器可沿用已有批准。'), 'muted'));
-          alternateInvite = el('details', null, 'alternate-invite');
-          const panel = el('div', null, 'alternate-invite-panel'), ipRow = el('div', null, 'invite-row');
-          ipRow.append(inviteInput(room.roomId + ':ip', room.ipInviteUrl), button('复制 IP 邀请', () => copyInvite(room.ipInviteUrl)));
-          panel.append(ipRow, el('p', t('数字 IP 改变后，访客需导入原身份或重新申请。'), 'muted'));
-          alternateInvite.append(el('summary', t('主机名打不开？用 IP 邀请'), 'button primary'), panel);
-        }
-      } else if (room.intranetOnly === true && lanReady && m.network.guestOrigin) {
-        invite.append(el('p', t('数字 IP 改变后，访客需导入原身份或重新申请。'), 'muted'));
-      }
-      if (room.intranetOnly === true) {
-        invite.append(el('p', room.inviteExpiresAt === null
-          ? t('不设固定到期时间 · 包含本会话中已展示的文本记录')
-          : t('有效至 {time} · 到期后自动结束共享', { time: new Date(room.inviteExpiresAt).toLocaleString(i18n.language) }), 'muted'));
-        if (m.network?.restartRecoverySupported === false) invite.append(el('p', t(restartInviteHint), 'muted'));
-        else if (room.inviteExpiresAt === null) invite.append(el('p', t('不设固定到期时间；停止共享会撤销邀请。重启恢复取决于后台运行设置及原地址是否可用。'), 'muted'));
-        if (alternateInvite) invite.append(alternateInvite);
-      } else {
-        invite.append(el('p', t('有效至 {time} · 包含本会话中已展示的文本记录', { time: new Date(room.expiresAt).toLocaleTimeString(i18n.language) }), 'muted'));
-        if (room.renewalSupported === true) invite.append(el('p', t('连接正常时自动续期'), 'muted'));
-        else if (room.renewalSupported === false) invite.append(el('p', t('当前中继不支持自动续期'), 'muted'));
-      }
-      section.append(invite);
+      if (dual) appendAdmissionWarning(section, m.settings);
+      for (const entry of entrances) section.append(roomInvitation(entry, m, dual));
     }
     const body = el('div', null, 'room-body');
-    body.append(group('访客', room.guests, guest => guestCard(room, guest), room.state === 'revoked' ? '访客访问已结束' : '等待访客申请加入'), group('协作建议', [...room.proposals].reverse(), p => proposalCard(room, p, expandedProposals), room.state === 'revoked' ? '此共享已结束' : '暂无协作消息'));
+    const guests = entrances.flatMap(entry => entry.guests.map(guest => guestCard(entry, guest, dual)));
+    const proposals = entrances.flatMap(entry => entry.proposals.map(proposal => ({ entry, proposal })))
+      .reverse().sort((a, b) => b.proposal.createdAt - a.proposal.createdAt);
+    body.append(group('访客', guests, card => card, room.state === 'revoked' ? '访客访问已结束' : '等待访客申请加入'),
+      group('协作建议', proposals, ({ entry, proposal }) => proposalCard(entry, proposal, expandedProposals, dual),
+        room.state === 'revoked' ? '此共享已结束' : '暂无协作消息'));
     section.append(body);
-    if (room.approvalPending) {
+    if (entrances.some(entry => entry.approvalPending)) {
       const tool = el('p', t('{host} 发起了工具审批，请在原生会话中处理。', { host: roomHostName(room) }), 'tool-notice');
-      attentionTargets.set(`${room.roomId}:tool:tool`, tool); section.append(tool);
+      for (const entry of entrances) attentionTargets.set(`${entry.roomId}:tool:tool`, tool);
+      section.append(tool);
     }
     if (room.endReason === 'expired') section.append(el('p', t('邀请已到期，请从分享历史重新分享。'), 'tool-notice'));
     if (room.lastError) section.append(el('p', t(room.lastError), 'tool-notice'));
@@ -1447,12 +1680,24 @@ const codexAgentHints = new Map([
   ['unavailable', '找不到 Codex Desktop 的插件安装工具。安装 Codex Desktop 后，点「刷新会话」重试。'],
   ['failed', 'co2-agent 自动安装未完成。点「刷新会话」重试。'],
 ]);
+const harnessPluginHints = new Map([
+  ['checking', '正在检查 DeepSeek Harness 的 Co² 插件…'],
+  ['ready', 'Harness 插件已安装。打开 Harness 并启用插件后，这里会列出已打开的顶层会话。'],
+  ['installed', 'Harness 插件已自动安装。请在 Harness 中打开要分享的会话；若插件已停用，请在插件页启用。'],
+  ['updated', 'Harness 插件已更新。若会话未出现，请检查 Harness 插件状态，再点「刷新会话」。'],
+  ['missing', '找不到 DeepSeek Harness 的随包安装工具。安装 Harness 后，点「刷新会话」重试。'],
+  ['initialize', '请先打开一次 DeepSeek Harness 完成初始化，再点「刷新会话」安装插件。'],
+  ['incompatible', '当前 Harness 版本与随包插件不兼容，未执行安装。请查看使用指南中的支持版本。'],
+  ['disabled', 'Harness 的 Co² 插件已停用，自动安装会保留此设置。请在 Harness 插件页启用后刷新。'],
+  ['conflict', 'Harness 中存在其他来源的 Co² 插件。请在 Harness 插件页核对来源后刷新。'],
+  ['failed', 'Harness 插件自动安装未完成。请检查 Harness 插件管理，再点「刷新会话」重试。'],
+]);
 function updateThreadHint() {
   const { threads, selectedId } = threadList();
   if (threads.find(thread => thread.id === selectedId)?.available === false) {
     $('#thread-hint').textContent = t('请先在 Claude Desktop 或命令行中打开这条会话，再刷新列表后分享。'); return;
   }
-  const hints = threadSource === 'codex' ? codexAgentHints : threadSource === 'claude-code' ? claudePluginHints : null;
+  const hints = threadSource === 'codex' ? codexAgentHints : threadSource === 'claude-code' ? claudePluginHints : threadSource === 'deepseek-harness' ? harnessPluginHints : null;
   if (threadSource === 'codex' && currentPluginStatus() === 'ready'
     && lastState?.desktop?.transport === 'desktop-app-tools' && lastState.desktop.connected !== true) {
     $('#thread-hint').textContent = t('加入共享的 co2-agent 插件已就绪；分享本机会话还需完成上方桥接连接。'); return;

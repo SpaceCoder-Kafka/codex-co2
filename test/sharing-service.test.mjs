@@ -7,6 +7,9 @@ import { SharingService, runtimePaths } from '../lib/sharing-service.mjs';
 import { paths, prepare, writeJson } from '../lib/runtime.mjs';
 import { randomUUID } from 'node:crypto';
 import { secret } from '../lib/host.mjs';
+import { createDesktopAppLauncher, ensureCodexAgentPlugin } from '../lib/desktop-app-launcher.mjs';
+import { createDesktopAppConnection } from '../lib/desktop-app-connection.mjs';
+import { openDiagnostics } from '../lib/diagnostics.mjs';
 
 async function fixture(t, failures = 0) {
   const root = await fs.mkdtemp('/tmp/co2-service-');
@@ -19,7 +22,8 @@ async function fixture(t, failures = 0) {
     start: async () => { calls.push('backend'); },
     startOwner: async options => { ownerOptions = options; calls.push('owner'); return owner; },
     startDesktopBridge: async () => ({ launcher: 'synthetic', close: async () => { calls.push('bridge-close'); } }),
-    startRelay: async () => { calls.push('relay'); return { url: 'http://127.0.0.1:1', setAllowedOrigins() {}, close: async () => calls.push('relay-close') }; },
+    startRelay: async () => { calls.push('relay'); return { url: 'http://127.0.0.1:1', registrationUrl: 'http://127.0.0.1:2',
+      guestProbeId: randomUUID(), setAllowedOrigins() {}, close: async () => calls.push('relay-close') }; },
     startTunnel: async () => { counts.tunnel++; if (counts.tunnel <= failures) throw new Error('offline'); return { url: 'https://synthetic.example', close: async () => calls.push('tunnel-close') }; },
     checkHealth: async () => ({ ok: true }),
   });
@@ -55,15 +59,16 @@ test('shutdown attempts all cleanup but never reports stopped when a resource ca
 
 test('host reloads sharing limit and Agent approval after service restart without starting public access', async t => {
   const f = await fixture(t); await f.service.start();
-  assert.deepEqual(f.ownerOptions.managerSettings.get(), { shareLimit: 10, messageApproval: { visitor: false, agent: true } });
+  assert.deepEqual(f.ownerOptions.managerSettings.get(), { shareLimit: 10, autoAdmitVisitors: false, autoAdmitAgents: false, messageApproval: { visitor: false, agent: true } });
   await f.ownerOptions.managerSettings.setShareLimit(null);
+  await f.ownerOptions.managerSettings.setAutoAdmitAgents(true);
   await f.ownerOptions.managerSettings.setMessageApproval('agent', false);
   await f.service.close();
   let settings;
   const restarted = new SharingService(f.service.options, { ...f.service.dependencies,
     startOwner: async options => { settings = options.managerSettings.get(); return { url: 'http://127.0.0.1:1', revokeAll() {}, close: async () => {} }; } });
   f.services.push(restarted); await restarted.start();
-  assert.deepEqual(settings, { shareLimit: null, messageApproval: { visitor: false, agent: false } });
+  assert.deepEqual(settings, { shareLimit: null, autoAdmitVisitors: false, autoAdmitAgents: true, messageApproval: { visitor: false, agent: false } });
   assert.equal(f.counts.tunnel, 0);
 });
 
@@ -83,6 +88,33 @@ test('failed public startup is retryable and does not prevent the local manageme
   await assert.rejects(f.ownerOptions.ensureRelay(), /offline/);
   assert.equal(f.service.status.phase, 'ready');
   assert.equal(await f.ownerOptions.ensureRelay(), 'https://synthetic.example'); assert.equal(f.counts.tunnel, 2);
+});
+
+test('public readiness timeout during retry reports the failed probe, releases the tunnel and permits a fresh check', { timeout: 6000 }, async t => {
+  const f = await fixture(t);
+  f.service.options.publicHealthTimeoutMs = 80;
+  const observations = [];
+  f.service.dependencies.checkHealth = async () => ({ ok: false, reason: 'ENOTFOUND' });
+  await f.service.start();
+  f.service.owner.setConnection = value => observations.push(value);
+  await assert.rejects(f.ownerOptions.ensureRelay(), { code: 'PUBLIC_HEALTH_TIMEOUT', message: /DNS/, reason: 'dns', failures: 1 });
+  assert.deepEqual(observations.slice(0, 2), [
+    { state: 'connecting', stage: 'tunnel' }, { state: 'connecting', stage: 'health', timeoutMs: 80 },
+  ]);
+  assert.equal(f.service.connection.state, 'unavailable');
+  assert.equal(f.service.status.phase, 'ready');
+  assert.equal(f.service.status.public, false);
+  assert.equal(f.calls.filter(call => call === 'tunnel-close').length, 1);
+  const raw = await fs.readFile((await f.service.collectDiagnostics()).path, 'utf8');
+  const events = JSON.parse(raw).events.filter(event => event.event === 'public-tunnel');
+  assert.ok(events.some(event => event.phase === 'checking' && event.reason === 'dns'));
+  assert.ok(events.some(event => event.phase === 'failed' && event.code === 'PUBLIC_HEALTH_TIMEOUT'
+    && event.reason === 'dns' && event.failures === 1 && event.scenario === 'relay'));
+  assert.doesNotMatch(raw, /synthetic\.example|ABORT_ERR/);
+  f.service.dependencies.checkHealth = async () => ({ ok: true });
+  await f.ownerOptions.checkConnection();
+  assert.equal(f.counts.tunnel, 2);
+  assert.equal(f.service.connection.state, 'online');
 });
 
 test('first public startup rejects an exited tunnel despite a late successful health response; explicit rebuild retries', async t => {
@@ -332,11 +364,11 @@ test('catalog queries stay responsive during one shared interactive plugin updat
   } finally { finish(); await Promise.allSettled([first, second]); }
 });
 
-test('manager open installs both guest plugins independently of each other and the Desktop connection', async t => {
+test('manager open installs all three Agent plugins independently of each other and the Desktop connection', async t => {
   const f = await fixture(t);
   Object.assign(f.service.options, { attach: true, deferDesktop: true, hostPlugins: true, claudeCodeFallback: false, codexProvider: false });
   const hub = Object.assign(new EventEmitter(), { providers: () => [], close() {} });
-  const claudeAttempts = [], codexAttempts = [];
+  const claudeAttempts = [], codexAttempts = [], harnessAttempts = [];
   f.service.dependencies.createHostHub = () => hub;
   f.service.dependencies.attachDesktop = async () => { throw new Error('Codex offline'); };
   const installer = attempts => options => new Promise((resolve, reject) => {
@@ -345,36 +377,106 @@ test('manager open installs both guest plugins independently of each other and t
   });
   f.service.dependencies.ensureClaudeCodePlugin = installer(claudeAttempts);
   f.service.dependencies.ensureCodexAgentPlugin = installer(codexAttempts);
+  f.service.dependencies.ensureDeepseekHarnessPlugin = installer(harnessAttempts);
   await f.service.start();
   const owner = f.ownerOptions;
-  const counts = () => [codexAttempts.length, claudeAttempts.length];
-  assert.deepEqual(counts(), [0, 0], 'background startup does not change any plugin');
+  const counts = () => [codexAttempts.length, claudeAttempts.length, harnessAttempts.length];
+  assert.deepEqual(counts(), [0, 0, 0], 'background startup does not change any plugin');
   const status = id => owner.getThreadSources().find(source => source.id === id)?.pluginStatus;
   await assert.rejects(owner.listThreads({}, true), /Codex offline/);
-  for (const id of ['codex', 'claude-code']) assert.equal(status(id), 'checking');
-  for (const [attempt] of [codexAttempts, claudeAttempts]) {
+  for (const id of ['codex', 'claude-code', 'deepseek-harness']) assert.equal(status(id), 'checking');
+  for (const [attempt] of [codexAttempts, claudeAttempts, harnessAttempts]) {
     assert.equal(attempt.options.runtimeDir, f.service.p.runtimeDir);
     assert.equal(attempt.options.resourceRoot, f.root);
   }
+  assert.equal(owner.getThreadSources().find(s => s.id === 'deepseek-harness').name, 'DeepSeek Harness');
   const claude = { source: 'claude-code' };
   assert.deepEqual((await owner.listThreads(claude, true)).threads, []);
-  assert.deepEqual(counts(), [1, 1], 'another manager shares pending installations');
+  assert.deepEqual(counts(), [1, 1, 1], 'another manager shares pending installations');
   claudeAttempts[0].resolve({ status: 'installed' });
   await f.service.pluginChecks.get('claude-code');
   assert.equal(status('claude-code'), 'installed');
   assert.equal(status('codex'), 'checking');
+  harnessAttempts[0].resolve({ status: 'incompatible' });
+  await f.service.pluginChecks.get('deepseek-harness');
+  assert.equal(status('deepseek-harness'), 'incompatible');
   codexAttempts[0].reject(new Error('private CLI output'));
   await f.service.pluginChecks.get('codex');
   assert.equal(status('codex'), 'failed');
   await owner.listThreads(claude);
-  assert.deepEqual(counts(), [1, 1], 'ordinary catalog queries do not start another installation');
+  assert.deepEqual(counts(), [1, 1, 1], 'ordinary catalog queries do not start another installation');
   await owner.listThreads(claude, true);
   codexAttempts[1].resolve({ status: 'disabled' });
   await f.service.pluginChecks.get('codex');
   assert.equal(status('codex'), 'disabled');
   await f.service.close();
+  const journal = await fs.readFile(path.join(f.service.p.runtimeDir, 'diagnostics/events.json'), 'utf8');
+  const checks = JSON.parse(journal).events.filter(e => e.plugin);
+  assert.deepEqual(checks.map(e => [e.plugin, e.status ?? e.code]), [
+    ['claude-code', 'installed'], ['deepseek-harness', 'incompatible'],
+    ['co2-agent', 'AGENT_PLUGIN_INSTALL_FAILED'], ['co2-agent', 'disabled'],
+  ]);
+  assert.doesNotMatch(journal, /private CLI output/);
   assert.equal(claudeAttempts[1].options.signal.aborted, true);
+  assert.equal(harnessAttempts[1].options.signal.aborted, true);
   assert.equal(f.counts.tunnel, 0);
+});
+
+test('a stale Co² marketplace identifies both affected plugins without exporting CLI output', async t => {
+  const f = await fixture(t);
+  Object.assign(f.service.options, { attach: true, deferDesktop: true, hostPlugins: true, claudeCodeFallback: false,
+    codexProvider: false, resourceRoot: path.resolve(import.meta.dirname, '..') });
+  const commands = [];
+  const options = {
+    executables: { cliPath: '/synthetic/codex', nodePath: '/synthetic/node' }, codexHome: path.join(f.root, 'synthetic'),
+    openUrl: () => assert.fail('must not navigate after an unsuccessful marketplace query'),
+    execute: async (_file, args) => {
+      commands.push(args);
+      if (args[1] === 'list') return { stdout: '{"installed":[],"available":[]}' };
+      assert.deepEqual(args, ['plugin', 'marketplace', 'list', '--json']);
+      throw Object.assign(new Error('NEVER_EXPORT_PRIVATE_COMMAND'), { code: 1,
+        stderr: 'Error: failed to load marketplace(s):\n- `codex-co2-local-0123456789ab` at /NEVER_EXPORT_OLD_PATH: marketplace root does not contain a supported manifest\n' });
+    },
+  };
+  f.service.dependencies.createHostHub = () => Object.assign(new EventEmitter(), { providers: () => [], close() {} });
+  f.service.dependencies.ensureCodexAgentPlugin = config => ensureCodexAgentPlugin({ ...config, ...options });
+  f.service.dependencies.attachDesktop = async config => {
+    const launcher = await createDesktopAppLauncher({ ...config, ...options });
+    const bridge = Object.assign(new EventEmitter(), { connected: false, close() {} });
+    const connection = createDesktopAppConnection({ bridge, launcher });
+    await connection.check();
+    Object.defineProperty(connection, 'desktopInfo', { get: connection.getInfo });
+    connection.listThreads = async () => [];
+    return connection;
+  };
+  await f.service.start();
+  await f.ownerOptions.listThreads({}, true);
+  await f.service.pluginChecks.get('codex');
+  await assert.rejects(f.ownerOptions.reconnectDesktop(), { code: 'DESKTOP_BRIDGE_OPERATION_FAILED' });
+  assert.equal(f.service.pluginStatuses.get('codex'), 'failed');
+  assert.equal(commands.filter(args => args[1] === 'marketplace').length, 2);
+  assert.equal(commands.some(args => args.includes('add') || args.includes('remove')), false);
+  const { runtimeDir } = f.service.p;
+  await f.service.close();
+  const restored = await openDiagnostics({ runtimeDir });
+  t.after(() => restored.close());
+  const raw = await fs.readFile((await restored.collect()).path, 'utf8');
+  const report = JSON.parse(raw);
+  const failures = report.events.filter(event => event.event === 'plugin-failure');
+  assert.deepEqual(failures.map(e => [e.plugin, e.phase]), [['co2-agent', 'auto-install'], ['co2-desktop-bridge', 'installation']]);
+  assert.equal(report.counts.byCode.DESKTOP_MARKETPLACE_MANIFEST_MISSING, 2);
+  for (const event of failures) {
+    assert.equal(event.operation, 'marketplace-list');
+    assert.equal(event.reason, 'manifest-missing');
+    assert.equal(event.marketplaceScope, 'other-co2');
+    assert.equal(event.exitCode, 1);
+    assert.ok(Number.isInteger(event.durationMs) && event.durationMs >= 0);
+    assert.equal(event.issueCount, 1);
+    assert.equal(event.missingManifests, 1);
+  }
+  for (const bytes of [raw, await fs.readFile(path.join(runtimeDir, 'diagnostics/events.json'), 'utf8')]) {
+    assert.doesNotMatch(bytes, /NEVER_EXPORT|codex-co2-local-|supported manifest|0123456789ab/);
+  }
 });
 
 test('Desktop lifecycle events notify every manager without resuming rooms or sending input', async t => {

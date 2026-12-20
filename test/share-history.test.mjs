@@ -30,3 +30,21 @@ test('history refuses symlinks, public permissions and incompatible data; write 
   history.remember({ threadId: 'synthetic', title: 'Synthetic', ownerName: 'A', requireApproval: true, lastSharedAt: 1 });
   await history.flush(); assert.equal(history.failed, true); assert.equal(history.list().length, 1);
 });
+
+test('both scopes survive a restart and an automatic LAN restart never changes the last explicit choice', async t => {
+  const dir = await fs.mkdtemp('/tmp/co2-history-'); t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'history.json'), history = await openShareHistory(file);
+  const entry = { threadId: 'one', title: 'Synthetic title', ownerName: 'A', requireApproval: true, lastSharedAt: 1 };
+  history.remember({ ...entry, threadId: 'legacy' });
+  history.remember(entry);
+  history.remember({ ...entry, intranetOnly: true }, { explicit: true });
+  assert.equal(history.lastIntranetOnly, true);
+  history.remember({ ...entry, intranetOnly: false }, { explicit: true });
+  history.remember({ ...entry, title: 'Renamed', intranetOnly: true, lanAddress: 'NEVER-SAVE' });
+  await history.flush();
+  const restored = await openShareHistory(file);
+  assert.equal(restored.lastIntranetOnly, false);
+  assert.deepEqual(restored.list().map(item => item.intranetOnly), [true, false, undefined]);
+  assert.equal(restored.list()[0].title, 'Renamed');
+  assert.ok(!(await fs.readFile(file, 'utf8')).includes('NEVER-SAVE'));
+});

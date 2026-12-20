@@ -185,7 +185,7 @@
           <li><b>同一个 Agent，同样的权限。</b>协作者的消息会使用这条会话现有的工具、沙箱和额度。只邀请你信任的人。</li>
           <li><b>只共享一条会话。</b>你的其他会话和 Codex 凭据不会被共享。</li>
           <li><b>控制权在你手里。</b>你逐个批准协作者，可以要求每条消息先经你审批，也可以随时撤销访问。工具审批仍留在 Desktop。</li>
-          <li><b>不是端到端加密。</b>公网分享依赖 TLS 和中继；仅内网模式在你的私有网络上使用未加密的 HTTP。</li>
+          <li><b>会话内容端到端加密。</b>中继仍能看到元数据，请只打开可信来源的访客网页。</li>
           <li><b>撤销只会停止后续投递。</b>它无法抹去协作者已经复制的内容。</li>
         </ul>
       </div>
@@ -200,7 +200,7 @@
       </div>
       <div class="numbered">
         <div><span class="num">01</span><h3>和同一个 Agent 结对编程</h3><p>同事能看到 Agent 已经尝试过的一切，直接补充上下文或给出下一步指令。</p></div>
-        <div><span class="num">02</span><h3>交接工作不丢上下文</h3><p>通过「导入到我的 Codex」，同事可以在自己电脑上得到一份独立副本继续推进。</p></div>
+        <div><span class="num">02</span><h3>交接工作不丢上下文</h3><p>点「导入到其他Agent」，就能在自己的 Codex、Claude Code 或 DeepSeek Harness 中用独立副本继续对话。</p></div>
         <div><span class="num">03</span><h3>现场评审</h3><p>评审者在浏览器中跟进回复和附件，工具审批仍由你掌控。</p></div>
         <div><span class="num">04</span><h3>协作者无需安装</h3><p>笔记本、平板或手机上的现代浏览器就够了，不需要 Codex 或 OpenAI 账号。</p></div>
         <div><span class="num">05</span><h3>按需审批</h3><p>默认情况下消息直接送达 Agent；需要逐条把关时，可以开启每条消息审批。</p></div>
@@ -253,8 +253,8 @@
       <div class="faq">
         <details><summary><span class="q">01</span>Codex 会话可以分享给团队一起用吗？</summary><p>可以。Co² 从你电脑上的官方 Codex Desktop 共享一条会话。受邀同事在浏览器里看到历史和实时回复，并能给同一个 Agent 发消息。</p></details>
         <details><summary><span class="q">02</span>协作者需要安装 Codex 或拥有 OpenAI 账号吗？</summary><p>不需要，只要一个现代浏览器。Agent 运行在分享者电脑上、使用分享者的 Codex 配置，所以协作者的消息会使用分享者的工具、沙箱和额度。</p></details>
-        <details><summary><span class="q">03</span>同事能在自己电脑上接着做吗？</summary><p>可以。协作者安装 Co² 后，可以选择「导入到我的 Codex」，在自己的 Codex Desktop 中得到一份独立副本。</p></details>
-        <details><summary><span class="q">04</span>是端到端加密的吗？</summary><p>不是。公网分享通过出站中继，依赖普通 TLS。仅内网模式在你选择的私有网络上使用未加密的 HTTP，并且不会回退到公网链接。</p></details>
+        <details><summary><span class="q">03</span>同事能在自己电脑上接着做吗？</summary><p>可以。在浏览器点「导入到其他Agent」，再到本机 Co² 窗口选择可用的 Agent 并确认。独立副本保留共享的提问、回复和附件链接，导入不会发送提问。</p></details>
+        <details><summary><span class="q">04</span>是端到端加密的吗？</summary><p>是的。会话内容与导入传输均加密。中继仍可见元数据，提供访客网页的一方也能修改脚本获取密钥。公网链接使用 TLS，仅内网模式在选定的私有网络上使用 HTTP，不会回退到公网链接。</p></details>
         <details><summary><span class="q">05</span>Codex Co² 是 OpenAI 官方产品吗？</summary><p>不是。这是一个独立的实验性开源项目，与 OpenAI 没有隶属或背书关系。</p></details>
       </div>
     </div>
