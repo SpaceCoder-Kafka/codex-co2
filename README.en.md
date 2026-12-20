@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.7.0"><img src="https://img.shields.io/badge/release-v0.7.0-2563eb" alt="Release v0.7.0"></a>
+  <a href="https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.7.3"><img src="https://img.shields.io/badge/release-v0.7.3-2563eb" alt="Release v0.7.3"></a>
   <img src="https://img.shields.io/badge/host-macOS%20%7C%20Windows-555555" alt="Host: macOS or Windows">
   <img src="https://img.shields.io/badge/guest-any%20browser-2563eb" alt="Guest: any browser">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e" alt="License: MIT"></a>
@@ -32,14 +32,14 @@ brew tap SpaceCoder-Kafka/tap && brew install --cask SpaceCoder-Kafka/tap/codex-
 2. Choose **Public** or **LAN only** and send the invitation privately. Both links can be active for the same conversation.
 3. By default, you approve your teammate’s request to join. They use a browser with no install and no Codex login.
 
-Prefer a DMG or Windows build? Download from [Releases](https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.7.0) (macOS packages are unnotarized and Windows builds unsigned, so confirm on first launch). See the [guide](docs/guide.en.md) for connection, attachment and other details.
+Prefer a DMG or Windows build? Download from [Releases](https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.7.3) (macOS packages are unnotarized and Windows builds unsigned, so confirm on first launch). See the [guide](docs/guide.en.md) for connection, attachment and other details.
 
 **If Co² helps your team, give it a ⭐ so other Codex users can find it.**
 
 ## Why Co²
 
 - **Pair program with one Agent.** Your teammate follows the conversation as it unfolds and adds context or the next instruction directly.
-- **Hand off without losing context.** **Import to my Codex** gives a teammate an independent copy on their own computer.
+- **Hand off without losing context.** Click **Import to another Agent** and choose Codex, Claude Code or DeepSeek Harness in the local Co² window to continue in an independent copy.
 - **Run a live review.** Reviewers follow replies and attachments in the browser. You keep control of tool approvals.
 
 | | Screen sharing | Copy-paste the chat | **Codex Co²** |

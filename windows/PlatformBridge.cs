@@ -46,6 +46,8 @@ internal static class PlatformBridge
                     return RunDesktopPipe() ? 0 : 2;
                 case "desktop-package" when args.Length == 3 && args[2] is "installed" or "running":
                     FindDesktopPackage(requireRunning: args[2] == "running"); return 0;
+                case "claude-resume" when args.Length == 4:
+                    ResumeClaude(args[2], args[3]); WriteJson(new { ok = true }); return 0;
                 case "check-path" when args.Length == 4:
                     CheckPath(args[2], args[3]); WriteJson(new { ok = true }); return 0;
                 case "secure-directory" when args.Length == 3:
@@ -177,6 +179,57 @@ internal static class PlatformBridge
             cursor = Path.GetDirectoryName(cursor);
         }
     }
+
+    // Claude --desktop requires a real console. Do not inherit the helper's
+    // stdin/stdout pipes or give the CLI a prompt, script or arbitrary flags.
+    private static void ResumeClaude(string cli, string session)
+    {
+        string cwd = Environment.CurrentDirectory;
+        if (!Path.IsPathFullyQualified(cli) || !Path.GetFileName(cli).Equals("claude.exe", StringComparison.OrdinalIgnoreCase)
+            || cli.Contains('"') || !File.Exists(cli) || !Guid.TryParseExact(session, "D", out var id)
+            || !Guid.TryParseExact(Path.GetFileName(cwd), "D", out _)
+            || Path.GetFileName(Path.GetDirectoryName(cwd)) != "imported-projects") throw new ArgumentException();
+        CheckPath(cwd, "private-directory");
+        const uint NewConsole = 0x10, UseShowWindow = 0x01;
+        var startup = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = UseShowWindow, ShowWindow = 0 };
+        var command = new StringBuilder($"\"{cli}\" --desktop --resume {id:D}");
+        if (!CreateProcess(cli, command, IntPtr.Zero, IntPtr.Zero, false, NewConsole,
+            IntPtr.Zero, cwd, ref startup, out var created)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        using var process = new SafeProcessHandle(created.Process, true);
+        using var thread = new SafeWaitHandle(created.Thread, true);
+        if (WaitForSingleObject(process, 12000) != 0)
+        {
+            TerminateProcess(process, 1);
+            throw new TimeoutException();
+        }
+        if (!GetExitCodeProcess(process, out uint exitCode) || exitCode != 0) throw new IOException();
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct StartupInfo
+    {
+        public int Size;
+        public IntPtr Reserved, Desktop, Title;
+        public uint X, Y, XSize, YSize, XChars, YChars, Fill, Flags;
+        public ushort ShowWindow, ReservedSize;
+        public IntPtr ReservedData, StandardInput, StandardOutput, StandardError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessInformation
+    {
+        public IntPtr Process, Thread;
+        public uint ProcessId, ThreadId;
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateProcessW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcess(string application, StringBuilder command, IntPtr processAttributes,
+        IntPtr threadAttributes, bool inheritHandles, uint flags, IntPtr environment, string directory,
+        ref StartupInfo startup, out ProcessInformation information);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool TerminateProcess(SafeProcessHandle process, uint code);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetExitCodeProcess(SafeProcessHandle process, out uint code);
 
     private static void CheckPath(string path, string kind)
     {

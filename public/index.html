@@ -21,7 +21,7 @@
       <header class="masthead">
         <div class="masthead-content reading-width">
           <div class="heading"><h1 id="thread-title">共享会话</h1><span id="agent-status" class="agent-status" role="status" hidden>Agent 空闲</span></div>
-          <button id="import-to-codex" class="button import-to-codex" type="button" aria-haspopup="dialog" aria-controls="codex-import-dialog" hidden>导入到我的 Codex</button>
+          <button id="import-to-agent" class="button import-to-agent" type="button" aria-haspopup="dialog" aria-controls="agent-import-dialog" hidden>导入到其他Agent</button>
           <div class="collaboration">
             <button id="collaboration-toggle" class="collaboration-toggle" type="button" aria-expanded="false" aria-controls="collaboration-panel">协作详情 <span aria-hidden="true">⌄</span></button>
             <div id="collaboration-panel" class="collaboration-panel" data-view="menu" role="dialog" aria-label="协作详情" hidden>
@@ -62,16 +62,16 @@
           </div>
         </div>
       </header>
-      <dialog id="codex-import-dialog" class="codex-import-dialog" aria-labelledby="codex-import-heading">
-        <div class="codex-import-heading"><h2 id="codex-import-heading">导入到我的 Codex</h2><button id="close-codex-import" class="close-button" type="button" aria-label="关闭导入窗口">×</button></div>
-        <p>导入需要在电脑上安装 Co² 和 Codex Desktop。安装后回到此页继续。</p>
-        <p id="codex-import-scope" class="field-help"></p>
-        <p class="field-help">分享者和访客都需使用支持附件导入的 Co²。可下载的原件会保存到你的电脑，文件链接会出现在对应消息中。未能保存的附件也会在消息中标明。</p>
-        <div class="codex-import-actions">
-          <a id="download-co2" href="https://github.com/SpaceCoder-Kafka/codex-co2" class="button button-primary" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">前往 GitHub 下载 Co²</a>
-          <button id="retry-codex-import" class="button" type="button">已安装，打开 Co²</button>
+      <dialog id="agent-import-dialog" class="agent-import-dialog" aria-labelledby="agent-import-heading">
+        <div class="agent-import-heading"><h2 id="agent-import-heading">导入到其他Agent</h2><button id="close-agent-import" class="close-button" type="button" aria-label="关闭导入窗口">×</button></div>
+        <p id="agent-import-status" role="status"></p>
+        <p id="agent-import-scope" class="field-help"></p>
+        <p class="field-help">可下载的附件保存在本机，链接和缺失提示会留在对应消息里。</p>
+        <div id="agent-import-actions" class="agent-import-actions">
+          <p class="field-help">没有打开窗口？请安装或更新 Co² 后重试。</p>
+          <button id="retry-agent-import" class="button button-primary" type="button">重新打开 Co²</button>
+          <a id="download-co2" href="https://github.com/SpaceCoder-Kafka/codex-co2" class="button" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">前往 GitHub 下载 Co²</a>
         </div>
-        <p id="codex-import-status" role="status"></p>
       </dialog>
       <main class="workspace">
         <div class="context-bar reading-width">

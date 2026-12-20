@@ -143,6 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     var changingRuntime = false
     private var pendingImportLink: String?
     private var importingLink = false
+    private var previousImportStatus = ""
     let updates = AppUpdates()
     var sequence = 0
     var helperGeneration = 0
@@ -289,82 +290,211 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
     func application(_ application: NSApplication, open urls: [URL]) {
         guard urls.count == 1, let link = urls.first?.absoluteString,
-              link.hasPrefix("codex-co2://import?"), link.utf8.count <= 4096 else { return }
+              (link.hasPrefix("codex-co2://import?") || link.hasPrefix("codex-co2://import/?")), link.utf8.count <= 4096 else { return }
         if window == nil { pendingImportLink = link } else { receiveImport(link) }
     }
-    private func runImportHelper(_ action: String, link: String, completion: @escaping ([String: String]) -> Void) {
-        guard let resources = Bundle.main.resourceURL else { completion([:]); return }
-        let runtime = runtimeDir
-        let receiverLanguage = language
-        let official = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.openai.codex")
-        DispatchQueue.global(qos: .userInitiated).async {
-            let process = Process(), input = Pipe(), output = Pipe()
-            process.executableURL = resources.appendingPathComponent("runtime/node")
-            process.arguments = [resources.appendingPathComponent("service/bin/receiver-import.mjs").path, action, runtime]
-            process.currentDirectoryURL = resources
+    private struct ImportReply: Decodable {
+        struct Target: Decodable { let id: String, name: String }
+        let phase: String
+        let origin, error, id, name, title, sessionId, importId, workspace, attachmentSummary: String?
+        let targets: [Target]?
+        let changed, opened: Bool?
+    }
+
+    // The same short-lived worker keeps the selected plugin connection and
+    // receipt in memory. Only the URL's origin is returned before confirmation.
+    private final class ImportPipe {
+        private let worker = Process(), input = Pipe(), output = Pipe()
+        private let queue = DispatchQueue(label: "local.codexco2.import", qos: .userInitiated)
+
+        init(resources: URL, runtime: String, language: String) {
+            worker.executableURL = resources.appendingPathComponent("runtime/node")
+            worker.arguments = [resources.appendingPathComponent("service/bin/receiver-import.mjs").path, "picker", runtime]
+            worker.currentDirectoryURL = resources
             var environment = BackgroundConfiguration.environment(resources: resources)
-            if action == "import" {
-                environment["CO2_RECEIVER_DESKTOP_APP"] = official?.path
-                environment["CO2_RECEIVER_LANGUAGE"] = receiverLanguage
+            environment["CO2_RECEIVER_DESKTOP_APP"] = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.openai.codex")?.path
+            environment["CO2_RECEIVER_CLAUDE_APP"] = NSWorkspace.shared.urlForApplication(
+                withBundleIdentifier: "com.anthropic.claudefordesktop") == nil ? "0" : "1"
+            environment["CO2_RECEIVER_LANGUAGE"] = language
+            worker.environment = environment
+            worker.standardInput = input
+            worker.standardOutput = output
+            worker.standardError = FileHandle.nullDevice
+        }
+
+        func request(_ command: [String: String], completion: @escaping (ImportReply?) -> Void) {
+            queue.async {
+                let reply: ImportReply?
+                do {
+                    if command["link"] != nil { try self.worker.run() }
+                    guard self.worker.isRunning else { throw CocoaError(.fileReadUnknown) }
+                    var line = try JSONSerialization.data(withJSONObject: command)
+                    line.append(10)
+                    try self.input.fileHandleForWriting.write(contentsOf: line)
+                    var data = Data()
+                    repeat {
+                        let block = self.output.fileHandleForReading.availableData
+                        if block.isEmpty || data.count + block.count > 32768 { throw CocoaError(.fileReadCorruptFile) }
+                        data.append(block)
+                    } while data.last != 10
+                    reply = try JSONDecoder().decode(ImportReply.self, from: data)
+                } catch { reply = nil }
+                DispatchQueue.main.async { completion(reply) }
             }
-            process.environment = environment
-            process.standardInput = input; process.standardOutput = output; process.standardError = FileHandle.nullDevice
-            var reply: [String: String] = [:]
-            do {
-                try process.run()
-                defer { if process.isRunning { process.terminate() } }
-                try input.fileHandleForReading.close()
-                try output.fileHandleForWriting.close()
-                try input.fileHandleForWriting.write(contentsOf: Data(link.utf8))
-                try input.fileHandleForWriting.close()
-                let data = output.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
-                if data.count <= 4096, let values = (try? JSONSerialization.jsonObject(with: data)) as? [String: String] {
-                    reply = values
-                }
-            } catch { /* The UI reports a generic failure without exposing the ticket. */ }
-            let result = reply
-            DispatchQueue.main.async { completion(result) }
+        }
+
+        func close() {
+            queue.async {
+                try? self.input.fileHandleForWriting.close()
+                if self.worker.isRunning { self.worker.waitUntilExit() }
+            }
         }
     }
+
     private func receiveImport(_ link: String) {
         showWindow()
         guard !importingLink else { setStatus("请先完成当前导入。"); return }
+        guard let resources = Bundle.main.resourceURL else { message("无法启动导入助手，请重新打开 Co² 后重试。"); return }
+        previousImportStatus = statusSource
         importingLink = true
-        runImportHelper("inspect", link: link) { reply in
-            guard let origin = reply["origin"] else {
-                self.importingLink = false; self.message(reply["error"] ?? "无法读取会话导入链接。"); return
+        let pipe = ImportPipe(resources: resources, runtime: runtimeDir, language: language)
+        askImport(pipe, ["link": link])
+    }
+
+    private func finishImport(_ pipe: ImportPipe, error: String? = nil) {
+        pipe.close()
+        importingLink = false
+        if let error { message(error) } else if ["正在查找本机 Agent…", "选择导入目标", "正在打开会话…"].contains(statusSource) { setStatus(previousImportStatus) }
+    }
+
+    private func askImport(_ pipe: ImportPipe, _ command: [String: String]) {
+        let submitting = command["action"] == "import"
+        setStatus(submitting ? "正在导入会话…" : "正在查找本机 Agent…")
+        pipe.request(command) { reply in
+            if let reply, reply.phase == "choose", let origin = reply.origin, let targets = reply.targets {
+                self.chooseImport(pipe, origin: origin, targets: targets, changed: reply.changed == true)
+            } else if let reply, reply.phase == "saved" {
+                self.openImport(pipe, receipt: reply)
+            } else {
+                let error: String
+                switch reply?.error {
+                case "claim": error = "无法取得会话内容。请返回访客网页，重新点击导入。"
+                case "invalid": error = "无法读取会话导入链接。"
+                case "notSubmitted": error = "未能保存会话。请检查目标 Agent 和可用空间，返回访客网页重新导入。"
+                default: error = submitting ? "无法确认是否已保存。请先在所选 Agent 中检查，以免重复导入。" : "无法启动导入助手，请重新打开 Co² 后重试。"
+                }
+                self.finishImport(pipe, error: error)
             }
-            let alert = NSAlert(); alert.messageText = self.localized("导入到我的 Codex")
-            alert.informativeText = self.localized("将来自 {origin} 的提问和回复导入新会话。Co² 会将可下载的附件保存到本机，并在 Codex 中打开会话。").replacingOccurrences(of: "{origin}", with: origin)
-            alert.addButton(withTitle: self.localized("导入")); alert.addButton(withTitle: self.localized("取消"))
-            guard alert.runModal() == .alertFirstButtonReturn else { self.importingLink = false; return }
-            self.setStatus("正在导入会话…")
-            self.runImportHelper("import", link: link) { result in
-                self.importingLink = false
-                guard let value = result["threadId"], let id = UUID(uuidString: value) else {
-                    self.message(result["error"] ?? "导入未完成，请检查本机 Codex 是否正在运行。"); return
-                }
-                let summary = result["attachmentSummary"] ?? ""
-                func statusWithAttachments(_ source: String) -> String {
-                    return summary.isEmpty ? source : self.localized(source) + " " + summary
-                }
-                let target = URL(string: "codex://threads/" + id.uuidString.lowercased())!
-                guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.openai.codex") else {
-                    self.message(statusWithAttachments("会话已导入，无法打开 Codex。")); return
-                }
-                NSWorkspace.shared.open([target], withApplicationAt: app, configuration: .init()) { _, error in
-                    DispatchQueue.main.async {
-                        if error != nil { self.message(statusWithAttachments("会话已导入，无法打开 Codex。")); return }
-                        self.setStatus(statusWithAttachments("会话已导入，正在打开 Codex。"))
-                        if !summary.isEmpty && self.notificationsAllowed {
-                            let content = UNMutableNotificationContent()
-                            content.title = self.localized("会话已导入，正在打开 Codex。")
-                            content.body = summary
-                            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id.uuidString, content: content, trigger: nil))
-                        }
+        }
+    }
+
+    @objc private func selectImportTarget(_ sender: NSButton) {
+        // AppKit groups adjacent radio buttons by target and action.
+    }
+
+    private func chooseImport(_ pipe: ImportPipe, origin: String, targets: [ImportReply.Target], changed: Bool) {
+        setStatus("选择导入目标")
+        let alert = NSAlert()
+        alert.messageText = localized("导入到其他Agent")
+        let scope = targets.isEmpty
+            ? "暂时没有可用的 Agent。请打开 Codex Desktop、配置好 Code 模式的 Claude Desktop，或启用 Co² 插件的 DeepSeek Harness，然后刷新。"
+            : "选择本机 Agent。确认后，Co² 会新建独立会话，保留提问、回复和可下载的附件。导入不会发送消息。"
+        var text = localized("来自 {origin}").replacingOccurrences(of: "{origin}", with: origin)
+        if changed { text += "\n\n" + localized("刚才选择的 Agent 已不可用，尚未领取会话。") }
+        alert.informativeText = text + "\n\n" + localized(scope)
+        let buttons = targets.map { NSButton(radioButtonWithTitle: $0.name, target: self, action: #selector(selectImportTarget(_:))) }
+        let menu = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 330, height: 28))
+        if !buttons.isEmpty {
+            if buttons.count <= 6 {
+                let list = NSStackView(views: buttons)
+                list.orientation = .vertical
+                list.alignment = .leading
+                list.spacing = 10
+                list.frame = NSRect(x: 0, y: 0, width: 330, height: CGFloat(30 * buttons.count))
+                buttons[0].state = .on
+                alert.accessoryView = list
+            } else {
+                menu.addItems(withTitles: targets.map(\.name))
+                alert.accessoryView = menu
+            }
+            alert.addButton(withTitle: localized("导入"))
+        }
+        alert.addButton(withTitle: localized("刷新列表"))
+        alert.addButton(withTitle: localized("取消")).keyEquivalent = "\u{1b}"
+        let choice = alert.runModal()
+        if choice == .alertFirstButtonReturn && !targets.isEmpty {
+            let index = buttons.count > 6 ? menu.indexOfSelectedItem : buttons.firstIndex { $0.state == .on } ?? -1
+            guard targets.indices.contains(index) else { finishImport(pipe); return }
+            askImport(pipe, ["action": "import", "target": targets[index].id])
+        } else if choice == (targets.isEmpty ? .alertFirstButtonReturn : .alertSecondButtonReturn) {
+            askImport(pipe, ["action": "refresh"])
+        } else { finishImport(pipe) }
+    }
+
+    private func openImport(_ pipe: ImportPipe, receipt: ImportReply) {
+        guard let id = receipt.id, let name = receipt.name, let sessionId = receipt.sessionId,
+              let importId = receipt.importId, UUID(uuidString: importId) != nil else {
+            finishImport(pipe, error: "无法确认是否已保存。请先在所选 Agent 中检查，以免重复导入。")
+            return
+        }
+        setStatus("正在打开会话…")
+        pipe.request(["action": "reveal"]) { reply in
+            func complete(_ opened: Bool) {
+                let summary = receipt.attachmentSummary ?? ""
+                if opened {
+                    self.finishImport(pipe)
+                    let status = self.localized("会话已导入到 {name}。").replacingOccurrences(of: "{name}", with: name)
+                    self.setStatus(summary.isEmpty ? status : status + " " + summary)
+                    if !summary.isEmpty && self.notificationsAllowed {
+                        let content = UNMutableNotificationContent()
+                        content.title = status
+                        content.body = summary
+                        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: importId, content: content, trigger: nil))
                     }
+                    return
                 }
+                self.showWindow()
+                let alert = NSAlert()
+                alert.messageText = self.localized("已保存到 {name}，未能确认打开。").replacingOccurrences(of: "{name}", with: name)
+                var location = self.localized("在 {name} 中查找「{title}」，或重试打开同一会话。")
+                    .replacingOccurrences(of: "{name}", with: name).replacingOccurrences(of: "{title}", with: receipt.title ?? sessionId)
+                if id == "deepseek-harness" {
+                    location += "\n" + self.localized("请在 DeepSeek Harness 的工作区 {workspace} 中查找。")
+                        .replacingOccurrences(of: "{workspace}", with: "Co² · " + importId.prefix(8))
+                } else if id == "claude-code" {
+                    location += "\n" + self.localized("请在 Claude Desktop 的 Code 模式中查找。")
+                }
+                location += "\n\n" + self.localized("会话 ID") + "\n" + sessionId
+                if let path = receipt.workspace { location += "\n" + self.localized("项目目录") + "\n" + path }
+                alert.informativeText = summary.isEmpty ? location : location + "\n\n" + summary
+                if reply != nil { alert.addButton(withTitle: self.localized("重新打开")) }
+                alert.addButton(withTitle: self.localized("取消")).keyEquivalent = "\u{1b}"
+                if alert.runModal() == .alertFirstButtonReturn && reply != nil {
+                    self.openImport(pipe, receipt: receipt)
+                } else {
+                    self.finishImport(pipe)
+                    self.setStatus(alert.messageText)
+                }
+            }
+
+            guard reply?.opened == true, reply?.sessionId == sessionId, reply?.importId == importId,
+                  reply?.id == id else { complete(false); return }
+            let bundle: String, target: URL
+            switch id {
+            case "codex":
+                guard let uuid = UUID(uuidString: sessionId) else { complete(false); return }
+                bundle = "com.openai.codex"
+                target = URL(string: "codex://threads/" + uuid.uuidString.lowercased())!
+            case "deepseek-harness":
+                // Harness already acknowledged selecting the new session.
+                // This public link brings its window to the front only.
+                bundle = "com.deepseek.dsh"
+                target = URL(string: "dsh://open")!
+            default: complete(true); return
+            }
+            guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) else { complete(false); return }
+            NSWorkspace.shared.open([target], withApplicationAt: app, configuration: .init()) { _, error in
+                DispatchQueue.main.async { complete(error == nil) }
             }
         }
     }

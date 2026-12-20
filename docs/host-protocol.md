@@ -16,7 +16,7 @@ Co² 是服务端，插件主动连接。这样 Desktop 不需要开放任何端
 1. Co² 在 `127.0.0.1` 的随机端口监听，并把连接信息写入运行目录里的 `host-hub.json`：
 
    ```json
-   { "protocol": "co2-host/1", "port": 49152, "token": "<64 位十六进制>", "generation": "<uuid>" }
+   { "protocol": "co2-host/1", "port": 49152, "token": "<64 位十六进制>", "generation": "<uuid>", "extensions": ["sessions.import"] }
    ```
 
    运行目录必须是当前用户私有的目录（POSIX 上为 `0700`），文件为 `0600`。macOS 上运行目录是 `~/Library/Application Support/Codex Co²/.coop`，Windows 上是 `%LOCALAPPDATA%\Codex Co2\.coop`，可以用环境变量 `CO2_RUNTIME_DIR` 指定。
@@ -44,11 +44,12 @@ Co² 是服务端，插件主动连接。这样 Desktop 不需要开放任何端
 
 ## 能力声明
 
-每项能力的取值是 `full`（完整支持）、`partial`（部分支持，Co² 按支持处理，界面可注明）或 `none`。`hello` 必须声明清单里的**每一项**，少一项就拒绝连接。标为必需的能力必须是 `full`。
+每项能力的取值是 `full`（完整支持）、`partial`（部分支持，Co² 按支持处理，界面可注明）或 `none`。`hello` 必须声明每一项基础能力，标为必需的能力必须是 `full`。可选扩展由接入点在私有连接文件的 `extensions` 中公布。新版 SDK 连接旧接入点时省略未公布的扩展，旧插件未声明的扩展按 `none` 处理。其他未知能力仍会被拒绝。
 
 | 能力 | 必需 | 含义 |
 | --- | --- | --- |
 | `sessions.list` | 是 | 列出可分享的会话 |
+| `sessions.import` | 可选扩展 | 在接收方本机新建、核对并打开独立会话 |
 | `read.messages` | 是 | 读取提问与回答正文 |
 | `read.phases` | | 区分过程文字与最终回答 |
 | `read.commands` | | 命令执行及输出 |
@@ -78,6 +79,9 @@ Co² 只调用插件声明为 `full` 或 `partial` 的能力对应的方法和�
 | 方法 | 参数 | 结果 |
 | --- | --- | --- |
 | `sessions/list` | `{ search?, cursor?, refresh? }` | `{ sessions: [{ id, title, cwd?, updatedAt?, running?, available? }], nextCursor, total? }` |
+| `sessions/importStatus` | `{}` | `{ available: boolean }` |
+| `sessions/import` | `{ importId, title, truncated, messages: [{ role, text }] }` | `{ importId, sessionId }` |
+| `sessions/revealImported` | `{ importId, sessionId }` | `{ opened: boolean }` |
 | `session/open` | `{ sessionId, focus?, loadIfNeeded? }` | `{ title, limits?, attachmentPolicy? }`。之后插件只为已打开的会话服务 |
 | `session/read` | `{ sessionId }` | 会话视图，见下文 |
 | `session/deliver` | `{ sessionId, deliveryId, text, author: { name, role }, attachments? }` | `{ outcome: "queued" \| "delivered", inputId?, turnId? }` |
@@ -97,6 +101,16 @@ Co² 只调用插件声明为 `full` 或 `partial` 的能力对应的方法和�
 - `attachments` 只在声明了 `deliver.attachments` 时出现：`[{ name, path, image, size, sha256 }]`，`path` 是 Co² 私有上传目录里的本机路径。
 - `session/deliver` 失败时，错误的 `data.outcome` 必须是 `notSubmitted`（确定没有写入）或 `unknown`（不确定）。Co² 不会自动重试 `unknown`。
 - 声明了 `deliver.confirm` 的插件，在不可撤回的写入之前调用 `delivery/confirm`，得到 `allowed: false` 时必须放弃写入并返回 `notSubmitted`。
+
+### 仅接收方可用的导入扩展
+
+浏览器用一次性密钥和两分钟票据唤起接收方的 Co²，不向链接添加目标、路径或命令。本机助手调用 `sessions/importStatus`，只显示可用目标。用户确认来源和目标后，助手复查同一条插件连接才领取加密清单和原件。取消、刷新、检查可用性均不领取内容。无密钥的旧链接只保留原 Codex 入口。
+
+接收端在私有目录独占创建 `imported-projects/<importId>`，将附件改写为对应消息中的本机链接。只发送新生成的 UUID、标题、截断标记和按原顺序排列的 `user`、`assistant` 文本。SDK 将连接所属的运行目录作为第二参数 `{ runtimeDir }` 交给 `importSession`，插件自行派生工作目录。禁止把导入当作消息投递、启动模型回合或授权访问旧会话。保存并核对新会话后，插件返回本次导入 ID 和新会话 ID。打开失败只重试 `sessions/revealImported`。能确定未提交的失败标记为 `notSubmitted`，写入后失联或无法核对时标记为 `unknown`，禁止自动重提。
+
+本机内置的 Codex 和 Claude Code 接收插件使用同一套方法，独立于分享插件。Codex 官方 CLI 退出后由系统打开核对过的 UUID。Claude Code 仅在新项目下创建记录，调用 `claude --desktop --resume <uuid>`，用新的 Desktop 本机会话元数据核对 ID 和目录。Harness 插件通过原生存储写入并读回，再挂入新工作区。仅所有者客户端可通过原生连接领取一次性定位请求，刷新列表并选中新会话后确认。被分享的会话、浏览器、Agent MCP 和中继均无权调用这些方法。
+
+跨进程的接收助手只通过 `127.0.0.1` 的 `POST /receiver/import` 请求目标列表或上述三种操作。私有 `receiver-hub.json` 独立保存本代凭据和加密密钥。接入点检查本机地址、Host、无 Origin、代次、凭据和密文，按连接 ID 绑定本次保存结果，最多保留 30 分钟以便重试打开。重启或连接替换后不向新连接转交原请求。接入点不记录导入正文。
 
 ## 插件发给 Co² 的消息
 

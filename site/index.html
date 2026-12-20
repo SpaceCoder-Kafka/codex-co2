@@ -174,7 +174,7 @@
           <li><b>Same agent, same permissions.</b>Guest messages use the conversation's existing tools, sandbox and usage allowance. Invite only people you trust.</li>
           <li><b>One conversation only.</b>Your other conversations and Codex credentials are never shared.</li>
           <li><b>You stay in control.</b>You approve each guest, can require approval for every message, and can revoke access at any time. Tool approvals stay in Desktop.</li>
-          <li><b>Not end-to-end encrypted.</b>Public sharing relies on TLS and the relay. Intranet-only mode uses plain HTTP on your private network.</li>
+          <li><b>Conversation content is end-to-end encrypted.</b>The relay still sees metadata. Only open guest pages you trust.</li>
           <li><b>Revoking stops new delivery.</b>It can't erase what a guest already copied.</li>
         </ul>
       </div>
@@ -189,7 +189,7 @@
       </div>
       <div class="numbered">
         <div><span class="num">01</span><h3>Pair program with one agent</h3><p>Your teammate sees everything the agent has already tried, then adds context or the next instruction directly.</p></div>
-        <div><span class="num">02</span><h3>Hand off without losing context</h3><p>Import to my Codex gives a teammate an independent copy of the conversation in their own Codex.</p></div>
+        <div><span class="num">02</span><h3>Hand off without losing context</h3><p>Choose Import to another Agent to continue in a new conversation in Codex, Claude Code or DeepSeek Harness.</p></div>
         <div><span class="num">03</span><h3>Run a live review</h3><p>Reviewers follow replies and attachments in the browser while you keep control of tool approvals.</p></div>
         <div><span class="num">04</span><h3>Nothing for guests to install</h3><p>A modern browser on a laptop, tablet or phone is enough. Guests don't need a Codex or OpenAI account.</p></div>
         <div><span class="num">05</span><h3>Approval when you want it</h3><p>Messages reach the agent directly by default. Turn on per-message approval when you want to review each one first.</p></div>
@@ -242,8 +242,8 @@
       <div class="faq">
         <details><summary><span class="q">01</span>Can I share a Codex conversation with my team?</summary><p>Yes. Co² shares one conversation from the official Codex Desktop app on your computer. Invited teammates see its history and live replies in a browser and can send messages to the same agent.</p></details>
         <details><summary><span class="q">02</span>Do collaborators need Codex or an OpenAI account?</summary><p>No. Guests only need a modern browser. The agent runs on the host's computer under the host's Codex setup, so guest messages use the host's tools, sandbox and usage allowance.</p></details>
-        <details><summary><span class="q">03</span>Can a teammate continue the work on their own computer?</summary><p>Yes. With Co² installed, a guest can choose Import to my Codex to create an independent copy of the conversation in their own Codex Desktop.</p></details>
-        <details><summary><span class="q">04</span>Is it end-to-end encrypted?</summary><p>No. Public sharing goes through an outbound relay protected by ordinary TLS. Intranet-only mode uses plain HTTP on a private network you select and never falls back to a public link.</p></details>
+        <details><summary><span class="q">03</span>Can a teammate continue the work on their own computer?</summary><p>Yes. Click Import to another Agent in the browser, then choose an available Agent and confirm in the local Co² window. The copy keeps the shared messages and attachment links. Importing sends no prompts.</p></details>
+        <details><summary><span class="q">04</span>Is it end-to-end encrypted?</summary><p>Yes. Co² encrypts conversation content and import transfers. The relay sees metadata, and whoever serves the guest page can change its scripts and access the key. Public links use TLS. Intranet-only links use HTTP on the selected private network and never fall back to a public link.</p></details>
         <details><summary><span class="q">05</span>Is Codex Co² an official OpenAI product?</summary><p>No. It is an independent, experimental open-source project. It is not affiliated with or endorsed by OpenAI.</p></details>
       </div>
     </div>

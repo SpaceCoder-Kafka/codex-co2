@@ -1,8 +1,10 @@
 {
   "name": "co2-agent",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Join a Codex or Claude Code conversation shared through Codex Co²: read it and submit messages that the sharer confirms.",
-  "author": { "name": "Codex Co²" },
+  "author": {
+    "name": "Codex Co²"
+  },
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "interface": {
@@ -10,7 +12,11 @@
     "shortDescription": "Take part in a conversation shared through Codex Co².",
     "developerName": "Codex Co²",
     "category": "Developer Tools",
-    "capabilities": ["Interactive"],
-    "defaultPrompt": ["Join this Co² invitation and read what has happened so far."]
+    "capabilities": [
+      "Interactive"
+    ],
+    "defaultPrompt": [
+      "Join this Co² invitation and read what has happened so far."
+    ]
   }
 }

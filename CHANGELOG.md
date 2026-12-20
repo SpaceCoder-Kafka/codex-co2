@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.3
+
+[中文版 →](https://github.com/SpaceCoder-Kafka/codex-co2/blob/main/docs/release-notes/v0.7.3-zh.md)
+
+- **Bring DeepSeek Harness into collaboration.** Share loaded Harness conversations and join other hosts with the bundled native plugin. The Co² manager detects and updates compatible installations while preserving disabled settings; native tool approvals stay in the host app.
+- **Continue a shared conversation in another Agent.** After admission, choose **Import to another Agent** and confirm Codex, Claude Code or DeepSeek Harness in the local Co² window. The recipient saves an independent conversation with available attachment originals and an isolated project directory, without sending a prompt or making a model call. Missing or truncated history is marked, and a saved session can be opened again when navigation fails.
+- **Read long Agent replies completely.** The Agent tools support paged message reading with a stable message ID, version and next offset, so a long reply can be retrieved without silently losing its tail.
+- **Choose how visitors join.** Public and LAN invitations for the same conversation can be managed independently. Optional invitation-based admission is configured separately for browsers and Agents. Default approval and native tool boundaries remain visible to the host.
+- **Improve connection and reading reliability.** Public guest connectivity is checked independently from local host registration. LAN invitations can fall back to an IP address; approved Agents survive eligible renewals and scoped replacement invitations. Guest transcript updates preserve scroll position, code-block scrolling and text selection.
+- **Update installed Windows builds from About.** Co² verifies the signed feed and downloaded installer, asks before ending active shares, installs into the existing directory and reopens. Portable builds offer version checks and the download page.
+
+Packages include Apple Silicon and Intel macOS DMGs, Windows x64 installer and portable archive, and the Claude Code plugin archive. macOS packages are ad-hoc signed and unnotarized; Windows packages are unsigned. Automated bundle and synthetic checks do not establish clean-machine installation or native Desktop acceptance on every platform.
+
 ## 0.7.1
 
 - **Connect DeepSeek Harness Desktop.** Share loaded top-level Harness conversations or join Codex and other shared Agents through the native plugin. Opening the Co² manager detects, installs and updates the bundled plugin, preserving disabled settings and refusing incompatible versions or unrecognized sources.

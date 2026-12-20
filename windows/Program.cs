@@ -20,13 +20,24 @@ internal static class Program
             MessageBox.Show("Codex Co² requires Windows 10 version 1809 (build 17763) or later.", "Codex Co²");
             return 1;
         }
-        // A browser activation has its own confirmation window. An existing
-        // sharing manager stays attached to its Desktop and keeps its rooms.
+        string? link = null;
         if (args.FirstOrDefault() == "--import")
-            return args.Length == 2 ? ReceiveImport(args[1]) : 1;
+        {
+            // The Windows shell may add a slash before the query string.
+            if (args.Length != 2 || args[1].Length > 2048 || !(args[1].StartsWith("codex-co2://import?", StringComparison.Ordinal)
+                || args[1].StartsWith("codex-co2://import/?", StringComparison.Ordinal))) return 1;
+            link = args[1];
+        }
         using var instance = new Mutex(true, "Local\\CodexCo2.Manager", out var first);
-        if (!first) { MessageBox.Show("Codex Co² is already running. Open it from the notification area.", "Codex Co²"); return 0; }
-        try { Application.Run(new ManagerWindow()); return 0; }
+        // A running manager owns the hub. On cold activation start it exactly
+        // once and let its normal initialization finish before showing the picker.
+        if (!first && link is null) { MessageBox.Show("Codex Co² is already running. Open it from the notification area.", "Codex Co²"); return 0; }
+        try
+        {
+            if (first) Application.Run(new ManagerWindow(link));
+            else Application.Run(new ImportWindow(link!));
+            return 0;
+        }
         catch { MessageBox.Show("Codex Co² could not start. Reinstall the complete package and check your private data folder permissions.", "Codex Co²"); return 1; }
     }
 
@@ -48,69 +59,6 @@ internal static class Program
         start.Environment["PATH"] = binaries + ";" + Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32");
         start.Environment["CO2_PLATFORM_BRIDGE"] = Environment.ProcessPath!;
         return start;
-    }
-
-    private static int ReceiveImport(string link)
-    {
-        // Windows Shell adds a slash to a host-only URI before passing it to the registered handler.
-        if (link.Length > 2048 || !(link.StartsWith("codex-co2://import?", StringComparison.Ordinal)
-            || link.StartsWith("codex-co2://import/?", StringComparison.Ordinal))) return 1;
-        var runtime = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Codex Co2", ".coop");
-        var resources = Path.Combine(AppContext.BaseDirectory, "resources");
-        Dictionary<string, string> Request(string action)
-        {
-            var start = NodeHelper(resources, Path.Combine(resources, "service", "bin", "receiver-import.mjs"), action, runtime);
-            using var job = new JobScope();
-            using var process = Process.Start(start) ?? throw new IOException("Could not start import helper");
-            job.Assign(process);
-            process.ErrorDataReceived += (_, _) => { }; process.BeginErrorReadLine();
-            var output = process.StandardOutput.ReadToEndAsync();
-            process.StandardInput.Write(link); process.StandardInput.Close();
-            process.WaitForExit();
-            return JsonSerializer.Deserialize<Dictionary<string, string>>(output.GetAwaiter().GetResult())
-                ?? throw new IOException("Empty import helper response");
-        }
-        try
-        {
-            var preview = Request("inspect");
-            if (!preview.TryGetValue("origin", out var origin))
-            {
-                MessageBox.Show("无法读取会话导入链接。", "Codex Co²"); return 1;
-            }
-            if (MessageBox.Show($"将来自 {origin} 的提问和回复导入新会话。Co² 会将可下载的附件保存到本机，并在 Codex 中打开会话。", "导入到我的 Codex",
-                MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return 0;
-            PlatformBridge.SecureDirectory(runtime);
-            var reply = Request("import");
-            if (!reply.TryGetValue("threadId", out var value) || !Guid.TryParseExact(value, "D", out var id))
-            {
-                MessageBox.Show(reply.GetValueOrDefault("error", "导入未完成，请检查本机 Codex 是否正在运行。"), "Codex Co²"); return 1;
-            }
-            var summary = reply.GetValueOrDefault("attachmentSummary", "");
-            try { Process.Start(new ProcessStartInfo("codex://threads/" + id.ToString("D")) { UseShellExecute = true }); }
-            catch { MessageBox.Show(("会话已导入，无法打开 Codex。 " + summary).TrimEnd(), "Codex Co²"); return 1; }
-            if (summary.Length > 0)
-            {
-                try { ShowAttachmentSummary(summary); }
-                catch { MessageBox.Show(summary, "会话已导入到 Codex"); }
-            }
-            return 0;
-        }
-        catch { MessageBox.Show("无法完成会话导入。请检查本机 Co² 和 Codex 是否可用。", "Codex Co²"); return 1; }
-    }
-
-    private static void ShowAttachmentSummary(string summary)
-    {
-        // The protocol handler has no manager window. Keep its tray notification
-        // alive briefly while the imported chat opens in the foreground.
-        using var context = new ApplicationContext();
-        using var tray = new NotifyIcon { Icon = SystemIcons.Information, Text = "Codex Co²", Visible = true };
-        using var timeout = new System.Windows.Forms.Timer { Interval = 8000 };
-        timeout.Tick += (_, _) => context.ExitThread();
-        tray.BalloonTipClosed += (_, _) => context.ExitThread();
-        tray.BalloonTipClicked += (_, _) => context.ExitThread();
-        tray.ShowBalloonTip(6000, "会话已导入到 Codex", summary, ToolTipIcon.Info);
-        timeout.Start();
-        Application.Run(context);
     }
 }
 
@@ -150,7 +98,7 @@ internal sealed class ManagerWindow : Form
     private string language = "zh-CN";
     private string? notificationAttention;
 
-    public ManagerWindow()
+    public ManagerWindow(string? importLink = null)
     {
         runtime = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Codex Co2", ".coop");
         PlatformBridge.SecureDirectory(runtime);
@@ -209,7 +157,16 @@ internal sealed class ManagerWindow : Form
         tray.BalloonTipClicked += async (_, _) => { ShowManager(); if (notificationAttention is not null) await Script("window.openCo2Attention?.(" + JsonSerializer.Serialize(notificationAttention) + ")"); };
         FormClosing += (_, e) => { if (!quitting && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
         FormClosed += (_, _) => Cleanup();
-        Shown += async (_, _) => { updateTimer.Start(); _ = updates.CheckAsync(); await InitializeAsync(); };
+        Shown += async (_, _) =>
+        {
+            updateTimer.Start(); _ = updates.CheckAsync(); await InitializeAsync();
+            if (importLink is not null && !IsDisposed && !quitting)
+            {
+                var picker = new ImportWindow(importLink);
+                importLink = null;
+                picker.Show(this);
+            }
+        };
         status.Text = "正在启动本地管理…";
     }
 

@@ -1,12 +1,13 @@
 # 主机能力矩阵
 
-> 本文件由 `node scripts/host-capabilities.mjs` 根据各主机插件在 `hello` 中的声明生成，请勿手工修改。协议定义见 [host-protocol.md](host-protocol.md)。
+> 本文件由 `node scripts/host-capabilities.mjs` 根据主机插件和本机接收插件的声明生成，请勿手工修改。导入目标还需在接收端检查可用性。协议定义见 [host-protocol.md](host-protocol.md)。
 
 ✅ 完整支持　⚠️ 部分支持　❌ 不支持。单条会话还可以在打开时降低能力（例如云端会话不能接收附件）。
 
 | 能力 | Codex | Claude Code 插件 | Claude Code（Co² 内置后备） | DeepSeek Harness 插件 |
 | --- | --- | --- | --- | --- |
 | 列出可分享的会话（`sessions.list`） · 必需 | ✅ | ✅ 仅插件所在的运行会话；最近会话目录由 Co² 内置提供 | ✅ 最近会话分页；待打开的 Desktop 会话需先在原生应用中打开 | ✅ 仅当前 Desktop 已加载的顶层会话；历史会话先在原生应用打开 |
+| 导入并打开独立会话（`sessions.import`） | ✅ 本机内置接收插件，通过官方 Desktop CLI 导入并核对历史 | ❌ | ⚠️ 本机接收插件仅新建独立项目，需兼容的本地记录格式和 Claude Desktop 的 Code 模式 | ✅ 本机插件保存并核对原生会话，需已连接的 Desktop 客户端定位会话 |
 | 读取提问与回答正文（`read.messages`） · 必需 | ✅ | ✅ | ✅ | ✅ |
 | 区分过程文字与最终回答（`read.phases`） | ✅ | ❌ | ❌ | ❌ |
 | 命令执行及输出（`read.commands`） | ✅ | ✅ | ✅ | ⚠️ 已记录的命令输出；不读取输出溢出文件 |

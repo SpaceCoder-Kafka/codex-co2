@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
-test('native startup repairs missing registrations once, reports failures, and preserves service ownership on retry', { skip: process.platform !== 'darwin' }, async () => {
+test('native startup repairs registrations, preserves service ownership, and retries opening a saved import', { skip: process.platform !== 'darwin' }, async () => {
   const temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'co2-native-startup-'));
   try {
     const app = path.join(temporary, 'Fixture.app'), resources = path.join(app, 'Contents/Resources');
@@ -23,6 +23,30 @@ test('native startup repairs missing registrations once, reports failures, and p
     // runtime, user index, launch registration, network or credentials are used.
     await fs.writeFile(path.join(resources, 'runtime/node'), `#!/bin/sh
 mode=$2
+if [ "$mode" = "picker" ]; then
+  runtime=$3
+  while IFS= read -r line; do
+    case "$line" in
+      *'"link"'*) echo '{"phase":"choose","origin":"https://synthetic.invalid","targets":[]}' ;;
+      *'"refresh"'*) echo '{"phase":"choose","origin":"https://synthetic.invalid","targets":[{"id":"codex","name":"Codex"},{"id":"claude-code","name":"Claude Code"},{"id":"deepseek-harness","name":"DeepSeek Harness"}]}' ;;
+      *'"claude-code"'*)
+        [ -z "$saved" ] || exit 8
+        saved=1
+        echo '{"phase":"saved","id":"claude-code","name":"Claude Code","importId":"abcd2222-eeee-4444-8888-111111111111","sessionId":"synthetic","title":"Fixture","workspace":"/synthetic/project"}' ;;
+      *'"reveal"'*)
+        [ "$saved" = 1 ] || exit 9
+        if [ -z "$revealed" ]; then
+          revealed=1
+          echo '{"phase":"saved","opened":false,"id":"claude-code","importId":"abcd2222-eeee-4444-8888-111111111111","sessionId":"synthetic"}'
+        else
+          echo '{"phase":"saved","opened":true,"id":"claude-code","importId":"abcd2222-eeee-4444-8888-111111111111","sessionId":"synthetic"}'
+        fi ;;
+      *) exit 7 ;;
+    esac
+  done
+  echo done > "$runtime/picker-closed"
+  exit 0
+fi
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "--runtime-dir" ]; then shift; runtime=$1; break; fi
   shift
@@ -44,11 +68,15 @@ printf '%s\\n' '{"type":"background-state","enabled":false,"background":false}' 
 while IFS= read -r line; do :; done
 `, { mode: 0o755 });
     const source = await fs.readFile(path.join(root, 'macos/App.swift'), 'utf8');
-    // Compile the production delegate, replacing only the page-load boundary
-    // so a synthetic ready event cannot open a real manager or fetch an index.
+    // Compile the production delegate. Replace page loading, activation and
+    // modal input so the fixture cannot open real sessions or prompt a user.
     assert.equal(source.split('webView.load(URLRequest(url: url))').length, 2);
     await fs.writeFile(path.join(temporary, 'App.swift'), source.slice(0, source.indexOf('@main\n'))
-      .replace('webView.load(URLRequest(url: url))', 'precondition(url.host == "127.0.0.1")'));
+      .replace('webView.load(URLRequest(url: url))', 'precondition(url.host == "127.0.0.1")')
+      .replace('private func receiveImport(', 'func receiveImport(')
+      .replace('NSApp.activate(ignoringOtherApps: true)', '')
+      .replace('let choice = alert.runModal()', 'let choice = syntheticChoice(alert)')
+      .replace('if alert.runModal() == .alertFirstButtonReturn && reply != nil', 'if syntheticRetry(alert) == .alertFirstButtonReturn && reply != nil'));
     const background = await fs.readFile(path.join(root, 'macos/BackgroundService.swift'), 'utf8');
     await fs.writeFile(path.join(temporary, 'Background.swift'), background.replaceAll('FileManager.default.homeDirectoryForCurrentUser',
       'URL(fileURLWithPath: ProcessInfo.processInfo.environment["HOME"]!)'));
@@ -96,6 +124,40 @@ func cleanup(_ delegate: AppDelegate, file: StaticString = #fileID, line: UInt =
     if delegate.foregroundDaemon?.isRunning == true { delegate.foregroundDaemon?.terminate() }
     wait(file: file, line: line) { delegate.helper == nil && delegate.foregroundDaemon == nil }
 }
+// Exercise the real AppKit picker controls and pipe without displaying a
+// window. The synthetic worker accepts only the second listed destination.
+var choicesMade = 0
+var retries = 0
+func syntheticRetry(_ alert: NSAlert) -> NSApplication.ModalResponse {
+    retries += 1
+    precondition(alert.messageText.contains("已保存到 Claude Code"))
+    precondition(alert.informativeText.contains("Claude Desktop 的 Code 模式"))
+    precondition(alert.informativeText.contains("Fixture") && alert.informativeText.contains("/synthetic/project"))
+    precondition(alert.buttons.map { $0.title } == ["重新打开", "取消"])
+    return .alertFirstButtonReturn
+}
+func syntheticChoice(_ alert: NSAlert) -> NSApplication.ModalResponse {
+    precondition(alert.informativeText.contains("https://synthetic.invalid"))
+    choicesMade += 1
+    if choicesMade == 1 {
+        precondition(alert.accessoryView == nil && alert.buttons.count == 2)
+        return .alertFirstButtonReturn
+    }
+    let list = alert.accessoryView as! NSStackView
+    alert.layout()
+    let buttons = list.arrangedSubviews as! [NSButton]
+    precondition(buttons.map { $0.title } == ["Codex", "Claude Code", "DeepSeek Harness"])
+    precondition(buttons[0].state == .on && alert.buttons.count == 3)
+    buttons[1].performClick(nil)
+    precondition(buttons[1].state == .on && buttons[0].state == .off)
+    return .alertFirstButtonReturn
+}
+let receiver = manager(timeout: 2)
+receiver.activeRuntime = runtime
+receiver.language = "zh-CN"
+receiver.receiveImport("synthetic")
+wait { FileManager.default.fileExists(atPath: runtime.appendingPathComponent("picker-closed").path) }
+precondition(choicesMade == 2 && retries == 1 && receiver.statusSource == "会话已导入到 Claude Code。")
 // Only a positive missing-job result permits one registration repair. Other
 // failures must remain visible without creating a replacement foreground job.
 func policy(_ responses: [BackgroundStartResult], repairOK: Bool = true,

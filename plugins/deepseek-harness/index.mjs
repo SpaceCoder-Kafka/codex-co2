@@ -3,6 +3,7 @@ import path from 'node:path';
 import { getCiphers } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { createDeepseekProvider } from './server/deepseek-provider.mjs';
+import { harnessImportHandlers, harnessNavigation } from './server/deepseek-import.mjs';
 
 export const name = 'codex-co2';
 export const inject = ['agents', 'sessions', 'attachments', 'llm', 'typertGateway', 'mcpManager'];
@@ -42,7 +43,17 @@ export function subscribeHarness(ctx, listener) {
 // authentication file, injected Desktop code, or secondary backend is used.
 export function apply(ctx, config = {}) {
   const archived = id => ctx.get('workspaceRegistry')?.archivedSessionIds.includes(id) === true;
+  // The owner carrier can arrive after the host plugin, or reload separately.
+  // Its absence must not disable sharing or the guest MCP tools.
+  let navigation;
+  ctx.inject(['connection'], owner => {
+    navigation = harnessNavigation(owner);
+  });
   const runtime = {
+    imports: harnessImportHandlers(ctx, {
+      ready: () => navigation?.ready() === true,
+      open: id => navigation?.open(id) ?? false,
+    }),
     listAgents: () => ctx.agents.list().filter(a => !archived(a.id)),
     getAgent: id => archived(id) ? undefined : ctx.agents.get(id),
     title: session => ctx.get('sessionTitle')?.get(session)?.title,

@@ -29,7 +29,8 @@ const ui = Object.fromEntries([
   'submission-summary', 'proposals-empty', 'backup-summary', 'backup-name', 'backup-unavailable',
   'identity-warning', 'open-backup-warning', 'manual-recovery', 'recovery-feedback', 'send-mode',
   'attach-button', 'attachment-input', 'compose-attachments',
-  'import-to-codex', 'codex-import-dialog', 'close-codex-import', 'retry-codex-import', 'codex-import-status', 'codex-import-scope',
+  'import-to-agent', 'agent-import-dialog', 'close-agent-import', 'agent-import-actions', 'retry-agent-import',
+  'agent-import-status', 'agent-import-scope',
 ].map((id) => [id, byId(id)]));
 const desktopBoundary = document.createElement('p');
 desktopBoundary.className = 'field-help';
@@ -298,9 +299,9 @@ function updateControls() {
     desktopBoundary.textContent = input + `会话定时同步，${hostAgentName} 忙时消息会排队。历史附件和消息署名可能不完整。`;
   }
   if (!canPropose()) hasImportableContent = false;
-  ui['import-to-codex'].hidden = !admitted;
-  ui['import-to-codex'].disabled = !hasImportableContent;
-  if (!hasImportableContent && ui['codex-import-dialog'].open) ui['codex-import-dialog'].close();
+  ui['import-to-agent'].hidden = !admitted;
+  ui['import-to-agent'].disabled = !hasImportableContent;
+  if (!hasImportableContent && ui['agent-import-dialog'].open) ui['agent-import-dialog'].close();
   ui['proposal-text'].disabled = !canPropose();
   ui['send-button'].disabled = !canPropose() || (!ui['proposal-text'].value.trim() && !selectedUploads.length)
     || selectedUploads.some(a => a.status !== 'ready');
@@ -1088,9 +1089,9 @@ function handleMessage(message) {
     case 'pong':
       break;
     case 'import-claimed':
-      if (activeImportTicket && message.ticket === activeImportTicket && ui['codex-import-dialog'].open) {
-        ui['codex-import-status'].textContent = '本机 Co² 已领取会话，请在 Co² 中查看导入结果。';
-        ui['retry-codex-import'].hidden = true;
+      if (activeImportTicket && message.ticket === activeImportTicket && ui['agent-import-dialog'].open) {
+        ui['agent-import-status'].textContent = '本机 Co² 已领取会话，请在 Co² 中查看导入结果。';
+        ui['agent-import-actions'].hidden = true;
         activeImportTicket = null;
       }
       break;
@@ -1441,17 +1442,17 @@ ui['collaboration-toggle'].addEventListener('click', () => {
   if (ui['collaboration-panel'].hidden) { refreshCollaboration(); showCollaboration(); }
   else closeCollaboration();
 });
-ui['import-to-codex'].addEventListener('click', () => {
+ui['import-to-agent'].addEventListener('click', () => {
   if (!canPropose() || !hasImportableContent) return;
-  ui['retry-codex-import'].hidden = false;
-  ui['codex-import-status'].textContent = '';
-  ui['codex-import-scope'].textContent = truncatedImport
+  ui['agent-import-actions'].hidden = false;
+  ui['agent-import-scope'].textContent = truncatedImport
     ? '共享记录已截断，仅导入当前共享范围内的提问、回复和附件。'
-    : '导入当前共享的提问、回复和附件，在你自己的 Codex 中继续。';
-  ui['codex-import-dialog'].showModal();
+    : '共享的提问、回复和附件会保存为独立会话，导入不会发送消息。';
+  ui['agent-import-dialog'].showModal();
+  launchReceiver();
 });
-ui['retry-codex-import'].addEventListener('click', () => {
-  if (!ui['codex-import-dialog'].open || !canPropose() || !hasImportableContent) return;
+function launchReceiver() {
+  if (!ui['agent-import-dialog'].open || ui['agent-import-actions'].hidden || !canPropose() || !hasImportableContent) return;
   const ticket = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, '0')).join('');
   // A fresh key per attempt seals the manifest and originals for this
   // device's Co². The host receives it sealed; the relay never sees it.
@@ -1459,24 +1460,24 @@ ui['retry-codex-import'].addEventListener('click', () => {
   activeImportTicket = ticket;
   if (!send({ type: 'import-key', key: importKey }) || !send({ type: 'import-offer', ticket })) {
     activeImportTicket = null;
-    ui['codex-import-status'].textContent = '无法联系共享服务，请在连接恢复后重试。';
+    ui['agent-import-status'].textContent = '无法联系共享服务，请在连接恢复后重试。';
     return;
   }
-  // Launch from the click itself. The URL carries only a short-lived import
-  // ticket and the guest origin, never the invitation fragment or dialog text.
+  // Launch inside the click gesture. The target stays in the local picker.
   const target = new URL('codex-co2://import');
   target.searchParams.set('origin', new URL(window.location.href).origin);
   target.searchParams.set('ticket', ticket);
   target.searchParams.set('key', importKey);
-  ui['codex-import-status'].textContent = '请允许浏览器打开 Co²，并在本机确认导入。';
+  ui['agent-import-status'].textContent = '请允许浏览器打开 Co²，在本机窗口核对来源并选择 Agent。导入完成前请保持此页在线。';
   try {
     window.location.assign(target.href);
   } catch {
-    ui['codex-import-status'].textContent = '浏览器未能打开 Co²。请先下载并安装，再点击「已安装，打开 Co²」。';
+    ui['agent-import-status'].textContent = '浏览器未能打开 Co²。请先下载并安装，再点击「重新打开 Co²」。';
   }
-});
-ui['close-codex-import'].addEventListener('click', () => ui['codex-import-dialog'].close());
-ui['codex-import-dialog'].addEventListener('close', () => { activeImportTicket = null; });
+}
+ui['retry-agent-import'].addEventListener('click', launchReceiver);
+ui['close-agent-import'].addEventListener('click', () => ui['agent-import-dialog'].close());
+ui['agent-import-dialog'].addEventListener('close', () => { activeImportTicket = null; });
 ui['collaboration-back'].addEventListener('click', () => showCollaboration());
 ui['collaboration-close'].addEventListener('click', () => closeCollaboration());
 ui['open-proposals'].addEventListener('click', () => showCollaboration('proposals'));

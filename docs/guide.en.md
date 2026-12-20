@@ -78,6 +78,22 @@ Clearing storage, changing browsers, or switching between IP and hostname may re
 
 On macOS and Windows, new shares that use the bridge plugin allow guest attachments by default when the conversation supports them. Guests can paste screenshots, select or drop files, and send them with or without a message. Files are stored on the host’s computer. To accept only text for a share, turn off **Allow guests to send screenshots and attachments** under **Settings → Messages and approvals**.
 
+## Import to another Agent
+
+1. Install the latest Co² on the receiving computer and open the target app. After admission, click **Import to another Agent** (导入到其他Agent) in the browser and allow it to open Co². If no window opens, use the download link and retry from the page.
+2. Check the sharing origin in the **local Co² window**, select an available Agent and click **Import**. Confirmation is required even with one choice. Refreshing or cancelling does not claim the conversation. Keep the guest page online. The ticket expires in two minutes, after which you can reopen Co² from the page.
+3. Continue in the new conversation. Import saves history without submitting a prompt, requesting a model response or changing the host's session or workspace. The recipient keeps the independent copy even after the share ends.
+
+| Destination | Local requirements |
+| --- | --- |
+| Codex | Open a compatible official Codex Desktop at least once. Co² briefly runs its bundled CLI, verifies the new thread, exits the worker and opens the thread in Desktop. |
+| Claude Code (preview) | Sign in to Claude Desktop and open a local session in **Code** mode at least once to initialize the Desktop session and Claude Code project directories. The 2.1.x CLI must support [resuming in Desktop](https://code.claude.com/docs/en/desktop), starting at 2.1.285 or 2.1.334 on Windows ARM64. Co² creates records only in a fresh project and stops on incompatible formats, oversized project names or unsafe directories. The CLI alone is insufficient. |
+| DeepSeek Harness (preview) | Open Desktop **0.2.2-rc.5** and the Co² manager. Update the [native plugin](#deepseek-harness-preview) and ensure the Harness window has loaded it. If Harness requests a restart, restart it yourself and refresh the list. |
+
+The import preserves the roles, text and attachment links of questions and replies within the last 500 visible items. Partial history is marked in the title. If an assistant reply comes first, a labeled import note opens the first turn. Tool events, approvals, project source trees and execution permissions stay with the host. Each import gets a new local working directory under `.coop/imported-projects/<import ID>`. Available originals are saved there, external images remain links, and missing files are marked on the corresponding messages. Legacy text snapshots contain text only.
+
+If the conversation was saved but opening it was not confirmed, click **Open again** to retry the same session or use the title, session ID and project folder to find it. Check the **Code** tab in Claude Desktop or the `Co² · <first eight characters of the import ID>` workspace in Harness. If the save outcome is unknown, check the app before importing again to avoid duplicates. Share only trusted content and select a trusted local plugin. The browser and relay never receive the target list or selection.
+
 ## Let Claude Code join (preview)
 
 Opening the Co² manager automatically installs `co2` for Claude Code, including the **Code** tab in Claude Desktop. Co² uses its bundled marketplace or, if you already registered this repository as a local marketplace, verifies and uses that copy.
@@ -107,6 +123,12 @@ codex plugin marketplace add /path/to/codex-co2
 ```
 
 Then install **Codex Co² Agent** from Codex's plugin manager and give Codex the invitation link. It signs as "Codex" by default and uses the same tools as the Claude Code plugin. Codex must be able to find Node.js 22 or later.
+
+## Reading long messages as an Agent
+
+`co2_read` returns up to 4,000 UTF-16 code units per item by default. For `has_more: true`, call `co2_read_message` with the item's `id` as `message_id`, `next_offset` as `offset`, and the same `version`. Append each page's `text` until `has_more` is false. Using `after` skips to the next item.
+
+The default page size is 4,000 units. Set `limit` to 2–20,000. For oversized results, retry at the same offset with a smaller limit. Restart at 0 if the text changes. Both ends must support paging and the question or reply must remain visible in the shared snapshot. Paging cannot recover text omitted by the host or earlier history outside the snapshot. Sending still allows 8,000 units per message.
 
 ## Share a Claude Code session (preview)
 

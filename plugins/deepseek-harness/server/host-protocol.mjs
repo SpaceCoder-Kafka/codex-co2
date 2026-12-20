@@ -8,12 +8,15 @@ export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 export const ATTACHMENT_CHUNK_BYTES = 1024 * 1024;
 export const HEARTBEAT_MS = 10000;
 export const IDLE_TIMEOUT_MS = 35000;
+export const IMPORT_CAPABILITY = 'sessions.import';
 
 export const CAPABILITY_LEVELS = Object.freeze(['full', 'partial', 'none']);
 
-// Every provider declares every capability. Required ones must be full.
+// The original catalog stays mandatory. Extensions are negotiated in the
+// private descriptor so even a new SDK can still connect to a strict v1 hub.
 export const CAPABILITIES = Object.freeze([
   { id: 'sessions.list', group: 'discovery', required: true, label: '列出可分享的会话' },
+  { id: IMPORT_CAPABILITY, group: 'discovery', extension: true, label: '导入并打开独立会话' },
   { id: 'read.messages', group: 'read', required: true, label: '读取提问与回答正文' },
   { id: 'read.phases', group: 'read', label: '区分过程文字与最终回答' },
   { id: 'read.commands', group: 'read', label: '命令执行及输出' },
@@ -60,10 +63,58 @@ export function validateHello(hello, generation) {
   for (const key of Object.keys(capabilities)) if (!CAPABILITY_IDS.includes(key)) throw protocolError('unknown_capability', key);
   for (const capability of CAPABILITIES) {
     const level = capabilities[capability.id];
+    if (capability.extension && level === undefined) continue;
     if (!CAPABILITY_LEVELS.includes(level)) throw protocolError('missing_capability', capability.id);
     if (capability.required && level !== 'full') throw protocolError('required_capability', capability.id);
   }
-  return { provider: { ...provider }, instance: { ...instance }, capabilities: { ...capabilities } };
+  return { provider: { ...provider }, instance: { ...instance }, capabilities: { [IMPORT_CAPABILITY]: 'none', ...capabilities } };
+}
+
+// The recipient generates the id. A plugin can only derive a directory
+// beneath its own Co² runtime, never take an arbitrary cwd, URL or command.
+export function validateSessionImport(value) {
+  if (!only(value, ['importId', 'title', 'truncated', 'messages']) || typeof value.importId !== 'string' || !UUID.test(value.importId)
+    || !text(value.title, 512) || !value.title.trim() || typeof value.truncated !== 'boolean'
+    || !Array.isArray(value.messages) || !value.messages.length || value.messages.length > 2048
+    || value.messages.some(m => !only(m, ['role', 'text']) || !['user', 'assistant'].includes(m.role)
+      || !content(m.text, MAX_TEXT) || !m.text.trim())
+    || Buffer.byteLength(JSON.stringify(value)) > MAX_FRAME_BYTES - 1024) throw protocolError('invalid_import');
+  return value;
+}
+
+export function validateImportedSession(value) {
+  if (!only(value, ['importId', 'sessionId']) || typeof value.importId !== 'string'
+    || !UUID.test(value.importId) || !id(value.sessionId)) throw protocolError('invalid_import_result');
+  return value;
+}
+
+// Import is a provider operation, not authority to open, read or deliver to
+// any existing session. Both the SDK and the built-in receivers use this gate.
+export function importMethods(handlers, enabled) {
+  const allowed = () => {
+    if (!enabled() || !handlers.importStatus || !handlers.importSession || !handlers.revealImported)
+      throw Object.assign(protocolError('import_unavailable'), { outcome: 'notSubmitted' });
+  };
+  return {
+    async 'sessions/importStatus'(params) {
+      allowed();
+      if (!only(params, [])) throw protocolError('invalid_import');
+      return { available: await handlers.importStatus() === true };
+    },
+    async 'sessions/import'(params) {
+      allowed();
+      const input = validateSessionImport(params);
+      if (await handlers.importStatus() !== true) throw Object.assign(protocolError('import_unavailable'), { outcome: 'notSubmitted' });
+      allowed();
+      const result = validateImportedSession(await handlers.importSession(input));
+      if (result.importId !== input.importId) throw protocolError('invalid_import_result');
+      return result;
+    },
+    async 'sessions/revealImported'(params) {
+      allowed();
+      return { opened: await handlers.revealImported(validateImportedSession(params)) === true };
+    },
+  };
 }
 
 const TURN_STATUSES = ['running', 'completed', 'failed', 'interrupted'];
@@ -228,6 +279,6 @@ export function capabilityMatrix(providers) {
   const mark = { full: '✅', partial: '⚠️', none: '❌' };
   const header = `| 能力 | ${providers.map(p => p.name).join(' | ')} |\n| --- |${providers.map(() => ' --- |').join('')}`;
   const rows = CAPABILITIES.map(capability => `| ${capability.label}（\`${capability.id}\`）${capability.required ? ' · 必需' : ''} | `
-    + providers.map(p => `${mark[p.capabilities[capability.id]] ?? '?'}${p.notes?.[capability.id] ? ` ${p.notes[capability.id]}` : ''}`).join(' | ') + ' |');
+    + providers.map(p => `${mark[p.capabilities[capability.id]] ?? (capability.extension ? mark.none : '?')}${p.notes?.[capability.id] ? ` ${p.notes[capability.id]}` : ''}`).join(' | ') + ' |');
   return [header, ...rows].join('\n');
 }

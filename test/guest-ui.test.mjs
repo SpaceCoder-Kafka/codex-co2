@@ -364,9 +364,9 @@ test('queued guest submissions remain queued across disconnect and are never rep
   assert.equal(reconnected.sent.some(m => m.type === 'proposal'), false);
 });
 
-test('download is available before an explicit native launch, which requires a fresh scoped ticket', () => {
+test('one click opens the local picker with a fresh ticket, never an Agent list or a target in the browser', () => {
   const page = browser(), ui = page.elements;
-  const button = ui['import-to-codex'];
+  const button = ui['import-to-agent'];
   assert.equal(button.hidden, true);
   const socket = page.join();
   button.click();
@@ -377,21 +377,16 @@ test('download is available before an explicit native launch, which requires a f
     title: '合成会话', items: [prompt, reply('synthetic private response')], historyTruncated: true } });
   assert.equal(button.disabled, false);
   button.click();
-  assert.equal(ui['codex-import-dialog'].open, true);
-  assert.match(ui['codex-import-scope'].textContent, /截断/);
+  assert.equal(ui['agent-import-dialog'].open, true);
+  assert.match(html, /id="import-to-agent"[^>]*>导入到其他Agent<\/button>/);
+  assert.doesNotMatch(html.match(/<dialog id="agent-import-dialog"[\s\S]*?<\/dialog>/)[0], /Claude Code|DeepSeek|Codex Desktop/);
+  assert.equal(page.appLaunches.length, 1);
+  assert.equal(socket.sent.filter(message => message.type === 'import-offer').length, 1);
+  assert.match(ui['agent-import-scope'].textContent, /截断/);
   assert.match(html, /id="download-co2" href="https:\/\/github\.com\/SpaceCoder-Kafka\/codex-co2"[^>]*>前往 GitHub 下载 Co²<\/a>/);
   for (const id of ['powered-by-link', 'help-project-link']) {
     assert.match(html, new RegExp(`id="${id}" href="https://github\\.com/SpaceCoder-Kafka/codex-co2" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer"`));
   }
-  ui['download-co2'].click();
-  page.tick(3000);
-  ui['close-codex-import'].click();
-  ui['retry-codex-import'].click();
-  button.click();
-  assert.equal(page.appLaunches.length, 0);
-  assert.equal(socket.sent.filter(message => message.type === 'import-offer').length, 0);
-
-  ui['retry-codex-import'].click();
   const ticket = socket.sent.at(-1).ticket;
   assert.deepEqual(socket.sent.at(-1), { type: 'import-offer', ticket });
   assert.match(ticket, /^[a-f0-9]{64}$/);
@@ -404,16 +399,22 @@ test('download is available before an explicit native launch, which requires a f
   assert.equal(target.hostname, 'import');
   assert.deepEqual([...target.searchParams], [['origin', 'https://synthetic.invalid'], ['ticket', ticket], ['key', key]]);
   assert.equal(target.hash, '');
-  ui['retry-codex-import'].click();
+  ui['download-co2'].click();
+  page.tick(3000);
+  assert.equal(page.appLaunches.length, 1);
+  ui['retry-agent-import'].click();
   const next = socket.sent.at(-1).ticket;
   assert.notEqual(next, ticket);
+  assert.notEqual(socket.sent.at(-2).key, key);
   socket.receive({ type: 'import-claimed', ticket });
-  assert.equal(ui['retry-codex-import'].hidden, false);
+  assert.equal(ui['agent-import-actions'].hidden, false);
   socket.receive({ type: 'import-claimed', ticket: next });
-  assert.equal(ui['retry-codex-import'].hidden, true);
-  assert.match(ui['codex-import-status'].textContent, /已领取/);
+  assert.equal(ui['agent-import-actions'].hidden, true);
+  assert.match(ui['agent-import-status'].textContent, /已领取/);
+  ui['retry-agent-import'].click();
+  assert.equal(page.appLaunches.length, 2);
   socket.receive({ type: 'revoked' });
-  assert.equal(ui['codex-import-dialog'].open, false);
+  assert.equal(ui['agent-import-dialog'].open, false);
   assert.equal(button.hidden, true);
   button.click();
   assert.equal(page.appLaunches.length, 2);
@@ -426,7 +427,7 @@ test('import includes attachment-only conversation messages and excludes activit
   const show = (items, capabilities = []) => socket.receive({ type: 'data', payload: {
     type: 'snapshot', status: 'idle', revision: ++revision, title: '合成附件会话', items, capabilities,
   } });
-  const button = ui['import-to-codex'];
+  const button = ui['import-to-agent'];
   show([{ id: 'a', role: 'activity', text: '工具结果', files: [ref] }], ['activity-details', 'file-original']);
   assert.equal(button.disabled, true);
   const image = { id: '8'.repeat(64), name: '合成图片.png' };
@@ -438,12 +439,13 @@ test('import includes attachment-only conversation messages and excludes activit
     show([{ id: 'u', role: 'user', text: '', files: [ref] }], capabilities);
     assert.equal(button.disabled, false);
     button.click();
-    assert.equal(ui['codex-import-dialog'].open, true);
-    assert.match(ui['codex-import-scope'].textContent, /附件/);
-    ui['close-codex-import'].click();
+    assert.equal(ui['agent-import-dialog'].open, true);
+    assert.match(ui['agent-import-scope'].textContent, /附件/);
+    ui['close-agent-import'].click();
+    ui['retry-agent-import'].click();
   }
-  assert.equal(page.appLaunches.length, 0);
-  assert.equal(socket.sent.some(message => message.type === 'import-offer'), false);
+  assert.equal(page.appLaunches.length, 2);
+  assert.equal(socket.sent.filter(message => message.type === 'import-offer').length, 2);
 });
 
 function offerInviteRecovery(page, reason = 'expired') {

@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { EventEmitter } from 'node:events';
-import { PROTOCOL, DESCRIPTOR_FILE, MAX_FRAME_BYTES, HEARTBEAT_MS, CAPABILITIES, protocolError } from './host-protocol.mjs';
+import { PROTOCOL, DESCRIPTOR_FILE, MAX_FRAME_BYTES, HEARTBEAT_MS, CAPABILITIES, protocolError,
+  IMPORT_CAPABILITY, importMethods, supports } from './host-protocol.mjs';
 
 // Plugin side of the host protocol. A host plugin inside a Desktop creates one
 // provider, supplies handlers, and the SDK keeps it connected to the local Co².
@@ -40,7 +41,7 @@ const rpcError = error => ({ code: -32000, message: String(error?.message ?? 'er
 
 export function createHostProvider({ provider, instance, capabilities, handlers, runtimeDirs = defaultRuntimeDirs(),
   retryMs = 1000, maxRetryMs = 30000, onError = () => {} }) {
-  for (const capability of CAPABILITIES) if (!capabilities?.[capability.id]) throw protocolError('missing_capability', capability.id);
+  for (const capability of CAPABILITIES) if (!capability.extension && !capabilities?.[capability.id]) throw protocolError('missing_capability', capability.id);
   const events = new EventEmitter();
   const opened = new Set();
   let current = null, stopped = false, delay = retryMs, retryTimer = null, sequence = 0;
@@ -77,7 +78,8 @@ export function createHostProvider({ provider, instance, capabilities, handlers,
       if (!send({ jsonrpc: '2.0', id, method, params })) { clearTimeout(timer); pending.delete(id); reject(protocolError('hub_disconnected')); }
     });
   }
-  function handle(frame) {
+  function handle(frame, connection) {
+    if (connection !== current || !connection.open) return;
     if (frame?.type === 'welcome' && frame.protocol === PROTOCOL) { current.ready = true; delay = retryMs; events.emit('connected', frame.connectionId); return; }
     if (frame?.type === 'reject') { onError(protocolError(frame.code ?? 'rejected')); current.close(); return; }
     if (frame?.jsonrpc !== '2.0') return;
@@ -87,17 +89,21 @@ export function createHostProvider({ provider, instance, capabilities, handlers,
       frame.error ? call.reject(protocolError(frame.error.data?.code ?? 'hub_error')) : call.resolve(frame.result);
       return;
     }
-    const method = methods[frame.method];
+    const method = Object.hasOwn(methods, frame.method) ? methods[frame.method]
+      : Object.hasOwn(connection.imports, frame.method) ? connection.imports[frame.method] : null;
     if (frame.id === undefined) return;
     Promise.resolve().then(() => { if (!method) throw protocolError('method_not_found'); return method(frame.params ?? {}); })
-      .then(result => send({ jsonrpc: '2.0', id: frame.id, result: result ?? {} }), error => send({ jsonrpc: '2.0', id: frame.id, error: rpcError(error) }));
+      .then(result => current === connection && send({ jsonrpc: '2.0', id: frame.id, result: result ?? {} }),
+        error => current === connection && send({ jsonrpc: '2.0', id: frame.id, error: rpcError(error) }));
   }
 
   async function connect() {
     if (stopped || current) return;
-    let descriptor;
-    for (const dir of runtimeDirs) { try { descriptor = await readHubDescriptor(dir); break; } catch {} }
+    let descriptor, runtimeDir;
+    for (const dir of runtimeDirs) { try { descriptor = await readHubDescriptor(dir); runtimeDir = dir; break; } catch {} }
     if (!descriptor) { schedule(); return; }
+    const announced = { ...capabilities };
+    if (!Array.isArray(descriptor.extensions) || !descriptor.extensions.includes(IMPORT_CAPABILITY)) delete announced[IMPORT_CAPABILITY];
     const req = http.request({ hostname: '127.0.0.1', port: descriptor.port, method: 'POST', path: '/host/connect', headers: {
       Host: `127.0.0.1:${descriptor.port}`, Authorization: `Bearer ${descriptor.token}`, 'X-Co2-Generation': descriptor.generation,
       'Content-Type': 'application/x-ndjson' } });
@@ -109,6 +115,11 @@ export function createHostProvider({ provider, instance, capabilities, handlers,
       pending.clear();
       events.emit('disconnected'); schedule();
     } };
+    connection.imports = importMethods({
+      importStatus: handlers.importStatus,
+      importSession: handlers.importSession && (input => handlers.importSession(input, { runtimeDir })),
+      revealImported: handlers.revealImported,
+    }, () => current === connection && connection.ready && supports(announced, IMPORT_CAPABILITY));
     current = connection;
     req.on('error', () => connection.close());
     req.on('response', res => {
@@ -118,14 +129,14 @@ export function createHostProvider({ provider, instance, capabilities, handlers,
         input = Buffer.concat([input, chunk]);
         for (let end = input.indexOf(10); end >= 0; end = input.indexOf(10)) {
           const line = input.subarray(0, end); input = input.subarray(end + 1);
-          try { handle(JSON.parse(line.toString('utf8'))); } catch { connection.close(); return; }
+          try { handle(JSON.parse(line.toString('utf8')), connection); } catch { connection.close(); return; }
         }
         if (input.length > MAX_FRAME_BYTES) connection.close();
       });
       res.on('end', () => connection.close()); res.on('error', () => connection.close());
     });
     req.flushHeaders();
-    send({ type: 'hello', protocol: PROTOCOL, generation: descriptor.generation, provider, instance, capabilities });
+    send({ type: 'hello', protocol: PROTOCOL, generation: descriptor.generation, provider, instance, capabilities: announced });
     connection.heartbeat = setInterval(() => send({ jsonrpc: '2.0', method: 'ping' }), HEARTBEAT_MS);
     connection.heartbeat.unref?.();
   }

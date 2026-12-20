@@ -32,12 +32,12 @@ class Rpc extends EventEmitter {
     if (method === 'turn/start') { this.calls.push(params); return { turn: { id: randomUUID() } }; }
     return { thread: { id: params.threadId, name: 'Synthetic title', status: { type: 'idle' }, turns: [{ id: 'turn', status: 'completed', items: [
       { id: 'user', type: 'userMessage', content: [{ type: 'text', text: 'Synthetic opening' }] },
-      { id: 'reply', type: 'agentMessage', text: PRIVATE_REPLY }] }] } };
+      { id: 'reply', type: 'agentMessage', text: this.reply ?? PRIVATE_REPLY }] }] } };
   }
   close() {}
 }
 
-async function fixture(t, { requireApproval = false, lan = false, inviteLifetime, autoAdmitAgents } = {}) {
+async function fixture(t, { requireApproval = false, lan = false, inviteLifetime, autoAdmitAgents, reply } = {}) {
   const address = '192.168.20.10', hostname = 'synthetic-co2.local';
   let listeners = 0, pageRequests = 0;
   const registrationSecret = secret(), relay = await startRelay({ registrationSecret, ...(lan ? {
@@ -62,6 +62,7 @@ async function fixture(t, { requireApproval = false, lan = false, inviteLifetime
   } : {}) });
   if (lan) relay.setLanHostname(hostname, lanEntryHostname(hostname, address));
   const rpc = new Rpc(), permissions = new GuestPermissions();
+  rpc.reply = reply;
   const room = await new SharedRoom({ relayUrl: relay.url, registrationSecret, threadId: 'synthetic-thread', requireApproval,
     autoAdmitAgents, permissions, rpcFactory: async () => rpc,
     ...(lan ? { intranetOnly: true, inviteOrigin: relay.inviteOrigin, inviteLifetime } : {}) }).start();
@@ -682,3 +683,129 @@ test('an Agent gets the host reply to its own message in full, named after the h
   assert.match(idle, /includes its full reply/);
 });
 
+
+test('MCP reads an encrypted 100k reply from the beginning across snapshot and UTF-16 boundaries', async t => {
+  const reply = '首'.repeat(3999) + '😀' + '正文\n甲😀乙'.repeat(14000) + '尾';
+  const f = await fixture(t, { reply });
+  const server = createAgentMcp({ stateDir: f.stateDir, connectionProtection: protection() });
+  t.after(() => server.close());
+  const call = (args = {}) => callTool(server, 'co2_read_message', { message_id: 'reply', ...args });
+  await callTool(server, 'co2_connect', { invite: f.invite, wait_seconds: 0 });
+  const guest = await until(() => pendingGuest(f.room));
+  assert.equal((await call()).isError, true);
+  f.room.admit(guest.id, true);
+  const client = server.clients.get(f.room.roomId);
+  await until(() => client.snapshot);
+  const browser = f.room.thread.snapshot;
+  assert.ok(browser.items.at(-1).text.endsWith('尾'), 'browser keeps its usual tail');
+  assert.ok(Buffer.byteLength(JSON.stringify(client.snapshot)) < 48 * 1024);
+  const read = JSON.parse((await callTool(server, 'co2_read')).text);
+  let page = read.items.find(i => i.id === 'reply');
+  assert.equal(page.total_chars, reply.length);
+  assert.equal(page.next_offset, 3999);
+  assert.equal(page.truncated, true);
+  assert.ok(page.has_more);
+  assert.match(replySection(client), /无法确认对应哪条提问.*co2_read_message/);
+  const version = page.version;
+  const first = JSON.parse((await call({ limit: 250 })).text);
+  assert.equal(first.text, reply.slice(0, 250));
+  assert.equal(first.version, version);
+  for (const invalid of [{ limit: 1 }, { limit: 20001 }, { offset: -1 }, { offset: 0.1 }, { offset: 4000, version },
+    { offset: 3999 }, { version: '0'.repeat(64) }, { message_id: 'user' }, { message_id: 'private' }]) {
+    assert.equal((await call(invalid)).isError, true);
+  }
+  let assembled = page.text;
+  while (page.has_more) {
+    const offset = page.next_offset;
+    const result = await call({ offset, limit: 20000, version });
+    assert.equal(result.isError, false, result.isError ? result.text : '');
+    page = JSON.parse(result.text);
+    assert.equal(page.offset, offset);
+    assert.equal(page.version, version);
+    assert.ok(page.next_offset > offset && page.text.length <= 20000 && page.text.isWellFormed());
+    assembled += page.text;
+  }
+  assert.equal(assembled, reply);
+  assert.ok(f.hostFrames.every(frame => Buffer.byteLength(frame) <= 96 * 1024 && !frame.includes('正文') && !frame.includes(version)));
+  assert.equal(f.rpc.calls.length, 0);
+  // A cached prefix cannot authorize another read after revocation.
+  f.room.removeGuest(guest.id, true);
+  await until(() => client.state === 'ended');
+  await assert.rejects(client.readMessage('reply', { version }), /无法读取/);
+});
+
+test('visible page handles reject changed text even before a fresh snapshot reaches the Agent', async t => {
+  const f = await fixture(t, { reply: 'A'.repeat(24000) });
+  const client = new AgentClient({ invite: f.invite, name: 'Codex' });
+  t.after(() => client.close());
+  await client.connect();
+  const guest = await until(() => pendingGuest(f.room));
+  f.room.admit(guest.id, true);
+  await until(() => client.snapshot);
+  const { version, next_offset } = readableItems(client.snapshot).at(-1);
+  assert.equal(next_offset, 4000);
+  const section = replySection({ snapshot: client.snapshot, proposals: new Map([['p', { status: 'accepted', text: 'Synthetic opening' }]]) });
+  assert.match(section, /co2_read_message/);
+  assert.ok(section.includes(version) && section.includes('"offset":20000'));
+  const original = f.room.thread.messagePage.bind(f.room.thread);
+  f.room.thread.messagePage = req => {
+    const item = f.room.thread._snapshot.items.find(i => i.id === 'reply');
+    item.text = 'B'.repeat(item.text.length);
+    return original(req);
+  };
+  await assert.rejects(client.readMessage('reply', { version, offset: next_offset }), /消息已变化/);
+  assert.equal(client.state, 'admitted');
+});
+
+test('a legacy host receives no unknown request and the original read still works', async t => {
+  const f = await fixture(t);
+  f.room.thread.agentSnapshot = undefined;
+  const client = new AgentClient({ invite: f.invite, name: 'Claude Code' });
+  t.after(() => client.close());
+  await client.connect();
+  f.room.admit((await until(() => pendingGuest(f.room))).id, true);
+  await until(() => client.snapshot);
+  await assert.rejects(client.readMessage('reply'), /未提供分段读取/);
+  assert.equal(readableItems(client.snapshot).at(-1).text, PRIVATE_REPLY);
+  assert.equal(client.state, 'admitted');
+});
+
+test('message ranges are retryable and the room checks visibility even if the Agent forges its local snapshot', async t => {
+  const f = await fixture(t, { reply: '行'.repeat(6000) });
+  const client = new AgentClient({ invite: f.invite, name: 'Codex' });
+  t.after(() => client.close());
+  await client.connect();
+  const guest = await until(() => pendingGuest(f.room));
+  f.room.admit(guest.id, true);
+  await until(() => client.snapshot);
+  const preview = readableItems(client.snapshot).at(-1);
+  const request = { offset: preview.next_offset, limit: 1000, version: preview.version };
+  const page = await client.readMessage('reply', request);
+  assert.deepEqual(await client.readMessage('reply', request), page);
+  assert.equal((await client.readMessage('reply', { ...request, limit: 100 })).text, page.text.slice(0, 100));
+  assert.equal((await client.readMessage('user')).text, 'Synthetic opening');
+  // Pretend the room has a private item. Even a correct ID and digest
+  // must not give the guest a handle that was never in its delivered view.
+  const hidden = { id: 'hidden', role: 'assistant', text: 'synthetic hidden item' };
+  f.room.thread._snapshot.items.push(hidden);
+  client.snapshot.items.push(hidden);
+  await assert.rejects(client.readMessage(hidden.id), /不可见/);
+  // The old handle stops working as soon as the item leaves the current
+  // view, before the next throttled broadcast reaches the guest.
+  f.room.latestSnapshot = { ...f.room.latestSnapshot, items: [] };
+  await assert.rejects(client.readMessage('reply', request), /不可见/);
+});
+
+test('a page of fully escaped JSON still fits a sealed relay frame', async t => {
+  const reply = '\u0001'.repeat(25000);
+  const f = await fixture(t, { reply });
+  const client = new AgentClient({ invite: f.invite, name: 'Claude Code' });
+  t.after(() => client.close());
+  await client.connect();
+  f.room.admit((await until(() => pendingGuest(f.room))).id, true);
+  await until(() => client.snapshot);
+  const page = await client.readMessage('reply', { limit: 20000 });
+  assert.ok(page.next_offset > 0 && page.next_offset < 20000);
+  assert.equal(page.text, reply.slice(0, page.next_offset));
+  assert.ok(f.hostFrames.every(frame => Buffer.byteLength(frame) <= 96 * 1024));
+});
