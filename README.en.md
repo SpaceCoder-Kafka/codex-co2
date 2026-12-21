@@ -93,7 +93,7 @@ Co² attaches to the Codex Desktop you already have open. It doesn't restart, pa
 
 ## Learn more
 
-[Website](https://spacecoder-kafka.github.io/codex-co2/) · [Guide](docs/guide.en.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
+[Website](https://spacecoder-kafka.github.io/codex-co2/) · [Guide](docs/guide.en.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md) · [LINUX DO community](https://linux.do)
 
 Questions or bugs? Open an [issue](https://github.com/SpaceCoder-Kafka/codex-co2/issues).
 
