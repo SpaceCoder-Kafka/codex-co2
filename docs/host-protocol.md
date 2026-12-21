@@ -108,7 +108,9 @@ Co² 只调用插件声明为 `full` 或 `partial` 的能力对应的方法和�
 
 接收端在私有目录独占创建 `imported-projects/<importId>`，将附件改写为对应消息中的本机链接。只发送新生成的 UUID、标题、截断标记和按原顺序排列的 `user`、`assistant` 文本。SDK 将连接所属的运行目录作为第二参数 `{ runtimeDir }` 交给 `importSession`，插件自行派生工作目录。禁止把导入当作消息投递、启动模型回合或授权访问旧会话。保存并核对新会话后，插件返回本次导入 ID 和新会话 ID。打开失败只重试 `sessions/revealImported`。能确定未提交的失败标记为 `notSubmitted`，写入后失联或无法核对时标记为 `unknown`，禁止自动重提。
 
-本机内置的 Codex 和 Claude Code 接收插件使用同一套方法，独立于分享插件。Codex 官方 CLI 退出后由系统打开核对过的 UUID。Claude Code 仅在新项目下创建记录，调用 `claude --desktop --resume <uuid>`，用新的 Desktop 本机会话元数据核对 ID 和目录。Harness 插件通过原生存储写入并读回，再挂入新工作区。仅所有者客户端可通过原生连接领取一次性定位请求，刷新列表并选中新会话后确认。被分享的会话、浏览器、Agent MCP 和中继均无权调用这些方法。
+本机内置的 Codex 和 Claude Code 接收插件使用同一套方法，独立于分享插件。Codex 官方 CLI 退出后由系统打开核对过的 UUID。Claude Code 仅在新项目下创建记录。macOS 将仅含新 UUID 的 `claude://resume?session=<uuid>` 交给 `com.anthropic.claudefordesktop`，Windows 使用 `claude --desktop --resume <uuid>`。两端都要用新的 Desktop 本机会话元数据核对 ID 和目录。
+
+本机窗口可以单独打开已安装的 Harness，等待窗口插件就绪。只有 `sessions/importStatus` 确认可用时才列为导入目标，打开应用不会领取内容。Harness 插件通过原生存储写入并读回，再挂入新工作区。仅所有者客户端可通过原生连接领取一次性定位请求，刷新列表并选中新会话后确认。被分享的会话、浏览器、Agent MCP 和中继均无权调用这些方法。
 
 跨进程的接收助手只通过 `127.0.0.1` 的 `POST /receiver/import` 请求目标列表或上述三种操作。私有 `receiver-hub.json` 独立保存本代凭据和加密密钥。接入点检查本机地址、Host、无 Origin、代次、凭据和密文，按连接 ID 绑定本次保存结果，最多保留 30 分钟以便重试打开。重启或连接替换后不向新连接转交原请求。接入点不记录导入正文。
 

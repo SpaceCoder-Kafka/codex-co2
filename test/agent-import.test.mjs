@@ -36,7 +36,7 @@ async function fixture(t) {
   for (const dir of [runtimeDir, desktop, config, projects]) await fs.mkdir(dir, { mode: 0o700 });
   const options = { home, cli: path.join(home, 'synthetic-cli'), env: { HOME: home, CLAUDE_CONFIG_DIR: config,
     ANTHROPIC_API_KEY: 'fake-do-not-inherit', NODE_OPTIONS: 'do-not-inherit' }, desktopDirs: [desktop],
-    waitMs: 0, desktopInstalled: true, run: async () => ({ stdout: '2.1.341 (Claude Code)\n' }) };
+    platform: 'darwin', waitMs: 0, desktopInstalled: true, run: async () => ({ stdout: '2.1.341 (Claude Code)\n' }) };
   return { home, config, projects, desktop, runtimeDir, options };
 }
 
@@ -69,16 +69,18 @@ test('a missing Codex re-share receipt does not hide a verified session or its l
   assert.deepEqual(await target.request('sessions/revealImported', makePair(result)), { opened: true });
 });
 
-test('Claude creates a private standalone transcript, then requires matching fresh Desktop Code metadata beyond CLI success', local, async t => {
+test('Claude creates a private standalone transcript and requires matching fresh Desktop Code metadata after launch', local, async t => {
   const { home, runtimeDir, projects, desktop, options } = await fixture(t);
   const calls = [];
   options.run = async (file, args, opt) => {
-    assert.equal(file, options.cli);
     assert.equal(opt.env.ANTHROPIC_API_KEY, undefined);
     assert.equal(opt.env.NODE_OPTIONS, undefined);
     assert.equal(opt.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, '1');
-    if (args[0] === '--version') return { stdout: '2.1.341 (Claude Code)' };
-    calls.push({ args, cwd: opt.cwd });
+    if (args[0] === '--version') {
+      assert.equal(file, options.cli);
+      return { stdout: '2.1.341 (Claude Code)' };
+    }
+    calls.push({ file, args, cwd: opt.cwd });
     return { stdout: 'Opening session' };
   };
   const target = localImportTarget(CLAUDE_IMPORT, claudeImportHandlers(runtimeDir, options));
@@ -129,7 +131,7 @@ test('Claude creates a private standalone transcript, then requires matching fre
   const stale = await metadata({});
   await fs.utimes(stale, 1000, 1000);
   assert.deepEqual(await reveal(pair), { opened: false });
-  assert.deepEqual(calls, [{ args: ['--desktop', '--resume', sessionId], cwd }]);
+  assert.deepEqual(calls, [{ file: '/usr/bin/open', args: ['-b', 'com.anthropic.claudefordesktop', 'claude://resume?session=' + sessionId], cwd }]);
   await metadata({ title: undefined });
   assert.deepEqual(await reveal(pair), { opened: true });
   assert.equal(calls.length, 1, 'a late Desktop acknowledgement prevents duplicate handoff');
@@ -137,21 +139,32 @@ test('Claude creates a private standalone transcript, then requires matching fre
   assert.equal(await fs.readFile(file, 'utf8'), body);
 });
 
-test('macOS runs --desktop on a real terminal without redirecting prompts or logging its output', { skip: process.platform !== 'darwin' }, async t => {
-  const { options, runtimeDir, home } = await fixture(t);
-  const cli = path.join(home, 'standalone Claude executable');
-  await fs.writeFile(cli, `#!/bin/sh
-if [ "$1" = "--version" ]; then echo '2.1.341 (Claude Code)'; exit 0; fi
-[ -t 0 ] && [ -t 1 ] && [ -t 2 ] || exit 2
-[ "$#" -eq 3 ] && [ "$1" = "--desktop" ] && [ "$2" = "--resume" ] || exit 3
-printf '{"sessionId":"local_%s","cliSessionId":"%s","cwd":"%s"}' "$3" "$3" "$PWD" > "$HOME/desktop/local_$3.json"
-echo 'synthetic private output'
-`, { mode: 0o700 });
-  const handler = claudeImportHandlers(runtimeDir, { ...options, cli, run: undefined });
-  const target = localImportTarget(CLAUDE_IMPORT, handler);
-  const result = await createImportedSession({ snapshot, runtimeDir, fetchAsset }, target);
-  assert.deepEqual(await target.request('sessions/revealImported', makePair(result)), { opened: true });
-  assert.equal((await fs.readdir(path.join(runtimeDir, 'imported-projects', result.importId))).includes('typescript'), false);
+test('macOS lets Claude-3p adopt only the generated ID even with a signed-out CLI and a launch retry', local, async t => {
+  const { options, runtimeDir, home, projects } = await fixture(t);
+  const catalog = path.join(home, 'Library/Application Support/Claude-3p/claude-code-sessions');
+  const account = path.join(catalog, 'synthetic-account', 'synthetic-org');
+  await fs.mkdir(account, { recursive: true, mode: 0o700 });
+  delete options.desktopDirs;
+  const requests = [];
+  options.run = async (file, args, { cwd }) => {
+    if (file === options.cli && args.length === 1 && args[0] === '--version') return { stdout: '2.1.345 (Claude Code)' };
+    requests.push({ file, args });
+    if (requests.length === 1) throw new Error('Desktop unavailable');
+    const sid = new URL(args[2]).searchParams.get('session');
+    const sessionId = 'local_' + sid;
+    await fs.writeFile(path.join(account, sessionId + '.json'), JSON.stringify({ sessionId, cliSessionId: sid, cwd }));
+    return { stdout: '' };
+  };
+  const target = localImportTarget(CLAUDE_IMPORT, claudeImportHandlers(runtimeDir, options));
+  const imported = await createImportedSession({ snapshot: { ...snapshot, title: 'claude://code/new?q=untrusted' }, runtimeDir, fetchAsset }, target);
+  const pair = makePair(imported);
+  assert.deepEqual(await target.request('sessions/revealImported', pair), { opened: false });
+  assert.deepEqual(await target.request('sessions/revealImported', pair), { opened: true });
+  assert.deepEqual(requests, Array(2).fill({ file: '/usr/bin/open',
+    args: ['-b', 'com.anthropic.claudefordesktop', 'claude://resume?session=' + pair.sessionId] }));
+  const dirs = await fs.readdir(projects);
+  assert.equal(dirs.length, 1);
+  assert.deepEqual(await fs.readdir(path.join(projects, dirs[0])), [pair.sessionId + '.jsonl']);
 });
 
 test('Claude fails closed on CLI-only installs, incompatible versions, unsafe roots and pre-existing project paths', local, async t => {
