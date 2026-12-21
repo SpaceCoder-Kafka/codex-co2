@@ -413,3 +413,22 @@ textarea:disabled { color: #aaa; }
 .compose-attachment-document canvas { max-height: 440px; max-width: 760px; width: auto; }
 .compose-attachment-text { margin: 0; padding: 7px; height: 100%; overflow: hidden; font: 5px/1.5 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; color: #555; }
 #attach-button { font-size: 22px; line-height: 1; margin-right: auto; }
+
+/* Inline, room-authorized assistant previews */
+.inline-visual { display: block; width: 100%; min-width: 0; margin: 14px 0; }
+.visual-frame { display: block; width: 100%; height: 96px; border: 0; border-radius: 8px; background: transparent; }
+.visual-status { margin: 8px 0; color: #626870; font-size: 14px; }
+.visual-retry { margin-inline-start: 8px; padding: 3px 9px; font: inherit; }
+.source-disabled { color: #626870; }
+.source-access-note { color: #626870; font-size: 13px; line-height: 1.5; margin-top: 4px; }
+.file-icon.source-icon { font: 600 .76em ui-monospace, Menlo, Consolas, monospace; }
+.source-preview { display: block; min-width: 0; }
+.source-header { display: flex; align-items: baseline; gap: 4px 12px; flex-wrap: wrap; margin-bottom: 9px; }
+.source-name { overflow-wrap: anywhere; font-size: 13px; }
+.source-version { color: #626870; font-size: 12px; }
+.source-body { position: relative; display: grid; grid-template-columns: auto 1fr; max-height: min(52vh, 420px); overflow: auto; border-radius: 8px; background: #f7f8fa; overscroll-behavior: contain; }
+.source-body > span { display: block; white-space: pre; font: 12px/20px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; tab-size: 2; }
+.source-body .source-gutter { position: sticky; left: 0; width: 6.5ch; contain: size; overflow: hidden; background: #eef1f5; padding-inline: .6ch; text-align: end; color: #667085; user-select: none; z-index: 1; box-sizing: content-box; }
+.source-code { padding: 0 12px; min-width: max-content; }
+.source-target:empty::after { content: ' '; }
+.source-target { background: #ffebaa; color: inherit; box-shadow: 0 0 0 2px #ffebaa; }

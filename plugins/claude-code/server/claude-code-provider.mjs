@@ -20,7 +20,7 @@ import { ATTACHMENT_CHUNK_BYTES } from './host-protocol.mjs';
 export const CLAUDE_CODE_PROVIDER = Object.freeze({ id: 'claude-code', name: 'Claude Code', version: '0.3.0' });
 export const CLAUDE_CODE_CAPABILITIES = Object.freeze({
   'sessions.list': 'full', 'sessions.import': 'none', 'read.messages': 'full', 'read.phases': 'none', 'read.commands': 'full', 'read.tools': 'full',
-  'read.diffs': 'none', 'read.plans': 'none', 'read.images': 'partial', 'read.files': 'partial', 'read.turn-timing': 'none',
+  'read.diffs': 'none', 'read.plans': 'none', 'read.images': 'partial', 'read.files': 'partial', 'read.source': 'none', 'read.visual': 'none', 'read.turn-timing': 'none',
   'read.history-truncation': 'full', 'deliver.text': 'full', 'deliver.attachments': 'full', 'deliver.author-binding': 'full',
   'deliver.wake-idle': 'full', 'deliver.confirm': 'full', 'deliver.in-place-reply': 'partial', 'control.approval-pending': 'none',
   'control.peer-cannot-approve': 'full', 'lifecycle.closed-notice': 'full',

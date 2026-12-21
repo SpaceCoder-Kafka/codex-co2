@@ -30,6 +30,10 @@ test('published service dependency closure is exact while notices retain browser
   assert.ok(names.includes('node_modules/pdfjs-dist'));
   assert.ok(names.includes('node_modules/ws'));
   assert.ok(!names.includes('node_modules/esbuild'));
+  assert.ok(!names.includes('node_modules/playwright-core'));
+  for (const name of ['@observablehq/plot', 'linkedom', '@jitl/quickjs-singlefile-browser-release-sync', 'quickjs-emscripten-core']) {
+    assert.ok(names.includes('node_modules/' + name), name);
+  }
   assert.ok(!names.some(name => name.startsWith('node_modules/@esbuild/')));
   const unreviewed = structuredClone(lock); unreviewed.packages[''].devDependencies['new-browser-library'] = '1.0.0';
   assert.throws(() => distributionDependencyEntries(unreviewed), /Unreviewed browser-build dependency root/);

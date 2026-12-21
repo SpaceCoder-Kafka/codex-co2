@@ -2247,3 +2247,22 @@ test('adding LAN access to a public share uses its own lifetime, and unrelated p
   assert.deepEqual(page.sent.at(-1), { type: 'share', threadId: pub.threadId, ownerName: pub.ownerName, intranetOnly: true,
     lanAddress: '192.168.40.20', inviteLifetime: '1d' });
 });
+
+test('source policy is independent per shared address and changes only after a host confirmation', () => {
+  const page = browser(), r = { ...room(), canConfigureSource: true, sourceEnabled: false, intranetOnly: false };
+  const lan = { ...r, roomId: 'lan-id', intranetOnly: true, sourceEnabled: true };
+  const toggles = () => page.nodes().filter(n => n.getAttribute('aria-describedby')?.startsWith('source-hint-'));
+  page.receive(lanState({ rooms: [r, lan] }));
+  const [a, b] = toggles();
+  assert.match(a.getAttribute('aria-label'), /公网.*允许查看源码/);
+  assert.match(b.getAttribute('aria-label'), /内网.*允许查看源码/);
+  assert.equal(a.getAttribute('aria-pressed'), 'false');
+  assert.equal(b.getAttribute('aria-pressed'), 'true');
+  b.onclick();
+  assert.deepEqual(page.sent.at(-1), { type: 'set-source-access', roomId: lan.roomId, enabled: false });
+  assert.equal(b.getAttribute('aria-pressed'), 'true');
+  a.onclick();
+  assert.deepEqual(page.sent.at(-1), { type: 'set-source-access', roomId: r.roomId, enabled: true });
+  page.receive(lanState({ rooms: [room()] }));
+  assert.equal(toggles().length, 0);
+});

@@ -93,6 +93,9 @@ async function fixture(t, { lan = false } = {}) {
       listThreads: async () => [], selectThread: async () => {}, close() {},
       rpcFactory: async () => {
         const rpc = new EventEmitter(), turns = [];
+        if (network.source) turns.push({ id: 'answer', status: 'completed', items: [
+          { id: 'citation', type: 'agentMessage', text: '[source](file:' + network.source + '#L1)' },
+        ] });
         network.sessions = (network.sessions ?? 0) + 1;
         if (network.switchable) {
           rpc.canConfigureLocalUploads = () => true;
@@ -110,7 +113,7 @@ async function fixture(t, { lan = false } = {}) {
             return { turn: { id: turn.id, clientUserMessageId: item.id } };
           }
           assert.ok(['thread/read', 'thread/resume'].includes(method));
-          return { thread: { id: params.threadId, name: 'Synthetic public room', status: { type: 'idle' }, turns: structuredClone(turns) } };
+          return { thread: { id: params.threadId, name: 'Synthetic public room', cwd: network.source && path.dirname(network.source), status: { type: 'idle' }, turns: structuredClone(turns) } };
         };
         return rpc;
       },
@@ -319,6 +322,10 @@ test('public and LAN shares coexist, reject each other’s invitations and survi
 test('add a public invitation to a live LAN conversation without replacing the link, guest, approval or host session', { timeout: 30000 }, async t => {
   const { service, network, state, action, share, peer, send, calls } = await mixedFixture(t);
   const threadId = 'both';
+  const project = await fs.realpath(await fs.mkdtemp('/tmp/co2-mixed-project-'));
+  t.after(() => fs.rm(project, { recursive: true, force: true }));
+  network.source = path.join(project, 'demo.mjs');
+  await fs.writeFile(network.source, 'synthetic LAN source');
   await action({ type: 'set-share-limit', shareLimit: 1 }, 'settings-result');
   await service.setBackgroundEnabled(true);
   const lan = await share(threadId, true), link = lan.view().inviteUrl, expires = lan.inviteExpiresAt;
@@ -342,6 +349,20 @@ test('add a public invitation to a live LAN conversation without replacing the l
   assert.equal(inside.ws.readyState, WebSocket.OPEN);
   for (const key of ['roomId', 'e2eeKey', 'inviteToken', 'admissionScope']) assert.notEqual(shared[key], lan[key]);
   const outside = await join(shared);
+  const source = visitor => visitor.messages.findLast(m => m.payload?.type === 'snapshot')?.payload.items[0].previews?.[0];
+  assert.equal(source(inside).id, undefined);
+  assert.equal(source(outside).id, undefined);
+  await action({ type: 'set-source-access', roomId: lan.roomId, enabled: true, path: network.source }, 'error');
+  assert.equal(lan.view().sourceEnabled, false);
+  send({ type: 'set-source-access', roomId: lan.roomId, enabled: true });
+  const fileId = await until(() => source(inside).id);
+  assert.equal(shared.view().sourceEnabled, false);
+  assert.equal(source(outside).id, undefined);
+  for (const visitor of [inside, outside]) visitor.ws.send(JSON.stringify({ type: 'file-request', fileId }));
+  const chunk = await until(() => inside.messages.find(m => m.payload?.type === 'file-chunk'));
+  assert.equal(Buffer.from(chunk.payload.data, 'base64').toString(), 'synthetic LAN source');
+  await until(() => outside.messages.find(m => m.payload?.type === 'file-unavailable'));
+  assert.ok(!outside.messages.some(m => m.payload?.type === 'file-chunk'));
   assert.equal(state().history.filter(entry => entry.threadId === threadId).length, 2);
   await action({ type: 'reshare', threadId }, 'error');
   for (const room of [lan, shared]) {

@@ -324,3 +324,30 @@ test('the picker reaches Codex through its provider with the same IDs and total,
   assert.deepEqual(await base.selectThread(THREAD, {}), { legacy: true }, 'without the provider Co² uses the attached Desktop directly');
 });
 
+
+test('Codex hub negotiates fresh preview-only reads and fails closed when the full project path changes', { skip: !posix }, async t => {
+  const { codex, connection, runtimeDir } = await setup(t);
+  const root = fs.realpathSync(path.dirname(runtimeDir)), file = path.join(root, 'app.mjs');
+  fs.writeFileSync(file, 'first');
+  let project = root;
+  codex.projectPath = () => project;
+  codex.turns.at(-1).items.at(-1).text = '[file](file:' + file + '#L23)';
+  const session = await openHostSession(connection, THREAD);
+  t.after(() => session.close());
+  const view = await session.read(), source = view.turns.flatMap(t => t.items).flatMap(i => i.attachments ?? []).find(a => a.display?.preview === 'source');
+  assert.ok(source, JSON.stringify(view));
+  assert.equal(view.sourceAvailable, true);
+  assert.equal(source.display.preview, 'source');
+  assert.equal(source.display.line, 23);
+  const read = () => session.readAttachment(source.ref, { representation: 'preview' });
+  assert.equal((await read()).bytes.toString(), 'first');
+  fs.writeFileSync(file, 'edited');
+  assert.equal((await read()).bytes.toString(), 'edited');
+  await assert.rejects(session.readAttachment(source.ref, { representation: 'original' }));
+  project = path.dirname(root);
+  await assert.rejects(read());
+  assert.equal((await session.read()).sourceAvailable, undefined);
+  project = root;
+  assert.equal((await session.read()).sourceAvailable, undefined);
+  await assert.rejects(read());
+});

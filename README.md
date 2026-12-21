@@ -40,7 +40,7 @@ brew tap SpaceCoder-Kafka/tap && brew install --cask SpaceCoder-Kafka/tap/codex-
 
 - **和同一个 Agent 结对编程。** 同事跟着对话进展，直接补充上下文或给出下一步指令。
 - **交接工作不丢上下文。** 点「导入到其他Agent」，在本机 Co² 选择 Codex、Claude Code 或 DeepSeek Harness，就能用独立副本继续对话。
-- **现场评审。** 评审者在浏览器中跟进回复和附件，工具审批仍由你掌控。
+- **现场评审。** 评审者可在浏览器中跟进回复和附件、操作 Codex 图表，或在你为本次共享开启源码访问后查看引用文件，工具审批仍由你掌控。
 
 | | 屏幕共享 | 复制粘贴对话 | **Codex Co²** |
 | --- | --- | --- | --- |

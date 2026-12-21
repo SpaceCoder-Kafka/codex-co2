@@ -1426,6 +1426,25 @@ ws.onmessage = event => {
     else if (pendingShare && current?.state === 'online') notice('正在生成邀请…');
   }
 };
+function sourcePolicy(room, showRoomTitle) {
+  const row = el('div', null, 'policy-row room-upload-policy source-policy'), description = el('div');
+  const title = room.title + ' · ' + scopeBadge(room.intranetOnly).textContent;
+  const label = el('strong', t('允许查看源码'));
+  if (showRoomTitle) label.append(el('span', ' · ' + title, 'upload-policy-title'));
+  const hint = el('p', t('浏览器访客可查看助手引用的项目代码和配置文件全文。关闭后无法收回已查看的内容。'), 'muted');
+  hint.id = 'source-hint-' + room.roomId;
+  description.append(label, hint);
+  const enabled = room.sourceEnabled === true;
+  const toggle = button(enabled ? '已开启' : '已关闭', () => {
+    if (!toggle.disabled) send({ type: 'set-source-access', roomId: room.roomId, enabled: !enabled });
+  }, 'policy-toggle');
+  toggle.setAttribute('aria-pressed', String(enabled));
+  toggle.setAttribute('aria-label', t('{title}：允许查看源码', { title }));
+  toggle.setAttribute('aria-describedby', hint.id);
+  toggle.disabled = disconnected || (!enabled && room.state !== 'online');
+  row.append(description, toggle);
+  return row;
+}
 function desktopUploadPolicy(room, showRoomTitle) {
   const row = el('div', null, 'policy-row room-upload-policy'), description = el('div');
   const configurable = room.canConfigureDesktopUploads === true;
@@ -1602,7 +1621,9 @@ function renderRooms(m) {
   }
   const attachmentRooms = visible.filter(room => room.state !== 'revoked' && (room.canConfigureDesktopUploads === false
     || room.canConfigureDesktopUploads === true && typeof room.desktopUploads === 'boolean'));
-  $('#room-policies').replaceChildren(...attachmentRooms.map(room => desktopUploadPolicy(room, attachmentRooms.length > 1)));
+  const sourceRooms = visible.filter(room => room.state !== 'revoked' && room.canConfigureSource === true);
+  $('#room-policies').replaceChildren(...attachmentRooms.map(room => desktopUploadPolicy(room, attachmentRooms.length > 1)),
+    ...sourceRooms.map(room => sourcePolicy(room, visible.length > 1)));
   if (!visible.length) {
     if (!hasRecoveryRequests && !waiting.length) {
       $('#rooms').append(emptyState.cloneNode(true)); i18n.apply();

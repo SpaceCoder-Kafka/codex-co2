@@ -16,7 +16,7 @@ Co² 是服务端，插件主动连接。这样 Desktop 不需要开放任何端
 1. Co² 在 `127.0.0.1` 的随机端口监听，并把连接信息写入运行目录里的 `host-hub.json`：
 
    ```json
-   { "protocol": "co2-host/1", "port": 49152, "token": "<64 位十六进制>", "generation": "<uuid>", "extensions": ["sessions.import"] }
+   { "protocol": "co2-host/1", "port": 49152, "token": "<64 位十六进制>", "generation": "<uuid>", "extensions": ["sessions.import", "read.source", "read.visual"] }
    ```
 
    运行目录必须是当前用户私有的目录（POSIX 上为 `0700`），文件为 `0600`。macOS 上运行目录是 `~/Library/Application Support/Codex Co²/.coop`，Windows 上是 `%LOCALAPPDATA%\Codex Co2\.coop`，可以用环境变量 `CO2_RUNTIME_DIR` 指定。
@@ -58,6 +58,8 @@ Co² 是服务端，插件主动连接。这样 Desktop 不需要开放任何端
 | `read.plans` | | 执行计划 |
 | `read.images` | | 会话中的图片 |
 | `read.files` | | 会话中引用的文件 |
+| `read.source` | 扩展 | 助手引用的项目代码和配置，只读 |
+| `read.visual` | 扩展 | 助手引用的会话内 HTML 图表 |
 | `read.turn-timing` | | 回合用时 |
 | `read.history-truncation` | | 标注只读到了部分历史 |
 | `deliver.text` | 是 | 投递文字消息 |
@@ -155,8 +157,21 @@ Co² 只调用插件声明为 `full` 或 `partial` 的能力对应的方法和�
 - 消息正文只拒绝 NUL 字符，其他控制字符原样保留。
 - 消息的可选字段：`via`（`chatgpt` 或 `other-chat`，表示从其他聊天转来）、`presentation`（`{ kind: "question_reply", replies: [{ question, answer }] }`，问答卡片）、`imageIndices`（用户消息里图片对应的占位顺序）。
 - 用户消息可使用 `displayOnly: true` 表示正文经过展示转换且缺少可核实的原始输入，不能据此匹配投递回执或确定作者。该字段不与 `inputId` 或 `inputDigest` 同时出现。
-- 附件的可选 `display`：`index`、`syntax`（`image` 或 `link`）、`linkIndex`、`label` 指出附件在 Markdown 中的位置和链接文字；`url`（仅 `http(s)`）是远程图片地址；`fileKind`（`download`、`text`、`markdown`、`table`、`pdf`、`xlsx`、`docx`、`pptx`、`video`、`audio`）是展示类型；`previewRef` 指向为这个文件做预览的图片。
+- 附件的可选 `display`：`index`、`syntax`（`image`、`link` 或扩展的 `visual`）、`linkIndex`、`label` 指出附件在 Markdown 中的位置和链接文字；`url`（仅 `http(s)`）是远程图片地址；`fileKind`（`download`、`text`、`markdown`、`table`、`pdf`、`xlsx`、`docx`、`pptx`、`video`、`audio`）是展示类型；`previewRef` 指向为这个文件做预览的图片。
 - 插件不得在视图中放入思考过程、子 Agent 内容、钩子输出、凭据或其他会话的内容。
+
+### 助手引用的只读预览
+
+接入点和插件都支持对应扩展及 `read.files` 时，插件可以在助手消息的 `kind: "file"` 附件中使用以下字段。未协商成功时省略这类引用，不能改为普通附件或原件。
+
+| 用途 | `display.preview` | `display.syntax` | 其他字段 |
+| --- | --- | --- | --- |
+| 项目代码和配置 | `source` | `link` | 可选 `line` 是从 1 开始的原引用行 |
+| 可视化 | `visual` | `visual` | 与 Markdown 图片、链接分别计数 |
+
+两者的 `display.fileKind` 都是 `text`。必须提供 `index`，从 0 开始。禁止附加 `previewRef`、`linkIndex`、`url` 或文件路径。请求通过现有 `session/readAttachment` 传递不透明的 `ref`，只接受 `representation: "preview"`。Codex 插件每次从偏移 0 读取至多 1 MiB，返回 UTF-8 纯文本，超限返回 `preview_too_large`。不跨请求缓存源码。
+
+支持 `read.source` 的插件在可核实本地项目根时返回视图字段 `sourceAvailable: true`。插件在读取前后核对项目根，拒绝越界或受保护文件。图表独立核对所属会话的可视化目录。核心按共享维护默认关闭的源码开关和可见引用标识，仅向已准入的浏览器下发 `previews`。关闭、移除引用或断开时撤销对应权限，分块发送时持续复核。原件、导入及两个 Agent 快照版本均排除这类预览。
 
 ## 安全边界
 

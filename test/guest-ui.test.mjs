@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import MarkdownIt from 'markdown-it';
+import { ensureWebAssets } from '../scripts/build-web.mjs';
 import { e2ee } from '../lib/e2ee.mjs';
 
 // Exercise the real browser script with synthetic UI/transport only. These tests
@@ -39,11 +40,21 @@ class Element {
     return this.tag === 'pre' && this.parentNode?.className === 'code-block' ? this : this.parentNode?.closest(selector);
   }
   querySelectorAll(selector) {
+    if (['[data-visual-id]', '[data-visual-placeholder]'].includes(selector)) {
+      const attr = selector.includes('placeholder') ? 'visualPlaceholder' : 'visualId';
+      return this.children.flatMap(child => child.dataset[attr] ? [child] : child.querySelectorAll(selector));
+    }
     if (selector === '.code-block') return nodesByClass(this, 'code-block');
     assert.equal(selector, '[data-message-id], [data-plan-for]');
     return this.children.flatMap(child => child.dataset.messageId || child.dataset.planFor ? [child] : child.querySelectorAll(selector));
   }
+  querySelector(selector) {
+    if (selector === '[data-math], [data-mermaid], code[class]') return null;
+    assert.equal(selector, '.source-body');
+    return nodesByClass(this, 'source-body')[0];
+  }
   append(...children) {
+    children = children.map(child => typeof child === 'string' ? Object.assign(new Element('#text'), { textContent: child }) : child);
     for (const child of children.flatMap(child => child.tag === '#fragment' ? child.children : [child])) {
       Object.defineProperty(child, 'parentNode', { value: this, configurable: true });
       this.children.push(child);
@@ -79,7 +90,7 @@ function nodesByClass(node, name) {
   return [...(node.className?.split(' ').includes(name) ? [node] : []), ...node.children.flatMap(child => nodesByClass(child, name))];
 }
 
-function browser({ storage = new Map(), persistentStorage = new Map(), storageBlocked = false, sessionStorageBlocked = false, viewport = null, notification = null, focused = true, markdown = false, inviteRecovery = false, previewLoader = undefined, ResizeObserver,
+function browser({ storage = new Map(), persistentStorage = new Map(), storageBlocked = false, sessionStorageBlocked = false, viewport = null, notification = null, focused = true, markdown = false, inlineScript, inviteRecovery = false, previewLoader = undefined, ResizeObserver,
   invitation: requestedInvitation = `#room=synthetic-room&invite=${'x'.repeat(43)}`, rawInvitation = false, e2eeLoaded = true } = {}) {
   const invitation = rawInvitation ? requestedInvitation : withKey(requestedInvitation);
   const urls = { created: [], revoked: [] };
@@ -198,6 +209,10 @@ function browser({ storage = new Map(), persistentStorage = new Map(), storageBl
         setItem: (key, value) => { if (storageBlocked) throw new Error('Storage blocked'); persistentStorage.set(key, value); } },
     },
   };
+  if (inlineScript) {
+    context.requestAnimationFrame = callback => schedule(callback, 16);
+    vm.runInNewContext(inlineScript, context);
+  }
   vm.runInNewContext(imageScript, context);
   if (markdown) { context.window.markdownit = MarkdownIt; vm.runInNewContext(markdownScript, context); }
   vm.runInNewContext(notificationScript, context);
@@ -2721,4 +2736,38 @@ test('a host that cannot prove the invitation key, or reports a failed handshake
   const reported = browser(), guest = reported.join({ admitted: false });
   guest.receive({ type: 'e2ee-failed' });
   assert.equal(reported.elements['connection-label'].textContent, '加密连接失败');
+});
+
+test('browser previews use no original, re-open with a new read, and remove visible and pending code on revocation', async () => {
+  await ensureWebAssets();
+  const inlineScript = fs.readFileSync(new URL('../public/vendor/inline-previews.js', import.meta.url), 'utf8');
+  const page = browser({ markdown: true, inlineScript }), socket = page.join();
+  const root = page.elements.messages, fileId = 'e'.repeat(64);
+  const preview = { preview: 'source', name: 'app.mjs', label: '查看入口', kind: 'text', line: 2, index: 0, syntax: 'link' };
+  const update = (revision, enabled) => socket.receive({ type: 'data', payload: {
+    type: 'snapshot', status: 'idle', revision, capabilities: ['file-original'],
+    items: [{ id: 'a', role: 'assistant', text: '[查看入口](file:/synthetic/app.mjs#L2)', previews: [{ ...preview, ...(enabled && { id: fileId }) }] }],
+  } });
+  const result = text => socket.receive({ type: 'data', payload: { type: 'file-chunk', fileId, mime: 'text/plain; charset=utf-8',
+    total: 1, index: 0, data: Buffer.from(text).toString('base64') } });
+  const click = () => nodesByClass(root, 'file-link')[0].trigger('click');
+  update(1, false);
+  assert.match(root.textContent, /查看入口（第 2 行）.*未开放源码/);
+  assert.doesNotMatch(root.textContent, /synthetic|file:/);
+  update(2, true);
+  assert.equal(nodesByClass(root, 'file-download').length, 0);
+  assert.equal(socket.sent.some(message => message.type === 'file-request'), false);
+  click();
+  assert.deepEqual(socket.sent.at(-1), { type: 'file-request', fileId });
+  result('first\nsecond\nthird');
+  assert.equal(nodesByClass(root, 'source-target')[0].textContent, 'second');
+  assert.match(root.textContent, /行号可能已变化/);
+  click(); assert.doesNotMatch(root.textContent, /second/);
+  click(); result('only new line');
+  assert.match(root.textContent, /行已不存在/);
+  assert.match(root.textContent, /only new line/);
+  assert.equal(socket.sent.filter(m => m.type === 'file-request').length, 2);
+  update(3, false); assert.doesNotMatch(root.textContent, /only new line/);
+  update(4, true); click(); update(5, false); result('late reply');
+  assert.doesNotMatch(root.textContent, /late reply/);
 });

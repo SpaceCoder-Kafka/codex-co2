@@ -40,6 +40,9 @@ test('catalog paginates all metadata, searches bound literal text, and never ret
   } while (cursor !== null);
   assert.equal(ids.size, 206); assert.ok(!ids.has(archived));
   assert.equal(await f.catalog.contains(archived), false); assert.equal(await f.catalog.contains(special), true);
+  assert.equal(await f.catalog.projectFor(archived), null);
+  assert.equal(await f.catalog.projectFor('invalid'), null);
+  assert.equal(await f.catalog.projectFor(special), '/synthetic/project');
   assert.equal(await f.catalog.titleFor(archived), null);
   assert.equal(await f.catalog.titleFor(special), "Literal ' OR 1=1 --");
   assert.deepEqual((await f.catalog.list({ search: "' OR 1=1 --" })).threads.map(t => t.id), [special]);

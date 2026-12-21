@@ -10,7 +10,7 @@ export const DEEPSEEK_PROVIDER = Object.freeze({ id: 'deepseek-harness', name: '
 export const DEEPSEEK_CAPABILITIES = Object.freeze({
   'sessions.list': 'full', 'sessions.import': 'full', 'read.messages': 'full', 'read.phases': 'none',
   'read.commands': 'partial', 'read.tools': 'partial', 'read.diffs': 'partial', 'read.plans': 'full',
-  'read.images': 'partial', 'read.files': 'partial', 'read.turn-timing': 'full', 'read.history-truncation': 'full',
+  'read.images': 'partial', 'read.files': 'partial', 'read.source': 'none', 'read.visual': 'none', 'read.turn-timing': 'full', 'read.history-truncation': 'full',
   'deliver.text': 'full', 'deliver.attachments': 'partial', 'deliver.author-binding': 'full',
   'deliver.wake-idle': 'full', 'deliver.confirm': 'full', 'deliver.in-place-reply': 'partial',
   'control.approval-pending': 'full', 'control.peer-cannot-approve': 'full', 'lifecycle.closed-notice': 'full',

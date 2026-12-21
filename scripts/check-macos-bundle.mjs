@@ -4,7 +4,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { publicSource, verifyBundledClaudePlugin } from './public-source.mjs';
-import { readWebAssets } from '../lib/web-assets.mjs';
+import { readWebAssets, inlinePreviewAssets } from '../lib/web-assets.mjs';
 import { CLOUDFLARED_MACOS, validateCloudflaredMacOSProvenance } from './cloudflared-macos.mjs';
 import { validateNodeMacOSDerivation, probeNodeMacOS, macOSExecutionMode, nativeMacOSArchitecture, runtimeVersionMacOS } from './node-macos.mjs';
 import { assertProductionDependencies } from './production-dependencies.mjs';
@@ -101,6 +101,7 @@ if (Object.hasOwn(manifest.source.files, 'lib/web-assets.mjs')) {
   const assets = await readWebAssets(publicDir, true);
   const assetManifest = JSON.parse(await fs.readFile(path.join(publicDir, 'vendor/asset-manifest.json'), 'utf8'));
   const required = ['/vendor/previews.mjs', '/vendor/office.worker.mjs', '/vendor/xlsx.worker.mjs', '/vendor/rich-render.js', '/vendor/pdf.worker.mjs', '/rich-render.html'];
+  if (Object.hasOwn(manifest.source.files, 'public/visual-worker.mjs')) required.push(...inlinePreviewAssets);
   if (required.some(url => !Object.hasOwn(assets, url)) || !/^[a-f0-9]{64}$/.test(assetManifest.sourceSHA256 ?? '')
       || Object.keys(assetManifest.files).sort().join('\0') !== Object.keys(assets).sort().join('\0')) throw new Error('Incomplete preview resource manifest');
   for (const [url, [file]] of Object.entries(assets)) {

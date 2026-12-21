@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import MarkdownIt from 'markdown-it';
+import { installPreviewMarkup } from '../lib/preview-markup.mjs';
 
 class Node {
   constructor(tag = '#text') { this.tag = tag; this.children = []; this.attrs = {}; this.value = ''; }
@@ -13,7 +14,7 @@ class Node {
   get textContent() { return this.value + this.children.map(n => n.textContent).join(''); }
 }
 const document = { createElement: tag => new Node(tag), createTextNode(text) { const node = new Node(); node.textContent = text; return node; } };
-const window = { markdownit: MarkdownIt };
+const window = { markdownit: MarkdownIt, Co2Previews: { installPreviewMarkup } };
 vm.runInNewContext(fs.readFileSync(new URL('../public/markdown.js', import.meta.url), 'utf8'), { window, document, URL });
 function render(text) { const node = new Node('div'); window.renderMarkdown(node, text); return node; }
 function all(node, tag) { return [...(node.tag === tag ? [node] : []), ...node.children.flatMap(c => all(c, tag))]; }
@@ -107,4 +108,17 @@ test('an unfinished Mermaid fence stays literal until its closing fence arrives'
   const source = '```mermaid\ngraph TD; A-->B';
   assert.equal(all(render(source), 'pre').some(node => Object.hasOwn(node.attrs, 'data-mermaid')), false);
   assert.equal(all(render(source + '\n```'), 'pre').some(node => Object.hasOwn(node.attrs, 'data-mermaid')), true);
+});
+
+test('visual markers use their own positions and file links never navigate to host paths', () => {
+  const marker = '\ue200visualize\ue202{"path":"/synthetic/visual.html","mode":"wide"}\ue201';
+  const text = marker.slice(0, -1) + '\n\n' + marker + '\n\n[入口](file:/synthetic/file.mjs#L319) [配置](/project/config.json)';
+  const calls = [], node = new Node('div');
+  window.renderMarkdown(node, text, { renderFile(parent, index, syntax, context) {
+    calls.push([syntax, index, context?.spec?.mode]); return syntax === 'visual';
+  } });
+  assert.deepEqual(calls, [['visual', 1, 'wide'], ['link', 0, undefined], ['link', 1, undefined]]);
+  assert.doesNotMatch(node.textContent, /synthetic|file:|\ue200/);
+  assert.ok(all(node, 'a').every(link => !link.attrs.href));
+  assert.match(render('~~~html\n' + marker + '\n~~~').textContent, /visualize/);
 });

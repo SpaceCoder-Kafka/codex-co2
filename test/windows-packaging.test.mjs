@@ -59,12 +59,13 @@ test('Windows static bundle checks accept listed preview outputs but reject tamp
   const pe = Buffer.alloc(128); pe.write('MZ'); pe.writeUInt32LE(64, 60); pe.write('PE\0\0', 64); pe.writeUInt16LE(0x8664, 68);
   for (const name of ['CodexCo2.exe', 'resources/runtime/node.exe', 'resources/runtime/cloudflared.exe', 'WebView2Loader.dll']) await put(name, pe);
   const sourceFiles = {};
-  for (const name of ['lib/web-assets.mjs', 'public/images.js', 'public/rich-render.html', 'lib/windows-updates.mjs', 'bin/windows-updater.mjs']) {
+  for (const name of ['lib/web-assets.mjs', 'public/images.js', 'public/rich-render.html', 'public/visual-worker.mjs', 'public/visual-render.html', 'lib/windows-updates.mjs', 'bin/windows-updater.mjs']) {
     const bytes = 'synthetic source: ' + name; await put('resources/service/' + name, bytes); sourceFiles[name] = sha256(bytes);
   }
   const assets = {}, assetFiles = {};
-  for (const name of ['vendor/previews.mjs', 'vendor/office.worker.mjs', 'vendor/xlsx.worker.mjs', 'vendor/rich-render.js', 'vendor/pdf.worker.mjs', 'rich-render.html']) {
-    const bytes = name === 'rich-render.html' ? 'synthetic source: public/rich-render.html' : 'synthetic generated: ' + name;
+  for (const name of ['vendor/previews.mjs', 'vendor/office.worker.mjs', 'vendor/xlsx.worker.mjs', 'vendor/rich-render.js', 'vendor/pdf.worker.mjs', 'rich-render.html',
+    'vendor/inline-previews.js', 'vendor/visual-worker.mjs', 'vendor/visual-render.js', 'visual-render.html']) {
+    const bytes = name.endsWith('.html') ? 'synthetic source: public/' + name : 'synthetic generated: ' + name;
     await put('resources/service/public/' + name, bytes); assets['/' + name] = name; assetFiles['/' + name] = sha256(bytes);
   }
   const assetManifest = { version: 1, sourceSHA256: 'a'.repeat(64), assets, files: assetFiles };
@@ -101,6 +102,10 @@ test('Windows static bundle checks accept listed preview outputs but reject tamp
   await put('resources/service/public/images.js', 'modified raw source'); await saveBundle();
   assert.match(check().stderr, /Unreviewed Windows service source/);
   await put('resources/service/public/images.js', 'synthetic source: public/images.js');
+  const worker = '/vendor/visual-worker.mjs', digest = assetManifest.files[worker];
+  delete assetManifest.assets[worker]; delete assetManifest.files[worker]; await saveAssets(); await saveBundle();
+  assert.match(check().stderr, /Incomplete preview resource manifest/);
+  assetManifest.assets[worker] = worker.slice(1); assetManifest.files[worker] = digest;
   delete assetManifest.assets['/vendor/xlsx.worker.mjs']; delete assetManifest.files['/vendor/xlsx.worker.mjs']; await saveAssets(); await saveBundle();
   assert.match(check().stderr, /Incomplete preview resource manifest/);
 });

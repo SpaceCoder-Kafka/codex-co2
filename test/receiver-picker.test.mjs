@@ -211,7 +211,7 @@ test('receiver credential, generation, sealed requests, Origin check and fresh-s
   assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
   assert.notEqual(d.token, hub.token);
   const host = await readHubDescriptor(runtimeDir);
-  assert.deepEqual(host.extensions, ['sessions.import']);
+  assert.deepEqual(host.extensions, ['sessions.import', 'read.source', 'read.visual']);
   assert.equal(host.key, undefined);
   const post = async headers => {
     const res = await fetch('http://127.0.0.1:' + hub.port + RECEIVER_PATH, { method: 'POST', body: '{"method":"targets"}',

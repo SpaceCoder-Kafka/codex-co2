@@ -11,7 +11,7 @@ import { ScopedThread } from '../lib/scoped-thread.mjs';
 import { DesktopRpcClient } from '../lib/desktop-ipc.mjs';
 import { SharedRoom, secret } from '../lib/host.mjs';
 import { startRelay } from '../lib/relay.mjs';
-import { claimReceiverImport, importWindowChunks } from '../lib/import-handoff.mjs';
+import { claimReceiverImport, importWindowChunks, importManifestFromGuestView } from '../lib/import-handoff.mjs';
 import { IMAGE_CHUNK_BYTES } from '../lib/thread-images.mjs';
 import { sealedGuest } from './helpers/e2ee-peers.mjs';
 import { e2ee } from '../lib/e2ee.mjs';
@@ -142,10 +142,11 @@ async function relayFixture(t, source = seed()) {
       threadId: THREAD, rpcFactory: async () => rpc }).start();
     rooms.push(room); return { room, rpc };
   }
-  async function join(room, admit = true) {
+  async function join(room, admit = true, agent = false) {
     const ws = new WebSocket(relay.url.replace('http:', 'ws:') + '/guest', { origin: relay.url }), messages = [];
     const peer = { ws, messages, send: payload => ws.send(JSON.stringify(payload)) }; peers.push(peer);
-    const encryption = sealedGuest(ws, { key: room.e2eeKey });
+    const encryption = sealedGuest(ws, { key: room.e2eeKey, agent });
+    peer.raw = encryption.raw;
     ws.on('message', b => messages.push(JSON.parse(b))); ws.on('error', () => {}); await once(ws, 'open');
     peer.send({ type: 'join', roomId: room.roomId, inviteToken: room.inviteToken, name: 'Synthetic viewer' });
     const pending = await until(() => messages.find(m => m.type === 'pending')); peer.guestId = pending.guestId;
@@ -270,4 +271,126 @@ test('revoking admission while an activity read completes suppresses all detail 
   await until(() => readFinished); await until(() => peer.messages.find(m => m.type === 'revoked'));
   assert.equal(peer.messages.some(m => m.payload?.type === 'activity-chunk'), false);
   assert.equal(room.imageTransfers.size, 0);
+});
+
+async function previewRoom(t) {
+  const h = await relayFixture(t), cwd = await fs.realpath(h.dir);
+  const code = path.join(cwd, '合成 app.mjs'), markdown = path.join(cwd, 'README.md');
+  await fs.writeFile(code, 'first synthetic version');
+  await fs.writeFile(markdown, 'ordinary synthetic report');
+  await fs.writeFile(path.join(cwd, 'package.json'), '{}');
+  await fs.writeFile(path.join(cwd, 'a.yaml'), 'hello: world');
+  const url = name => encodeURI(path.join(cwd, name).replaceAll('\\', '/'));
+  const link = 'file://' + (process.platform === 'win32' ? '/' : '') + url('合成 app.mjs');
+  const text = '[入口](' + link + '#L319) [配置](' + url('package.json') + ') [配置](' + url('a.yaml') + ') [说明](' + url('README.md') + ')';
+  const thread = { ...seed([
+    { id: 'input', type: 'userMessage', content: [{ type: 'text', text: 'uploaded' }, { type: 'localFile', path: code }] },
+    { id: 'answer', type: 'agentMessage', text },
+  ]), cwd };
+  const { room, rpc } = await h.makeRoom(thread);
+  const peer = await h.join(room);
+  const snapshot = () => peer.messages.findLast(m => m.payload?.type === 'snapshot').payload;
+  const refs = () => snapshot().items.find(item => item.role === 'assistant')?.previews;
+  const request = async (fileId, options = {}, visitor = peer) => {
+    const index = visitor.messages.length;
+    visitor.send({ type: 'file-request', fileId, ...options });
+    return until(() => visitor.messages.slice(index).find(m => m.payload?.fileId === fileId)?.payload, 'file response');
+  };
+  return { h, cwd, code, room, thread, peer, rpc, snapshot, refs, request };
+}
+
+test('only this room’s admitted browser receives live source grants, never original files, import assets or either Agent view', async t => {
+  const { h, room, thread, peer, code, snapshot, refs, request } = await previewRoom(t);
+  assert.equal(room.view().sourceEnabled, false);
+  assert.deepEqual(refs().map(f => [f.preview, f.line, f.id]), [['source', 319], ['source'], ['source']].map(([p, l]) => [p, l, undefined]));
+  assert.deepEqual(snapshot().items.flatMap(i => i.files ?? []).map(f => f.name), ['合成 app.mjs', 'README.md']);
+  const internal = room.thread.snapshot.items.at(-1).files[0].id;
+  assert.equal(room.thread.hasFile(internal), false);
+  assert.equal((await request(internal)).type, 'file-unavailable');
+  assert.throws(() => room.setSourceAccess(1));
+  room.setSourceAccess(true);
+  const ref = await until(() => refs()[0].id);
+  const read = async id => {
+    const reply = await request(id);
+    assert.equal(reply.type, 'file-chunk');
+    assert.equal(reply.mime, 'text/plain; charset=utf-8');
+    return Buffer.from(reply.data, 'base64').toString();
+  };
+  assert.equal(await read(ref), 'first synthetic version');
+  await fs.writeFile(code, 'second synthetic version');
+  assert.equal(await read(ref), 'second synthetic version');
+  assert.equal(await read(refs()[1].id), '{}');
+  assert.equal(await read(refs()[2].id), 'hello: world');
+  assert.equal((await request(ref, { representation: 'original' })).type, 'file-unavailable');
+  assert.ok(!JSON.stringify(peer.raw).includes('second synthetic version'));
+  assert.ok(!JSON.stringify(peer.raw).includes(ref));
+  const attachments = importManifestFromGuestView(snapshot()).messages.flatMap(m => m.attachments);
+  assert.deepEqual(attachments.map(f => f.name), ['合成 app.mjs', 'README.md']);
+  const agent = await h.join(room, true, true);
+  assert.equal(room.guests.get(agent.guestId).agent, true);
+  for (const view of [agent.snapshot, await (async () => {
+    agent.send({ type: 'snapshot-request', pages: true });
+    return until(() => agent.messages.find(m => m.payload?.capabilities?.includes('message-pages'))?.payload);
+  })()]) {
+    assert.equal(view.items.at(-1).previews, undefined);
+    assert.equal(JSON.stringify(view).includes(ref), false);
+    assert.deepEqual(view.items.at(-1).files.map(f => f.name), ['README.md']);
+  }
+  assert.equal((await request(ref, {}, agent)).type, 'file-unavailable');
+  const { room: other } = await h.makeRoom(thread);
+  const guest = await h.join(other);
+  assert.equal(other.view().sourceEnabled, false);
+  assert.equal((await request(ref, {}, guest)).type, 'file-unavailable');
+  room.setSourceAccess(false); room.setSourceAccess(true);
+  await until(() => refs()[0].id && refs()[0].id !== ref);
+  assert.equal((await request(ref)).type, 'file-unavailable');
+  assert.equal(await read(refs()[0].id), 'second synthetic version');
+  await fs.writeFile(code, Buffer.alloc(1048577, 97));
+  assert.equal((await request(refs()[0].id)).reason, 'preview-too-large');
+  await fs.unlink(code);
+  assert.equal((await request(refs()[0].id)).type, 'file-unavailable');
+});
+
+test('source transfers are cancelled during a pending provider read, ACK wait, reference removal or project change', async t => {
+  const { room, peer, code, rpc, thread, refs, request } = await previewRoom(t);
+  room.setSourceAccess(true);
+  const first = await until(() => refs()[0].id);
+  const original = room.thread.session.readAttachment.bind(room.thread.session);
+  let release;
+  room.thread.session.readAttachment = async (...args) => {
+    const result = await original(...args);
+    await new Promise(resolve => { release = resolve; });
+    return result;
+  };
+  peer.send({ type: 'file-request', fileId: first });
+  await until(() => release);
+  room.setSourceAccess(false); room.setSourceAccess(true);
+  release(); await until(() => !room.imageTransfers.size);
+  room.thread.session.readAttachment = original;
+  const second = await until(() => refs()[0].id && refs()[0].id !== first && refs()[0].id);
+  assert.ok(!peer.messages.some(m => m.payload?.type === 'file-chunk' && m.payload.fileId === first));
+  await fs.writeFile(code, 'a'.repeat(1024 * 1024));
+  peer.send({ type: 'file-request', fileId: second, ack: true });
+  await until(() => room.transferAcks.get(peer.guestId)?.wake, 'ACK backpressure');
+  const sent = room.transferAcks.get(peer.guestId).sent;
+  assert.ok(sent > 0 && sent < Math.ceil(1048576 / IMAGE_CHUNK_BYTES));
+  room.setSourceAccess(false); room.setSourceAccess(true);
+  await until(() => !room.imageTransfers.size);
+  const third = await until(() => refs()[0].id && refs()[0].id !== second && refs()[0].id);
+  assert.equal(peer.messages.filter(m => m.payload?.type === 'file-chunk' && m.payload.fileId === second).length, sent);
+  const item = thread.turns[0].items.at(-1), before = item.text;
+  const change = () => rpc.emit('notification', { method: 'thread/status/changed', params: { threadId: THREAD } });
+  item.text = before + '\n' + 'x'.repeat(70000); change();
+  await until(() => !refs(), 'cropped reference');
+  assert.equal((await request(third)).type, 'file-unavailable');
+  item.text = before; change();
+  const fourth = await until(() => refs()?.[0].id);
+  assert.notEqual(fourth, third);
+  item.text = 'reference removed'; change();
+  await until(() => !refs());
+  assert.equal((await request(fourth)).type, 'file-unavailable');
+  thread.cwd = path.dirname(thread.cwd); item.text = before; change();
+  await until(() => !room.canConfigureSource);
+  assert.equal(room.sourceEnabled, false);
+  assert.throws(() => room.setSourceAccess(true));
 });

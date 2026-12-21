@@ -35,6 +35,7 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
   }, { rootMargin: '200px' }) : null;
 
   function release(state, status) {
+    state.visual?.dispose();
     cacheBytes -= state.cost; state.cost = 0;
     const media = state.media; state.media = null;
     state.dispose?.(); state.dispose = null; state.preview?.remove();
@@ -77,6 +78,8 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
       const box = document.createElement('div'); box.className = 'activity-detail';
       try { state.dispose = renderActivity(box, JSON.parse(state.text), () => states.get(state.id) === state && state.preview === box && canRead()); } catch { box.textContent = '详情格式不受支持。'; }
       state.preview = box;
+    } else if (state.purpose === 'source') {
+      state.preview = window.Co2Previews.sourcePreview(state);
     } else if (state.kind === 'text' && !state.original) {
       const pre = document.createElement('pre'), code = document.createElement('code');
       pre.className = 'file-text-preview'; pre.setAttribute('tabindex', '0'); code.textContent = state.text || '（空文件）';
@@ -120,7 +123,7 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
     return ['DOC', 'DOCX'].includes(format) ? 'word' : ['XLS', 'XLSX', 'CSV', 'TSV'].includes(format) ? 'spreadsheet'
       : ['PPT', 'PPTX'].includes(format) ? 'presentation' : format === 'PDF' ? 'pdf' : 'text';
   }
-  function canDownload(state) { return !state.remoteUrl && (state.kind === 'image' || state.kind !== 'activity' && capabilities().includes('file-original')); }
+  function canDownload(state) { return !state.purpose && !state.remoteUrl && (state.kind === 'image' || state.kind !== 'activity' && capabilities().includes('file-original')); }
   function downloadOriginal(state) {
     if (!canRead() || !canDownload(state)) return;
     let data = state.bytes;
@@ -301,6 +304,7 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
     else panel.replaceChildren();
   }
   function draw(state) {
+    if (state.visual) { state.visual.draw(state.status, state.text, state.problem); return; }
     if (state.kind === 'image') syncImageFileViews(state.id);
     for (const view of state.views) {
       const { button, label, figure, download, panel } = view;
@@ -315,6 +319,9 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
         const loading = ['queued', 'loading'].includes(state.status), expanded = !!state.expanded && canRead();
         const icon = document.createElement('span'); icon.className = 'file-icon'; icon.setAttribute('aria-hidden', 'true');
         icon.dataset.kind = state.kind; icon.dataset.family = fileFamily(state); icon.textContent = view.card ? fileFormat(state) : state.kind === 'image' ? '▧' : '▤';
+        if (state.purpose === 'source') {
+          icon.className += ' source-icon'; icon.textContent = '</>';
+        }
         const name = document.createElement('span'); name.className = 'file-label'; name.textContent = view.card ? state.name : view.displayName;
         if (view.card) {
           const badge = document.createElement('span'); badge.className = 'attachment-file-badge'; badge.textContent = fileFormat(state).slice(0, 4);
@@ -338,11 +345,18 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
           panel.hidden = !expanded && state.status !== 'failed' && !state.previewFailed && !state.problem;
           view.notice.textContent = loading ? (state.kind === 'download' ? '正在准备下载…' : '正在加载预览…')
             : state.problem || (state.status === 'failed' && state.kind === 'download' ? '下载失败。请确认原件仍可用且不超过 32 MiB，再点击下载重试。'
+              : state.status === 'failed' && state.purpose === 'source' ? '无法读取源码。请确认文件仍在共享项目中、为文本且不超过 1 MiB，点击链接重试。'
               : state.status === 'failed' ? '此引用无法预览，可重试或下载原件。'
               : state.kind === 'download' ? capabilities().includes('file-original') ? '此格式暂不支持网页预览，可下载原件查看。' : '此格式暂不支持网页预览，当前连接不支持原件下载。' : '');
           view.notice.hidden = !view.notice.textContent;
           if (state.kind !== 'download' && state.status === 'ready' && canRead() && (expanded || state.preview)) {
-            const preview = mediaPreview(state); preview.hidden = !expanded || !!state.problem; panel.append(preview);
+            const preview = mediaPreview(state); preview.hidden = !expanded || !!state.problem;
+            if (preview.parentNode !== panel) {
+              const body = state.purpose === 'source' && preview.querySelector('.source-body');
+              const top = body?.scrollTop, left = body?.scrollLeft;
+              panel.append(preview);
+              if (top || left) requestAnimationFrame(() => { body.scrollTop = top; body.scrollLeft = left; });
+            }
           }
         }
       } else if (state.status === 'ready' && state.kind === 'image') {
@@ -378,7 +392,7 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
     if (active || !canRead()) return;
     while (queue.length) {
       const state = states.get(queue.shift()); if (!state || state.status !== 'queued') continue;
-      state.original = state.kind !== 'image' && state.kind !== 'activity' && capabilities().includes('file-original');
+      state.original = !state.purpose && state.kind !== 'image' && state.kind !== 'activity' && capabilities().includes('file-original');
       const ack = capabilities().includes('transfer-ack');
       active = { state, chunks: [], bytes: 0, mime: null, total: null, ack, acked: 0, lastAck: 0, ackTimer: null }; state.status = 'loading'; draw(state);
       armTimer();
@@ -450,7 +464,7 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
         state.wasPlaying = state.media ? !state.media.paused : false; state.views = [];
         if (ids.has(id)) continue;
         release(state, 'removed'); states.delete(id);
-        if (active?.state === state) { window.clearTimeout(timer); timer = null; active = null; }
+        if (active?.state === state) { window.clearTimeout(active.ackTimer); window.clearTimeout(timer); timer = null; active = null; }
       }
     },
     render(refs, parent, { inline = false, link = false, attachment = false, card = false } = {}) {
@@ -458,6 +472,8 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
       for (const ref of refs ?? []) {
         const kind = ref?.kind ?? 'image';
         if (!ref || !/^[a-f0-9]{64}$/.test(ref.id ?? '') || typeof ref.name !== 'string' || !Object.hasOwn(limits, kind)) continue;
+        const purpose = kind === 'text' && ['source','visual'].includes(ref.preview) ? ref.preview : null;
+        if (purpose && !window.Co2Previews) continue;
         let state = states.get(ref.id);
         if (!state) {
           let remoteUrl = null;
@@ -489,9 +505,22 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
             });
             continue;
           }
-          state = { id: ref.id, name: ref.name.slice(0, 240), kind, status: 'idle', views: [], cost: 0, url: null, remoteUrl, used: ++usageSerial }; states.set(ref.id, state);
+          state = { id: ref.id, name: ref.name.slice(0, 240), kind, purpose, line: ref.line, status: 'idle', views: [], cost: 0, url: null, remoteUrl, used: ++usageSerial }; states.set(ref.id, state);
         }
-        if (state.kind !== kind) continue;
+        if (state.kind !== kind || state.purpose !== purpose) continue;
+        if (purpose === 'visual') {
+          state.visual ??= window.Co2Previews.createVisual(ref.id, ref.label || ref.name, () => {
+            if (canRead() && states.get(ref.id) === state) { release(state, 'idle'); enqueue(state); }
+          });
+          const { root } = state.visual;
+          if (root.isConnected) {
+            const target = document.createElement('div'); target.dataset.visualPlaceholder = ref.id; parent.append(target);
+          } else parent.append(root);
+          state.views.push({ figure: root }); rendered++;
+          if (state.status === 'idle') { if (observer) observer.observe(root); else enqueue(state); }
+          else draw(state);
+          continue;
+        }
         if (kind === 'activity') {
           state.activityKind = ['tool', 'command', 'diff', 'plan'].includes(ref.activityKind) ? ref.activityKind : state.activityKind || 'tool';
           state.activityStatus = ['pending', 'running', 'completed', 'failed', 'declined', 'interrupted', 'unknown'].includes(ref.status) ? ref.status : state.activityStatus;
@@ -504,7 +533,8 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
         figure.className = kind === 'activity' ? 'activity-card' : fileLink ? 'message-file ' + (card ? 'document-file' : inline ? 'message-file-inline' : attachment ? 'attachment-file' : 'file-chip') : 'message-image';
         const button = document.createElement('button'); button.type = 'button'; button.dataset.imageId = ref.id;
         const label = document.createElement(inline ? 'span' : 'figcaption'); label.className = 'image-caption';
-        const displayName = typeof ref.label === 'string' && ref.label.trim() ? ref.label.slice(0, 512) : state.name;
+        const displayName = (typeof ref.label === 'string' && ref.label.trim() ? ref.label.slice(0, 512) : state.name)
+          + (purpose === 'source' && state.line ? '（第 ' + state.line + ' 行）' : '');
         let panel = null, notice = null, overview = null;
         if (kind === 'activity') {
           button.className = 'activity-summary'; panel = document.createElement('div'); panel.className = 'activity-panel';
@@ -542,6 +572,12 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
             if (state.expanded && state.status !== 'ready') enqueue(state);
             draw(state); return;
           }
+          if (state.purpose === 'source') {
+            if (['loading', 'queued'].includes(state.status)) return;
+            if (state.status === 'ready') { state.expanded = false; release(state, 'idle'); }
+            else { state.expanded = true; enqueue(state); }
+            draw(state); return;
+          }
           if (state.kind === 'download') { state.expanded = !state.expanded; draw(state); return; }
           if (state.status !== 'ready') {
             if (state.kind === 'image' && link) state.openWhenReady = true;
@@ -567,7 +603,10 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
       if (!active || !canRead()) return;
       const { state } = active, type = state.kind === 'image' ? 'image' : state.kind === 'activity' ? 'activity' : 'file';
       if (payload[`${type}Id`] !== state.id) return;
-      if (payload.type === `${type}-unavailable`) { finish(false); return; }
+      if (payload.type === `${type}-unavailable`) {
+        if (state.purpose && payload.reason === 'preview-too-large') state.problem = '文件超过 1 MiB，无法显示完整内容。';
+        finish(false); return;
+      }
       if (payload.type !== `${type}-chunk`) return;
       const limit = !state.original && ['text', 'table', 'markdown'].includes(state.kind) ? 1048576 : limits[state.kind], empty = (state.original || ['text', 'table', 'markdown'].includes(state.kind)) && payload.total === 1 && payload.index === 0 && payload.data === '';
       const valid = (state.kind === 'image' ? ['image/png', 'image/jpeg', 'image/webp'].includes(payload.mime)
@@ -596,6 +635,9 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
       invalidateFallbacks();
       observer?.disconnect(); window.clearTimeout(timer); timer = null; window.clearTimeout(active?.ackTimer); active = null; queue.length = 0;
       for (const state of states.values()) {
+        if (state.purpose) {
+          state.expanded = false; release(state, 'idle'); draw(state); continue;
+        }
         state.media?.pause(); state.wasPlaying = false; state.openWhenReady = false;
         if (state.preview && rich(state) || state.dispose) discardRich(state);
         if (['queued', 'loading'].includes(state.status)) state.status = 'failed'; draw(state);

@@ -105,6 +105,7 @@
     }
     return depth === 0;
   }
+  window.Co2Previews?.installPreviewMarkup(parser);
   function appendTokens(parent, tokens, document, images, context = {}) {
     const stack = [parent];
     for (let tokenIndex = 0; tokenIndex < tokens.length; tokenIndex++) {
@@ -115,6 +116,14 @@
         if (token.type === 'link_open') { images.linkIndex++; images.skipLink++; }
         if (token.type === 'link_close') images.skipLink--;
         continue;
+      }
+      if (token.type === 'co2_visual') {
+        const index = images.visualIndex++;
+        if (token.meta && images.file?.(current, index, 'visual', { spec: token.meta })) continue;
+        const notice = document.createElement('div');
+        notice.className = 'visual-status';
+        notice.textContent = token.meta ? '此可视化暂不可用。' : '可视化引用尚不完整或格式不受支持。';
+        current.append(notice); continue;
       }
       if (token.type === 'inline') {
         const standalone = tokens[tokenIndex - 1]?.type === 'paragraph_open' && tokens[tokenIndex - 1].level === 0
@@ -184,7 +193,7 @@
     }
   }
   window.renderMarkdown = (container, text, { renderImage, renderFile } = {}) => {
-    try { appendTokens(container, parser.parse(text, {}), container.ownerDocument || document, { index: 0, linkIndex: 0, render: renderImage, file: renderFile, lines: text.split(/\r?\n/) }); }
+    try { appendTokens(container, parser.parse(text, {}), container.ownerDocument || document, { index: 0, linkIndex: 0, visualIndex: 0, render: renderImage, file: renderFile, lines: text.split(/\r?\n/) }); }
     catch { container.textContent = text; }
   };
 })();

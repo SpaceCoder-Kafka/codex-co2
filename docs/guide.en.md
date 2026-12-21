@@ -78,6 +78,20 @@ Clearing storage, changing browsers, or switching between IP and hostname may re
 
 On macOS and Windows, new shares that use the bridge plugin allow guest attachments by default when the conversation supports them. Guests can paste screenshots, select or drop files, and send them with or without a message. Files are stored on the host’s computer. To accept only text for a share, turn off **Allow guests to send screenshots and attachments** under **Settings → Messages and approvals**.
 
+## Viewing Codex charts and source files in the browser
+
+**Interactive charts** appear inline in assistant replies. Each visitor can switch scenarios, choose data and inspect values independently. New messages preserve the selection in a loaded chart. Refreshing the page resets it. Interactions stay on that page and do not send instructions to the conversation.
+
+- Guests can use standard HTML, CSS, JavaScript, SVG, tabs and dropdowns on their first visit to a LAN with no internet access, as long as they can reach Co². The bundled Plot adapter supports common bar, line, area and scatter charts and frequently used APIs from the Codex chart modules at version 1.13.7.
+- Only explicitly marked HTML in the shared conversation’s visualization directory runs in the isolated interpreter. It has no network, filesystem or conversation API. Ordinary HTML attachments never run automatically. External dependencies, unsupported browser APIs or runtime limits can prevent a chart from loading. Up to eight charts can run at once per page.
+- If a chart is unavailable, check that both sides are up to date, verify the file still exists and refresh the guest page. Each chart or source preview is limited to 1 MiB. Larger files are not truncated.
+
+**Allow source access** is off by default. On the host computer, open **Settings → Messages and approvals** and enable it for the relevant share. Public and LAN invitations to the same conversation have separate settings. Enable it again for a new or restored share. The switch appears only when the host can identify the local project directory.
+
+- Admitted browser guests can open project code and configuration files explicitly linked by the assistant, including JS, Python, Swift, JSON and YAML. Each expansion reads the entire current file from the host in a read-only viewer. It highlights the original line number, which may have shifted after an edit. Without a valid line number the viewer starts at the top.
+- This permission excludes directory browsing, editing, original downloads, Agent retrieval and imported copies. Paths outside the project, protected locations, recognized credential files and symlinks are unavailable. Turning the switch off stops further transmission and clears open source previews. Turning it back on creates new identifiers.
+- Check the entire file before sharing. Configurations may contain sensitive values, and guests can copy what they have received. Clients declare their role during the handshake, and browsers can be automated. The switch leaves message text, tool records, ordinary documents and files explicitly sent by users under their existing sharing rules.
+
 ## Import to another Agent
 
 1. Install the latest Co² on the receiving computer and open the target app. After admission, click **Import to another Agent** (导入到其他Agent) in the browser and allow it to open Co². If no window opens, use the download link and retry from the page.

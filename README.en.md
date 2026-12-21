@@ -40,7 +40,7 @@ Prefer a DMG or Windows build? Download from [Releases](https://github.com/Space
 
 - **Pair program with one Agent.** Your teammate follows the conversation as it unfolds and adds context or the next instruction directly.
 - **Hand off without losing context.** Click **Import to another Agent** and choose Codex, Claude Code or DeepSeek Harness in the local Co² window to continue in an independent copy.
-- **Run a live review.** Reviewers follow replies and attachments in the browser. You keep control of tool approvals.
+- **Run a live review.** Reviewers follow replies and attachments, interact with Codex charts, and read cited files if you enable source access for that share. You keep control of tool approvals.
 
 | | Screen sharing | Copy-paste the chat | **Codex Co²** |
 | --- | --- | --- | --- |

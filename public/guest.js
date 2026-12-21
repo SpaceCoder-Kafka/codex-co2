@@ -713,6 +713,7 @@ function renderMessage(item, parent) {
   if (item.role === 'user') userMessageBody(text, item);
   else if (window.renderMarkdown) {
     text.className += ' markdown';
+    let sourceUnavailable = false;
     window.renderMarkdown(text, item.text, { renderImage(parent, index) {
       const ref = item.images?.find(image => image.syntax !== 'link' && image.index === index);
       if (!images || !ref) return false;
@@ -720,11 +721,27 @@ function renderMessage(item, parent) {
     }, renderFile(parent, index, syntax, context) {
       const image = syntax === 'link' && item.images?.find(image => image.syntax === 'link' && image.linkIndex === index);
       if (image) return !!images?.render([image], parent, { inline: true, link: true });
+      const preview = item.previews?.find(file => file.index === index && file.syntax === syntax);
+      if (preview && window.Co2Previews) {
+        if (!preview.id && preview.preview === 'source') {
+          const label = document.createElement('span');
+          label.className = 'source-disabled';
+          label.textContent = (preview.label || preview.name) + (preview.line ? '（第 ' + preview.line + ' 行）' : '');
+          label.title = '本次共享未开放源码';
+          sourceUnavailable = true;
+          parent.append(label); return true;
+        }
+        return !!images?.render([preview], parent, { inline: true });
+      }
       const ref = item.files?.find(file => file.index === index && file.syntax === syntax);
       const card = syntax === 'link' && context?.standalone === true
         && (ref?.kind === 'download' || /\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|md|markdown|txt|json)$/i.test(ref?.name ?? ''));
       return !!(images && ref && images.render([ref], parent, { inline: true, card }));
     } });
+    if (sourceUnavailable) {
+      const note = document.createElement('div'); note.className = 'source-access-note';
+      note.textContent = '本次共享未开放源码'; text.append(note);
+    }
     enhanceRichText(text);
   } else text.textContent = item.text;
   article.append(label, text);
@@ -770,7 +787,7 @@ function renderTranscript(items, parent) {
     } else if (item.role === 'activity') seenWork.add(item.turnId);
   }
   const foldable = item => /^[a-f0-9]{64}$/.test(item.turnId ?? '') && (item.role === 'activity' && !['diff', 'plan'].includes(item.kind)
-    || item.role === 'assistant' && item.phase === 'commentary' && !responses.has(item) && !item.images?.length && !item.files?.length);
+    || item.role === 'assistant' && item.phase === 'commentary' && !responses.has(item) && !item.images?.length && !item.files?.length && !item.previews?.length);
   const groups = new Map();
   for (const item of items) if (foldable(item)) {
     let group = groups.get(item.turnId);
@@ -839,7 +856,8 @@ function transcriptBlocks(root) {
 function replaceTranscript(content) {
   pendingNodes = [];
   const previous = transcriptBlocks(ui.messages);
-  if (!previous.size) { ui.messages.replaceChildren(content); return; }
+  const visuals = window.Co2Previews?.retained(ui.messages, content) ?? [];
+  if (!previous.size && !visuals.length) { ui.messages.replaceChildren(content); return; }
   const next = transcriptBlocks(content);
   const active = document.activeElement;
   const selection = document.getSelection();
@@ -858,11 +876,12 @@ function replaceTranscript(content) {
     if (code.className !== nextCode.className || !after.startsWith(before)) continue;
     retained.push({ block, target, pre, code, suffix: after.slice(before.length), focused, selected, scrollLeft, scrollTop });
   }
-  if (!retained.length) { ui.messages.replaceChildren(content); return; }
+  if (!retained.length && !visuals.length) { ui.messages.replaceChildren(content); return; }
   // Both trees must be connected for moveBefore to preserve native gestures.
-  const rows = [...ui.messages.children];
-  ui.messages.append(content);
-  for (const { block, target, code, suffix } of retained) {
+  const pinned = visuals.length ? window.Co2Previews.keepFrames(ui.messages, content, visuals) : null;
+  const rows = pinned?.obsolete ?? [...ui.messages.children];
+  if (!pinned) ui.messages.append(content);
+  for (const { block, target, code, suffix } of pinned ? retained : [...retained, ...visuals]) {
     if (suffix) {
       // Append without replacing the text nodes at the ends of a selection.
       code.append(document.createTextNode(suffix));
@@ -873,6 +892,7 @@ function replaceTranscript(content) {
     target.remove();
   }
   for (const row of rows) row.remove();
+  for (const body of pinned?.markdown ?? []) enhanceRichText(body);
   for (const { pre, focused, selected, scrollLeft, scrollTop } of retained) {
     if (focused && document.activeElement !== active) active.focus({ preventScroll: true });
     if (selected) selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
@@ -909,7 +929,7 @@ function renderSnapshot(payload) {
     && typeof item.text === 'string' && (item.role !== 'activity' || contentCapabilities.includes('activity-details')));
   const items = allItems.slice(-500);
   hostOnline = payload.status !== 'offline';
-  images?.retain(new Set(items.flatMap(item => [...(item.images ?? []), ...(item.files ?? []), ...(item.role === 'activity' ? [{ id: item.detailId }] : [])].map(file => file.id))));
+  images?.retain(new Set(items.flatMap(item => [...(item.images ?? []), ...(item.files ?? []), ...(item.previews ?? []), ...(item.role === 'activity' ? [{ id: item.detailId }] : [])].map(file => file.id))));
   const nextAssistantTexts = new Map(items.filter(item => item.role === 'assistant')
     .map(item => [item.id, item.text]));
   const hasNewReply = !firstSnapshot && [...nextAssistantTexts].some(([id, text]) =>
