@@ -318,6 +318,23 @@ test('recipient imports visible dialogue into a new durable thread with the offi
   assert.equal(fixture.requests.length, 1);
   assert.equal((await reader.request('thread/read', { threadId, includeTurns: true })).thread.turns.length, 4);
 
+  await t.test('question-only and answer-only selections import without unselected context', async () => {
+    const { selectedManifest } = await import('../lib/conversation-export.mjs');
+    for (const role of ['user', 'assistant']) {
+      const items = [{ role: 'user', text: 'Unselected context' },
+        { role, text: 'Selected first ' + role }, { role, text: 'Selected second ' + role }];
+      const clip = await selectedManifest({ type: 'snapshot', status: 'idle', items },
+        { indices: [1, 2], title: 'Selected ' + role });
+      const result = await importReceiverSnapshot({ snapshot: clip, runtimeDir }, local);
+      const { thread: copy } = await reader.request('thread/read', { threadId: result.threadId, includeTurns: true });
+      const json = JSON.stringify(copy.turns);
+      assert.doesNotMatch(json, /Unselected context/);
+      assert.ok(json.includes(items[1].text) && json.includes(items[2].text));
+      assert.equal(json.includes('Co² 自动生成的导入说明'), role === 'assistant');
+    }
+    assert.equal(fixture.requests.length, 1);
+  });
+
   await t.test('attachment originals and their native history references survive source removal', async () => {
     const source = path.join(root, 'synthetic-sharing-host');
     await fs.mkdir(source);

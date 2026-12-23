@@ -149,6 +149,11 @@ function scopeBadge(lan) {
   tag.dataset.state = lan ? 'lan' : 'public';
   return tag;
 }
+function hostBadge(room) {
+  const tag = el('span', roomHostName(room), 'badge');
+  tag.dataset.state = 'host-source';
+  return tag;
+}
 function attentionLabel(kind, room) {
   if (kind === 'tool') return t('{host} 工具等待审批', { host: roomHostName(room) });
   return t(attentionCopy[kind]);
@@ -442,6 +447,28 @@ $('#save-share-limit').onclick = () => {
   shareLimitDirty = true; shareLimitSaving = true; shareLimitStatus = '正在保存…'; renderShareLimit();
   send({ type: 'set-share-limit', shareLimit });
 };
+const exportOptions = document.querySelectorAll('[data-export-group]');
+let pendingExportOption;
+function renderExportSettings() {
+  const policy = lastState?.settings?.exportPolicy;
+  for (const control of exportOptions) {
+    const group = control.getAttribute('data-export-group');
+    control.checked = pendingExportOption?.option === control.value ? pendingExportOption.enabled
+      : !policy || policy[group].includes(control.value);
+    control.disabled = !lastState?.settings || disconnected || !!pendingExportOption || ws.readyState !== WebSocket.OPEN;
+  }
+  $('#export-setting-status').textContent = pendingExportOption ? t('正在保存…')
+    : policy?.formats.length === 0 ? t('已关闭所有会话导出方式。')
+    : policy?.attachments.length === 0 ? t('导出时仅保留消息和所选执行记录，不含附件原件。') : '';
+}
+for (const control of exportOptions) {
+  control.onchange = () => {
+    if (control.disabled) { renderExportSettings(); return; }
+    pendingExportOption = { group: control.getAttribute('data-export-group'), option: control.value, enabled: control.checked };
+    renderExportSettings();
+    send({ type: 'set-export-option', ...pendingExportOption });
+  };
+}
 const admissionSwitches = {
   visitor: { control: $('#auto-admit-visitors'), setting: 'autoAdmitVisitors', operation: 'set-auto-admit-visitors' },
   agent: { control: $('#auto-admit-agents'), setting: 'autoAdmitAgents', operation: 'set-auto-admit-agents' },
@@ -578,6 +605,9 @@ const shareBlocked = lan => disconnected || ws.readyState !== WebSocket.OPEN || 
   || Boolean(pendingInviteLifetime) || !scopeAllowed(lan) || networkWorkBusy(lan) || connectionFor(lan)?.state === 'connecting';
 const updateShare = () => {
   const selected = threadList().threads.find(thread => thread.id === threadList().selectedId);
+  const exportButton = $('#export-thread');
+  exportButton.hidden = lastState?.settings?.exportPolicy?.formats.length === 0;
+  exportButton.disabled = exportButton.hidden || !selected || selected.available === false || disconnected;
   const lan = selectedLan();
   const active = activeRoom(selected?.id, lan), other = activeRoom(selected?.id, !lan);
   const local = lastState?.network?.localOnly;
@@ -1022,7 +1052,7 @@ function refreshDesktopCatalog() {
 }
 const reconnectButton = $('#reconnect-desktop');
 const desktopConnectionLabels = {
-  checking: '正在检查 Codex 连接…', recovering: '正在后台恢复 Codex 连接…',
+  checking: '正在检查 Codex 连接…', recovering: '正在后台恢复 Codex 连接…', retrying: '正在后台恢复 Codex 连接…',
   installing: '请在 Codex 中完成插件安装或更新', connecting: '正在连接 Codex…',
   'connect-required': 'Codex 未连接，点击连接后继续',
   'install-required': '分享 Codex 会话需要安装桥接插件',
@@ -1039,11 +1069,11 @@ function renderDesktopConnection(m) {
   const connecting = desktopReconnectBusy || starting || recovering;
   const section = $('#desktop-connection');
   section.hidden = disconnected || !canReconnectDesktop(m);
-  section.dataset.state = connecting ? 'connecting' : online ? 'online' : 'unavailable';
+  section.dataset.state = connecting || state === 'retrying' ? 'connecting' : online ? 'online' : 'unavailable';
   $('#desktop-status').textContent = t(online ? 'Codex 已连接' : desktopConnectionLabels[state]
     || (connecting ? '正在连接 Codex…' : 'Codex 未连接，共享已暂停'));
   const action = state === 'install-required' ? '安装插件' : state === 'update-required' ? '更新插件'
-    : state === 'connect-required' ? '连接 Codex' : state === 'disabled' ? '检查连接' : '重试';
+    : ['connect-required', 'retrying'].includes(state) ? '连接 Codex' : state === 'disabled' ? '检查连接' : '重试';
   reconnectButton.setAttribute('data-i18n', action);
   reconnectButton.textContent = t(action);
   reconnectButton.hidden = section.hidden || online || starting;
@@ -1158,7 +1188,9 @@ const disableDisconnectedControls = () => {
   });
 };
 ws.onclose = () => {
-  disconnected = true; pendingShare = null; pendingMessageApproval = null; pendingAdmission = null;
+  for (const pending of exportRequests.values()) pending.reject(Error('本机管理连接已断开。'));
+  exportRequests.clear(); window.Co2Export?.close();
+  disconnected = true; pendingShare = null; pendingMessageApproval = null; pendingAdmission = null; pendingExportOption = null;
   for (const list of threadLists.values()) { clearTimeout(list.searchTimer); list.searchTimer = null; list.request = null; }
   pendingThreadRequests.clear();
   closeMenu(); cancelInviteLifetime(); notice('本地助手已断开，请从菜单栏重新连接。', 'error');
@@ -1205,6 +1237,47 @@ $('#thread-search').oninput = () => {
   list.searchTimer = setTimeout(() => requestThreads({}, source), 200);
   updateThreadPaging();
 };
+let exportSerial = 0, exportVersion;
+const exportRequests = new Map();
+function exportCall(type, params = {}) {
+  return new Promise((resolve, reject) => {
+    if (ws.readyState !== WebSocket.OPEN) return reject(Error('本机管理连接已断开。'));
+    const request = ++exportSerial;
+    exportRequests.set(request, { resolve, reject, chunks: [] });
+    send({ type, request, ...params });
+  });
+}
+$('#export-thread')?.addEventListener('click', () => {
+  const threadId = threadList().selectedId;
+  if (!threadId || !window.Co2Export) return;
+  // The manager streams one response at a time. Expanding a detail must
+  // not interrupt a simultaneous refresh or make an image appear missing.
+  let tail = Promise.resolve(), closed = false;
+  const request = (type, params) => {
+    const result = tail.then(() => {
+      if (closed) throw Error('本机管理连接已断开。');
+      return exportCall(type, params);
+    });
+    tail = result.catch(() => {});
+    return result;
+  };
+  window.Co2Export.open({
+    anchor: $('#export-thread'),
+    exportPolicy: lastState?.settings?.exportPolicy,
+    async read() {
+      const snapshot = await request('export-open', { threadId });
+      exportVersion = snapshot.version;
+      snapshot.items.forEach((item, index) => { item.index = index; });
+      return snapshot;
+    },
+    image: (ref, view, format) => request('export-image', { version: view.version, id: ref.id, format }),
+    file: (ref, view, format) => request('export-file', { version: view.version, id: ref.id, format }),
+    authorize: (view, format) => request('export-authorize', { version: view.version, format }),
+    detail: (item, view) => request('export-detail', { version: view.version, index: item.index }),
+    import: selection => request('export-import', selection),
+    close() { closed = true; exportVersion = null; exportCall('export-close').catch(() => {}); },
+  });
+});
 $('#share').onclick = () => shareThread(threadList().selectedId);
 $('#menu-share').onclick = () => shareThread(menuThreadId, false);
 $('#menu-share-lan').onclick = () => shareThread(menuThreadId, true);
@@ -1281,6 +1354,23 @@ function proposalCard(room, proposal, expandedProposals, dual) {
 }
 ws.onmessage = event => {
   let m; try { m = JSON.parse(event.data); } catch { return; }
+  if (m.type === 'export-change') {
+    if (m.version === exportVersion) window.Co2Export?.changed();
+    return;
+  }
+  if (m.type === 'export-result') {
+    const pending = exportRequests.get(m.request);
+    if (!pending) return;
+    if (m.chunk) pending.chunks.push(m.chunk);
+    if (!m.done && !m.error) return;
+    exportRequests.delete(m.request);
+    if (m.error) pending.reject(Error(m.error));
+    else {
+      try { pending.resolve(JSON.parse(pending.chunks.join(''))); }
+      catch { pending.reject(Error('导出内容不完整，请刷新。')); }
+    }
+    return;
+  }
   if (m.type === 'diagnostics-result') {
     window.co2DiagnosticsResult({ ...m, ok: true }); return;
   }
@@ -1303,6 +1393,7 @@ ws.onmessage = event => {
     if (['check-connection', 'rebuild-relay'].includes(m.operation)) connectionAction = null;
     if (m.operation === 'reconnect-desktop') desktopReconnectBusy = false;
     if (m.operation === 'set-message-approval') pendingMessageApproval = null;
+    if (m.operation === 'set-export-option') pendingExportOption = null;
     if (m.operation === pendingAdmission?.operation) pendingAdmission = null;
     if (m.operation === 'set-network-mode') { networkSaving = false; networkStatus = '内网地址未能保存，请重试。'; }
     if (lastState) renderRooms(lastState);
@@ -1314,6 +1405,10 @@ ws.onmessage = event => {
     recoveryDecisions.delete(recoveryKey(m));
     if (lastState) renderRooms(lastState);
     notice('邀请恢复申请已处理'); return;
+  }
+  if (m.type === 'export-settings-result') {
+    pendingExportOption = null;
+    renderExportSettings(); return;
   }
   if (m.type === 'settings-result') {
     shareLimitDirty = false; shareLimitSaving = false; shareLimitAlert = null; shareLimitStatus = '共享上限已保存';
@@ -1426,27 +1521,73 @@ ws.onmessage = event => {
     else if (pendingShare && current?.state === 'online') notice('正在生成邀请…');
   }
 };
-function desktopUploadPolicy(room, showRoomTitle) {
-  const row = el('div', null, 'policy-row room-upload-policy'), description = el('div');
-  const configurable = room.canConfigureDesktopUploads === true;
-  const hint = el('p', configurable ? t('访客上传的截图和文件会保存到你的电脑。关闭后，本次共享只接收文字，直到你重新开启附件。')
-    : t('此会话的执行环境或连接不支持访客附件。'), 'muted');
-  hint.id = 'desktop-upload-hint-' + room.roomId;
-  const label = el('strong', t('允许访客发送截图/附件'));
-  const title = activeRoom(room.threadId, !room.intranetOnly)
-    ? room.title + ' · ' + scopeBadge(room.intranetOnly).textContent : room.title;
-  if (showRoomTitle) label.append(el('span', ` · ${title}`, 'upload-policy-title'));
-  description.append(label, hint);
-  const enabled = configurable && room.desktopUploads === true;
-  const toggle = button(configurable ? (enabled ? '已开启' : '已关闭') : '不可用', () => {
-    if (!toggle.disabled) send({ type: 'set-desktop-uploads', roomId: room.roomId, enabled: !enabled });
-  }, 'policy-toggle');
-  toggle.setAttribute('aria-pressed', String(enabled));
-  toggle.setAttribute('aria-label', t('{title}：允许访客发送截图/附件', { title }));
-  toggle.setAttribute('aria-describedby', hint.id);
-  toggle.disabled = !configurable || disconnected || room.state !== 'online';
-  row.append(description, toggle);
-  return row;
+function renderRoomPolicies(rooms) {
+  const groups = [];
+  let restoreFocus;
+  function addGroup(items, { id, heading, hint, operation, label, state }) {
+    if (!items.length) return;
+    const section = el('section', null, 'policy-group');
+    const title = el('h3', heading), description = el('p', hint, 'muted'), list = el('ul', null, 'policy-list');
+    title.id = id + '-heading';
+    description.id = id + '-hint';
+    list.setAttribute('role', 'list');
+    list.setAttribute('aria-labelledby', title.id);
+    for (const room of items) {
+      const row = el('li', null, 'policy-row'), identity = el('div', null, 'policy-identity');
+      const scope = scopeBadge(room.intranetOnly);
+      identity.append(el('bdi', room.title, 'policy-title'), scope);
+      if (sourceOfRoom(room) !== 'codex') identity.append(hostBadge(room));
+      const { enabled, disabled, unavailable } = state(room);
+      const toggle = el('input', null, 'switch');
+      toggle.type = 'checkbox';
+      toggle.id = id + '-' + room.roomId;
+      toggle.setAttribute('role', 'switch');
+      toggle.setAttribute('aria-label', label([...identity.children].map(part => part.textContent).join(' · ')));
+      toggle.setAttribute('aria-describedby', description.id);
+      toggle.checked = enabled;
+      toggle.disabled = disconnected || disabled;
+      if (unavailable) {
+        const reason = el('span', unavailable, 'muted');
+        reason.id = toggle.id + '-reason';
+        identity.append(reason);
+        toggle.setAttribute('aria-describedby', reason.id);
+      }
+      toggle.onchange = () => {
+        // Only show a permission change once the host confirms it for this invitation.
+        toggle.checked = enabled;
+        if (!toggle.disabled) send({ type: operation, roomId: room.roomId, enabled: !enabled });
+      };
+      if (document.activeElement?.id === toggle.id && !toggle.disabled) restoreFocus = toggle;
+      row.append(identity, toggle);
+      list.append(row);
+    }
+    section.append(title, description, list);
+    groups.push(section);
+  }
+  addGroup(rooms.filter(room => room.canConfigureDesktopUploads === false
+    || room.canConfigureDesktopUploads === true && typeof room.desktopUploads === 'boolean'), {
+    id: 'desktop-upload', operation: 'set-desktop-uploads',
+    heading: t('允许访客发送截图/附件'),
+    hint: t('访客上传的截图和文件会保存到你的电脑。每条邀请单独设置，关闭后访客只能发送文字。'),
+    label: title => t('{title}：允许访客发送截图/附件', { title }),
+    state: room => ({
+      enabled: room.canConfigureDesktopUploads && room.desktopUploads === true,
+      disabled: !room.canConfigureDesktopUploads || room.state !== 'online',
+      unavailable: !room.canConfigureDesktopUploads && t('此会话的执行环境或连接不支持访客附件。'),
+    }),
+  });
+  addGroup(rooms.filter(room => room.canConfigureSource === true), {
+    id: 'source', operation: 'set-source-access',
+    heading: t('允许查看源码'),
+    hint: t('浏览器访客可查看助手引用的项目代码和配置文件全文。关闭后无法收回已查看的内容。'),
+    label: title => t('{title}：允许查看源码', { title }),
+    state: room => ({
+      enabled: room.sourceEnabled === true,
+      disabled: room.sourceEnabled !== true && room.state !== 'online',
+    }),
+  });
+  $('#room-policies').replaceChildren(...groups);
+  restoreFocus?.focus({ preventScroll: true });
 }
 function renderRoomSources(m, active) {
   const shown = roomTabsShown(m), ids = roomSources(m);
@@ -1482,9 +1623,12 @@ function additionalInvite(room) {
     if (shareBlocked(lan) || activeRoom(room.threadId, lan) || activeRoom(room.threadId, !lan)?.roomId !== room.roomId) return;
     if (previous) return reshare(room.threadId, lan);
     chooseInviteLifetime({ type: 'share', threadId: room.threadId, intranetOnly: lan, ownerName: room.ownerName }, lan);
-  }, 'text-button');
+  }, 'add-invite-button');
+  const hint = el('span', t('两种邀请的访客可看到同一会话，原链接保持有效。'), 'muted');
+  hint.id = 'add-invite-hint-' + room.roomId;
+  add.setAttribute('aria-describedby', hint.id);
   add.disabled = shareBlocked(lan);
-  row.append(add, el('span', t('两种邀请的访客可看到同一会话，原链接保持有效。'), 'muted'));
+  row.append(add, hint);
   return row;
 }
 function appendAdmissionWarning(parent, settings) {
@@ -1544,6 +1688,7 @@ function roomInvitation(room, m, dual) {
   return invite;
 }
 function renderRooms(m) {
+  if (lastState && JSON.stringify(lastState.settings?.exportPolicy) !== JSON.stringify(m.settings?.exportPolicy)) window.Co2Export?.close();
   lastState = m;
   updateThreadHint();
   for (const requestId of recoveryDecisions.keys()) {
@@ -1560,6 +1705,7 @@ function renderRooms(m) {
   }
   updateShare();
   renderShareLimit(m.settings);
+  renderExportSettings();
   renderAdmission();
   renderMessageApproval(m.settings?.messageApproval);
   attentionTargets.clear(); renderAttention(m);
@@ -1591,8 +1737,11 @@ function renderRooms(m) {
       button('停止共享', () => send({ type: 'stop-waiting-lan-room', roomId: room.roomId }), 'danger'));
     $('#rooms').append(card);
   }
-  const visible = m.rooms.filter(room => !waiting.some(saved => saved.roomId === room.roomId)
-    && (room.state !== 'revoked' || (m.attention ?? []).some(item => item.roomId === room.roomId)) && inRoomSource(m, sourceOfRoom(room)));
+  const current = m.rooms.filter(room => !waiting.some(saved => saved.roomId === room.roomId));
+  // Settings lists all active invitations, independent of the selected shared-room tab.
+  renderRoomPolicies(current.filter(room => room.state !== 'revoked'));
+  const visible = current.filter(room => (room.state !== 'revoked' || (m.attention ?? []).some(item => item.roomId === room.roomId))
+    && inRoomSource(m, sourceOfRoom(room)));
   const grouped = new Map();
   for (const room of visible) {
     // An ended entrance can still have its own alert and dismissal action.
@@ -1600,9 +1749,6 @@ function renderRooms(m) {
     if (!grouped.has(key)) grouped.set(key, []);
     grouped.get(key).push(room);
   }
-  const attachmentRooms = visible.filter(room => room.state !== 'revoked' && (room.canConfigureDesktopUploads === false
-    || room.canConfigureDesktopUploads === true && typeof room.desktopUploads === 'boolean'));
-  $('#room-policies').replaceChildren(...attachmentRooms.map(room => desktopUploadPolicy(room, attachmentRooms.length > 1)));
   if (!visible.length) {
     if (!hasRecoveryRequests && !waiting.length) {
       $('#rooms').append(emptyState.cloneNode(true)); i18n.apply();
@@ -1622,7 +1768,7 @@ function renderRooms(m) {
     const roomHeading = el('h2', room.title);
     if (!dual) roomHeading.append(scopeBadge(room.intranetOnly === true));
     if (room.state === 'revoked') roomHeading.append(badge(room.state));
-    if (sourceOfRoom(room) !== 'codex') { const tag = el('span', sourceName(sourceOfRoom(room)), 'badge'); tag.dataset.state = 'host-source'; roomHeading.append(tag); }
+    if (sourceOfRoom(room) !== 'codex') roomHeading.append(hostBadge(room));
     title.append(roomHeading, el('p', t('分享者：{name}', { name: room.ownerName || t('分享者') }), 'muted'));
     identity.append(mark, title); heading.append(identity);
     const lanReady = room.intranetOnly !== true || currentLanInvite(room, m);

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createDesktopAppBridge } from '../lib/desktop-app-bridge.mjs';
 import { createDesktopAppConnection } from '../lib/desktop-app-connection.mjs';
 import { attachDesktopApp } from '../lib/desktop-app-adapter.mjs';
@@ -14,12 +15,13 @@ async function fixture(t, options = {}) {
   const runtimeDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'co2-passive-bridge-')));
   const bridge = createDesktopAppBridge({ runtimeDir });
   await bridge.ready;
-  const state = { installation: 'ready', checks: 0, installs: 0, opens: 0, rotations: 0, reads: 0 };
+  const state = { installation: 'ready', checks: 0, installs: 0, opens: 0, rotations: 0, reads: 0, failChecks: 0 };
   const rotate = bridge.reconnect;
   bridge.reconnect = () => { state.rotations++; return rotate(); };
   const plugin = createDesktopBridgeController({ runtimeDir, pollMs: 5, nativeRequest: async method => {
     assert.equal(method, 'tools/list', 'connection setup cannot read conversations or send input');
     state.reads++;
+    if (state.reads <= state.failChecks) throw Object.assign(new Error('synthetic IPC unavailable'), { code: 'desktop_ipc_unavailable' });
     return { tools: [{ name: 'read_thread' }] };
   } });
   const launcher = {
@@ -49,7 +51,7 @@ test('a passive timeout keeps its descriptor and accepts a late authenticated pl
   const { runtimeDir, bridge, connection, plugin, state } = await fixture(t);
   const before = await readBridgeDescriptor(runtimeDir);
   await connection.check();
-  assert.equal(connection.getInfo().state, 'connect-required');
+  assert.equal(connection.getInfo().state, 'retrying');
   assert.deepEqual(await readBridgeDescriptor(runtimeDir), before);
   const ready = once(connection, 'connected');
   await plugin.start('synthetic-source'); await ready;
@@ -58,6 +60,64 @@ test('a passive timeout keeps its descriptor and accepts a late authenticated pl
   assert.deepEqual([state.opens, state.installs, state.rotations], [0, 0, 0]);
   await connection.close();
   await assert.rejects(readBridgeDescriptor(runtimeDir), { code: 'ENOENT' });
+});
+
+test('temporary Desktop IPC failures recover with fresh generations and no manager action', { timeout: 3000 }, async t => {
+  const { connection, plugin, state } = await fixture(t, { recoveryWaitMs: 60, retryDelaysMs: [10, 20, 30] });
+  state.failChecks = 2;
+  await assert.rejects(plugin.start('synthetic-source'), { code: 'desktop_ipc_unavailable' });
+  const states = [];
+  connection.on('state-changed', () => states.push(connection.getInfo().state));
+  const ready = once(connection, 'connected');
+  await connection.check();
+  await ready;
+  assert.deepEqual(states, ['recovering', 'retrying', 'connected']);
+  assert.deepEqual([state.checks, state.reads, state.rotations, state.opens, state.installs], [3, 3, 2, 0, 0]);
+  await connection.close();
+  assert.equal(connection.getInfo().state, 'closed', 'a finishing handshake cannot override shutdown');
+});
+
+test('passive retries stop at the limit and retain the last descriptor for a late plugin', { timeout: 3000 }, async t => {
+  const { connection, plugin, state } = await fixture(t, { retryDelaysMs: [5, 10] });
+  await connection.check();
+  assert.equal(connection.getInfo().state, 'retrying');
+  await once(connection, 'state-changed');
+  assert.equal(connection.getInfo().state, 'connect-required');
+  assert.deepEqual([state.rotations, state.opens, state.installs], [2, 0, 0]);
+  await plugin.start('synthetic-source');
+  assert.equal(connection.connected, true);
+});
+
+test('passive retries recheck installation and stop before rotating a disabled plugin', { timeout: 3000 }, async t => {
+  const { connection, state } = await fixture(t, { retryDelaysMs: [10, 20] });
+  await connection.check();
+  state.installation = 'disabled';
+  await once(connection, 'state-changed');
+  assert.equal(connection.getInfo().state, 'disabled');
+  await delay(50);
+  assert.deepEqual([state.checks, state.rotations, state.opens, state.installs], [2, 0, 0, 0]);
+});
+
+test('a click during backoff takes over and cancels subsequent passive checks', async t => {
+  const { connection, state } = await fixture(t, { retryDelaysMs: [50], connectWaitMs: 1000 });
+  await connection.check();
+  assert.equal(connection.getInfo().state, 'retrying');
+  const click = connection.reconnect();
+  assert.equal(connection.reconnect(), click);
+  await click;
+  await delay(80);
+  assert.equal(connection.connected, true);
+  assert.deepEqual([state.checks, state.rotations, state.opens], [2, 1, 1]);
+});
+
+test('service shutdown during backoff cancels pending passive checks', async t => {
+  const abort = new AbortController();
+  const { connection, state } = await fixture(t, { signal: abort.signal, retryDelaysMs: [10] });
+  await connection.check();
+  assert.equal(connection.getInfo().state, 'retrying');
+  abort.abort();
+  await delay(50);
+  assert.deepEqual([state.checks, state.rotations, state.opens], [1, 0, 0]);
 });
 
 test('an explicit click during passive startup is retained and concurrent clicks open exactly one page', async t => {

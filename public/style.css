@@ -74,6 +74,8 @@ summary { cursor: pointer; color: #666; line-height: 1.6; }
 .proposal-content { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; line-height: 1.7; max-height: 140px; overflow-y: auto; }
 .proposal-detail { color: #888; line-height: 1.6; }
 .history-note { color: #888; font-size: 11px; padding: 8px 0; }
+.history-status button { background: transparent; color: #126b57; border: 0; font-weight: 600; padding: 3px 8px; }
+.history-status button:hover { text-decoration: underline; }
 .history-status { margin: 6px 0 10px; padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px; color: #777; background: #fafafa; font-size: 12px; line-height: 1.6; }
 .conversation-wrap { flex: 1; min-height: 0; position: relative; }
 .conversation { height: 100%; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #ddd transparent; }
@@ -413,3 +415,22 @@ textarea:disabled { color: #aaa; }
 .compose-attachment-document canvas { max-height: 440px; max-width: 760px; width: auto; }
 .compose-attachment-text { margin: 0; padding: 7px; height: 100%; overflow: hidden; font: 5px/1.5 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; color: #555; }
 #attach-button { font-size: 22px; line-height: 1; margin-right: auto; }
+
+/* Inline, room-authorized assistant previews */
+.inline-visual { display: block; width: 100%; min-width: 0; margin: 14px 0; }
+.visual-frame { display: block; width: 100%; height: 96px; border: 0; border-radius: 8px; background: transparent; }
+.visual-status { margin: 8px 0; color: #626870; font-size: 14px; }
+.visual-retry { margin-inline-start: 8px; padding: 3px 9px; font: inherit; }
+.source-disabled { color: #626870; }
+.source-access-note { color: #626870; font-size: 13px; line-height: 1.5; margin-top: 4px; }
+.file-icon.source-icon { font: 600 .76em ui-monospace, Menlo, Consolas, monospace; }
+.source-preview { display: block; min-width: 0; }
+.source-header { display: flex; align-items: baseline; gap: 4px 12px; flex-wrap: wrap; margin-bottom: 9px; }
+.source-name { overflow-wrap: anywhere; font-size: 13px; }
+.source-version { color: #626870; font-size: 12px; }
+.source-body { position: relative; display: grid; grid-template-columns: auto 1fr; max-height: min(52vh, 420px); overflow: auto; border-radius: 8px; background: #f7f8fa; overscroll-behavior: contain; }
+.source-body > span { display: block; white-space: pre; font: 12px/20px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; tab-size: 2; }
+.source-body .source-gutter { position: sticky; left: 0; width: 6.5ch; contain: size; overflow: hidden; background: #eef1f5; padding-inline: .6ch; text-align: end; color: #667085; user-select: none; z-index: 1; box-sizing: content-box; }
+.source-code { padding: 0 12px; min-width: max-content; }
+.source-target:empty::after { content: ' '; }
+.source-target { background: #ffebaa; color: inherit; box-shadow: 0 0 0 2px #ffebaa; }

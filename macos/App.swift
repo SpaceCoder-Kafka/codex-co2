@@ -99,7 +99,7 @@ struct AttentionLedger {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UNUserNotificationCenterDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKDownloadDelegate, WKUIDelegate, WKScriptMessageHandler, UNUserNotificationCenterDelegate {
     var window: NSWindow!
     var webView: WKWebView!
     var statusItem: NSStatusItem!
@@ -298,7 +298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let phase: String
         let origin, error, id, name, title, sessionId, importId, workspace, attachmentSummary: String?
         let targets: [Target]?
-        let changed, opened: Bool?
+        let changed, opened, canOpenHarness: Bool?
     }
 
     // The same short-lived worker keeps the selected plugin connection and
@@ -364,15 +364,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private func finishImport(_ pipe: ImportPipe, error: String? = nil) {
         pipe.close()
         importingLink = false
-        if let error { message(error) } else if ["正在查找本机 Agent…", "选择导入目标", "正在打开会话…"].contains(statusSource) { setStatus(previousImportStatus) }
+        if let error { message(error) } else if ["正在查找本机 Agent…", "正在连接 DeepSeek Harness…", "选择导入目标", "正在打开会话…"].contains(statusSource) { setStatus(previousImportStatus) }
     }
 
     private func askImport(_ pipe: ImportPipe, _ command: [String: String]) {
         let submitting = command["action"] == "import"
-        setStatus(submitting ? "正在导入会话…" : "正在查找本机 Agent…")
+        let waiting = command["action"] == "waitForHarness"
+        setStatus(waiting ? "正在连接 DeepSeek Harness…" : submitting ? "正在导入会话…" : "正在查找本机 Agent…")
         pipe.request(command) { reply in
             if let reply, reply.phase == "choose", let origin = reply.origin, let targets = reply.targets {
-                self.chooseImport(pipe, origin: origin, targets: targets, changed: reply.changed == true)
+                self.chooseImport(pipe, origin: origin, targets: targets, changed: reply.changed == true,
+                                  canOpenHarness: reply.canOpenHarness == true, requestedHarness: waiting)
             } else if let reply, reply.phase == "saved" {
                 self.openImport(pipe, receipt: reply)
             } else {
@@ -392,7 +394,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         // AppKit groups adjacent radio buttons by target and action.
     }
 
-    private func chooseImport(_ pipe: ImportPipe, origin: String, targets: [ImportReply.Target], changed: Bool) {
+    private func openHarnessForImport(_ completion: @escaping (Bool) -> Void) {
+        guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.deepseek.dsh") else {
+            completion(false); return
+        }
+        // Do not forward the invitation, project, or a proposed session.
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        NSWorkspace.shared.openApplication(at: app, configuration: configuration) { running, error in
+            DispatchQueue.main.async { completion(running != nil && error == nil) }
+        }
+    }
+
+    private func chooseImport(_ pipe: ImportPipe, origin: String, targets: [ImportReply.Target], changed: Bool,
+                              canOpenHarness: Bool, requestedHarness: Bool) {
         setStatus("选择导入目标")
         let alert = NSAlert()
         alert.messageText = localized("导入到其他Agent")
@@ -401,32 +416,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             : "选择本机 Agent。确认后，Co² 会新建独立会话，保留提问、回复和可下载的附件。导入不会发送消息。"
         var text = localized("来自 {origin}").replacingOccurrences(of: "{origin}", with: origin)
         if changed { text += "\n\n" + localized("刚才选择的 Agent 已不可用，尚未领取会话。") }
-        alert.informativeText = text + "\n\n" + localized(scope)
+        text += "\n\n" + localized(scope)
+        if canOpenHarness {
+            text += "\n\n" + localized(requestedHarness
+                ? "DeepSeek Harness 尚未连接。请检查 Co² 插件是否已启用，按提示重启 Harness 后刷新列表。"
+                : "打开 DeepSeek Harness 并连接 Co² 插件后，即可选择它。")
+        }
+        alert.informativeText = text
         let buttons = targets.map { NSButton(radioButtonWithTitle: $0.name, target: self, action: #selector(selectImportTarget(_:))) }
         let menu = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 330, height: 28))
         if !buttons.isEmpty {
+            let preferred = requestedHarness ? targets.firstIndex { $0.id == "deepseek-harness" } ?? 0 : 0
             if buttons.count <= 6 {
                 let list = NSStackView(views: buttons)
                 list.orientation = .vertical
                 list.alignment = .leading
                 list.spacing = 10
                 list.frame = NSRect(x: 0, y: 0, width: 330, height: CGFloat(30 * buttons.count))
-                buttons[0].state = .on
+                buttons[preferred].state = .on
                 alert.accessoryView = list
             } else {
                 menu.addItems(withTitles: targets.map(\.name))
+                menu.selectItem(at: preferred)
                 alert.accessoryView = menu
             }
             alert.addButton(withTitle: localized("导入"))
         }
-        alert.addButton(withTitle: localized("刷新列表"))
+        let openHarness = canOpenHarness ? alert.addButton(withTitle: localized("打开 DeepSeek Harness")) : nil
+        let refresh = alert.addButton(withTitle: localized("刷新列表"))
         alert.addButton(withTitle: localized("取消")).keyEquivalent = "\u{1b}"
         let choice = alert.runModal()
+        let action = choice.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        guard alert.buttons.indices.contains(action) else { finishImport(pipe); return }
         if choice == .alertFirstButtonReturn && !targets.isEmpty {
             let index = buttons.count > 6 ? menu.indexOfSelectedItem : buttons.firstIndex { $0.state == .on } ?? -1
             guard targets.indices.contains(index) else { finishImport(pipe); return }
             askImport(pipe, ["action": "import", "target": targets[index].id])
-        } else if choice == (targets.isEmpty ? .alertFirstButtonReturn : .alertSecondButtonReturn) {
+        } else if alert.buttons[action] === openHarness {
+            setStatus("正在连接 DeepSeek Harness…")
+            openHarnessForImport { opened in
+                if !opened { self.message("无法打开 DeepSeek Harness，请手动打开后刷新列表。") }
+                self.askImport(pipe, ["action": opened ? "waitForHarness" : "refresh"])
+            }
+        } else if alert.buttons[action] === refresh {
             askImport(pipe, ["action": "refresh"])
         } else { finishImport(pipe) }
     }
@@ -462,7 +494,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                     location += "\n" + self.localized("请在 DeepSeek Harness 的工作区 {workspace} 中查找。")
                         .replacingOccurrences(of: "{workspace}", with: "Co² · " + importId.prefix(8))
                 } else if id == "claude-code" {
-                    location += "\n" + self.localized("请在 Claude Desktop 的 Code 模式中查找。")
+                    alert.messageText = self.localized("已保存本地副本，Claude Desktop 尚未确认接收。")
+                    location = self.localized("请在 Claude Desktop 的 Code 模式中输入 /resume，查找「{title}」，或重试打开同一会话。无需重复导入。")
+                        .replacingOccurrences(of: "{title}", with: receipt.title ?? sessionId)
                 }
                 location += "\n\n" + self.localized("会话 ID") + "\n" + sessionId
                 if let path = receipt.workspace { location += "\n" + self.localized("项目目录") + "\n" + path }
@@ -1145,9 +1179,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         return .terminateLater
     }
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if action.shouldPerformDownload, action.sourceFrame.isMainFrame,
+           let owner = ownerURL, let target = action.request.url,
+           target.absoluteString.hasPrefix("blob:\(owner.scheme ?? "")://\(owner.host ?? ""):\(owner.port ?? 0)/") {
+            decisionHandler(.download); return
+        }
         guard let target = action.request.url, let owner = ownerURL,
               target.scheme == owner.scheme, target.host == owner.host, target.port == owner.port else { decisionHandler(.cancel); return }
         decisionHandler(.allow)
+    }
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String,
+                  completionHandler: @escaping (URL?) -> Void) {
+        let name = (suggestedFilename as NSString).lastPathComponent
+        guard ["md", "zip", "html"].contains((name as NSString).pathExtension.lowercased()) else {
+            completionHandler(nil); return
+        }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = name
+        panel.begin { result in completionHandler(result == .OK ? panel.url : nil) }
     }
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? { nil }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

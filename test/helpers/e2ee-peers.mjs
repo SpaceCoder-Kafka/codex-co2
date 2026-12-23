@@ -8,7 +8,7 @@ const relayFrames = new Set(['join', 'ping', 'hello', 'import-offer']);
 // plaintext JSON; the wrapper performs the handshake and seals/opens frames.
 // A join's `name` moves into the sealed identity message.
 // `key` is the room e2eeKey, or a function of roomId for rooms created later.
-export function sealedGuest(ws, { key: keyOption, onRaw } = {}) {
+export function sealedGuest(ws, { key: keyOption, onRaw, agent = false } = {}) {
   const keyFor = typeof keyOption === 'function' ? keyOption : () => keyOption;
   if (typeof keyOption !== 'function' && !e2ee.validKey(keyOption)) throw new Error('sealedGuest needs the room e2eeKey');
   let session = null, handshake = null, roomId = null, name = null;
@@ -41,7 +41,7 @@ export function sealedGuest(ws, { key: keyOption, onRaw } = {}) {
       rawSend(JSON.stringify(handshake.message));
     } else if (message.type === 'handshake' && handshake) {
       session = handshake.accept(message.payload); handshake = null;
-      rawSend(JSON.stringify(session.seal({ type: 'identity', name: name ?? 'Synthetic guest' })));
+      rawSend(JSON.stringify(session.seal({ type: 'identity', name: name ?? 'Synthetic guest', ...(agent ? { client: 'agent' } : {}) })));
     } else if (message.type === 'data' && message.payload?.type === 'sealed' && session) {
       message = { ...message, payload: session.open(message.payload).message };
     }

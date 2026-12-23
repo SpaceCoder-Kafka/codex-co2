@@ -206,6 +206,19 @@ test('assistant file scope follows only real absolute local link/media tokens an
   assert.equal(assistantFileRefs('item', Array.from({ length: 10 }, (_, i) => `[${i}](/synthetic/${i}.pdf)`).join(' '), 'key').length, 8);
 });
 
+test('Markdown sections and PDF pages keep the underlying document scope without accepting arbitrary fragments', async t => {
+  const { put } = await fixture(t);
+  const guide = await put('notes.md', 'readable guide');
+  const pdf = await put('pages.pdf', '%PDF-1.7');
+  const text = '[Guide](<' + guide + '#测试-1>) [page](<' + pdf + '#page=3>) '
+    + '[query](<' + guide + '?v=3#test>) [trace](/synthetic/log.trace#L5) [private](/synthetic/.coop/stage/notes.md#heading) '
+    + '[external](https://example.invalid/path.pdf#page=2) [code](/synthetic/example.js#test)';
+  const refs = assistantFileRefs('doc', text, 'session');
+  assert.deepEqual(refs.map(f => f.name), ['notes.md', 'pages.pdf']);
+  assert.equal((await readFilePreview(refs[0], { representation: 'original' })).bytes.toString(), 'readable guide');
+  assert.equal((await readFilePreview(refs[1], { representation: 'original' })).bytes.toString(), '%PDF-1.7');
+});
+
 test('assistant file display labels preserve inline text without becoming file authority', async t => {
   const { put } = await fixture(t), file = await put('synthetic-report.pdf', Buffer.from('%PDF-1.7\nsynthetic'));
   const text = `[**完整修改**与\`验证清单\` ![图标](/synthetic/icon.png)](${file}) [第二份](${file})\n\n![播放声音](/synthetic/sound.wav)`;
@@ -399,4 +412,67 @@ test('file transfer rechecks revocation after read and between chunks', async t 
     const chunks = []; room.deliver = p => { chunks.push(p); room.removeGuest(guest.id, false); return true; };
     await room.sendPreview(guest, 'a'.repeat(64), 'file'); assert.equal(chunks.length, stage === 'read' ? 0 : 1);
   }
+});
+
+test('inline visuals are scoped to one thread, support metadata, and never grant ordinary HTML execution', async t => {
+  const { dir } = await fixture(t);
+  const home = await fs.realpath(dir), threadId = 'selected';
+  t.mock.method(os, 'homedir', () => home);
+  const root = path.join(home, '.codex', 'visualizations', '2026', '12', '20', threadId);
+  await fs.mkdir(root, { recursive: true });
+  const file = path.join(root, '五个场景 long_name.html'), html = '<button>synthetic viewer</button>';
+  await fs.writeFile(file, html);
+  const marker = options => '\ue200visualize\ue202' + JSON.stringify({ path: file, ...options }) + '\ue201';
+  const parse = text => assistantFileRefs('answer', text, 'room key');
+  const [first, second] = parse('intro\n' + marker({ mode: 'wide', title: 'Example' }) + '\n\n' + marker());
+  assert.deepEqual([first.preview, first.syntax, first.label, first.index, second.index], ['visual', 'visual', 'Example', 0, 1]);
+  assert.notEqual(first.id, second.id);
+  assert.equal((await readFilePreview(first, { threadId })).bytes.toString(), html);
+  for (const options of [{ threadId: 'other' }, {}, { threadId, representation: 'original' }]) await assert.rejects(readFilePreview(first, options));
+  for (const text of [marker().slice(0, -1), marker({ extra: true }), marker({ mode: 'auto' }), marker({ path: 'x.html' }),
+    marker().replace('visualize', 'unknown'), '$$\n' + marker() + '\n$$', '~~~html\n' + marker() + '\n~~~',
+    '    ' + marker(), '\x60' + marker() + '\x60', file, 'embedded ' + marker()]) assert.deepEqual(parse(text), [], text);
+  const ordinary = path.join(home, 'project', 'report.html');
+  await fs.mkdir(path.dirname(ordinary)); await fs.writeFile(ordinary, html);
+  const [outside] = parse(marker({ path: ordinary }));
+  await assert.rejects(readFilePreview(outside, { threadId }));
+  const [attached] = fileRefs('user', [{ type: 'localFile', path: ordinary }], 'room key');
+  assert.equal(attached.preview, undefined);
+  assert.equal((await readFilePreview(attached)).mime, 'text/plain; charset=utf-8');
+});
+
+test('source links bind the real project file, parser position and optional line with no original or credential fallback', async t => {
+  const { dir } = await fixture(t);
+  const home = await fs.realpath(dir), projectRoot = path.join(home, 'project');
+  t.mock.method(os, 'homedir', () => home);
+  await fs.mkdir(projectRoot);
+  const target = path.join(projectRoot, 'source 中文.mjs');
+  await fs.writeFile(target, 'one\ntwo\nthree');
+  const href = encodeURI(target);
+  const parse = text => assistantFileRefs('answer', text, 'room key');
+  const refs = parse('[web](https://example.invalid) [入口](file:' + href + '#L319) [two](file://' + href + '#L1082) [three](' + href + '#L465) [plain](' + href + ')');
+  assert.deepEqual(refs.map(f => [f.index, f.line]), [[1, 319], [2, 1082], [3, 465], [4, undefined]]);
+  assert.equal(new Set(refs.map(f => f.id)).size, 4);
+  for (const ref of refs) {
+    assert.equal(ref.preview, 'source');
+    assert.equal((await readFilePreview(ref, { projectRoot })).bytes.toString(), 'one\ntwo\nthree');
+    await assert.rejects(readFilePreview(ref, { projectRoot, representation: 'original' }));
+    await assert.rejects(readFilePreview(ref));
+    await assert.rejects(readFilePreview(ref, { projectRoot: home }));
+    await assert.rejects(readFilePreview(ref, { projectRoot: path.parse(home).root }));
+  }
+  for (const name of ['.env', '.env.dev', '.envrc', '.npmrc', '.yarnrc.yml', 'auth.json', 'secrets.yaml', 'token.toml',
+    'credentials.local.json', 'service-account-prod.json', 'client_secret_123.json', '.git/config', 'key.pem', 'id_rsa']) {
+    assert.equal(parse('[safe label](' + projectRoot + '/' + name + ')').length, 0, name);
+  }
+  for (const token of ['[file](file://remote/a.js#L1)', '[file](relative/a.js#L1)', '[file](' + href + '?x=1)',
+    '![file](' + href + ')', href, '[ref](' + href + '#L0)', '$[ref](' + href + ')$', '\x60[ref](' + href + ')\x60']) assert.deepEqual(parse(token), [], token);
+  const read = name => readFilePreview(parse('[doc.txt](' + encodeURI(path.join(projectRoot, name)) + ')')[0], { projectRoot });
+  const outside = path.join(home, 'elsewhere.mjs');
+  await fs.writeFile(outside, 'outside');
+  await fs.symlink(outside, path.join(projectRoot, 'link.mjs'));
+  await fs.link(outside, path.join(projectRoot, 'hard.mjs'));
+  await fs.writeFile(path.join(projectRoot, 'large.ts'), Buffer.alloc(MAX_TEXT_BYTES + 1, 97));
+  await fs.writeFile(path.join(projectRoot, 'binary.py'), Buffer.from([0, 254]));
+  for (const name of ['../elsewhere.mjs', 'link.mjs', 'hard.mjs', 'large.ts', 'binary.py', 'missing.js']) await assert.rejects(read(name));
 });

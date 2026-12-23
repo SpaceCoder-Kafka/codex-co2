@@ -73,6 +73,8 @@ let recoveryRecord = null;
 let displayName = '';
 let lastRevision = null;
 let receivedSnapshot = false;
+let exportSnapshot, exportPolicy, preparedKey, preparingExport;
+let exportSerial = 0;
 let hasImportableContent = false, truncatedImport = false, activeImportTicket = null;
 let policyKnown = false;
 let requireApproval = true; // Until the host reports its policy (compatible with older hosts).
@@ -299,8 +301,8 @@ function updateControls() {
     desktopBoundary.textContent = input + `会话定时同步，${hostAgentName} 忙时消息会排队。历史附件和消息署名可能不完整。`;
   }
   if (!canPropose()) hasImportableContent = false;
-  ui['import-to-agent'].hidden = !admitted;
-  ui['import-to-agent'].disabled = !hasImportableContent;
+  ui['import-to-agent'].hidden = !admitted || exportPolicy?.formats.length === 0;
+  ui['import-to-agent'].disabled = ui['import-to-agent'].hidden || !hasImportableContent;
   if (!hasImportableContent && ui['agent-import-dialog'].open) ui['agent-import-dialog'].close();
   ui['proposal-text'].disabled = !canPropose();
   ui['send-button'].disabled = !canPropose() || (!ui['proposal-text'].value.trim() && !selectedUploads.length)
@@ -323,9 +325,11 @@ function send(message) {
     let frame = message;
     if (!relayFrames.has(message.type)) {
       if (!session || session.broken) return false;
-      // Acknowledgements use their own lane only when the relay budgets it (`ack-lane`).
+      // Use dedicated budgets only when negotiated by both the host and relay.
       const lane = message.type === 'upload-chunk' ? 'upload'
-        : message.type === 'transfer-ack' && contentCapabilities.includes('ack-lane') ? 'ack' : 'default';
+        : message.type === 'transfer-ack' && contentCapabilities.includes('ack-lane') ? 'ack'
+        : ['activity-request', 'image-request'].includes(message.type) && contentCapabilities.includes('resource-lane') ? 'resource'
+        : 'default';
       frame = session.seal(message, lane);
     }
     socket.send(JSON.stringify(frame));
@@ -334,7 +338,15 @@ function send(message) {
     return false;
   }
 }
-function endSession() { session?.close(); session = null; handshake = null; }
+function endSession() {
+  session?.close(); session = null; handshake = null;
+  finishHistory('连接已断开。');
+  historyFailure = ''; latestHistoryFrame = loadedHistory = null;
+  exportSnapshot = preparedKey = null;
+  exportPolicy = undefined;
+  preparingExport?.finish('连接已断开。');
+  window.Co2Export?.close();
+}
 function e2eeFailed() {
   setTerminal('无法建立加密连接。请确认打开的是完整邀请链接（包括 k= 部分），或请分享者发送新邀请。', '加密连接失败', { preserveIdentity: true });
 }
@@ -713,6 +725,7 @@ function renderMessage(item, parent) {
   if (item.role === 'user') userMessageBody(text, item);
   else if (window.renderMarkdown) {
     text.className += ' markdown';
+    let sourceUnavailable = false;
     window.renderMarkdown(text, item.text, { renderImage(parent, index) {
       const ref = item.images?.find(image => image.syntax !== 'link' && image.index === index);
       if (!images || !ref) return false;
@@ -720,11 +733,27 @@ function renderMessage(item, parent) {
     }, renderFile(parent, index, syntax, context) {
       const image = syntax === 'link' && item.images?.find(image => image.syntax === 'link' && image.linkIndex === index);
       if (image) return !!images?.render([image], parent, { inline: true, link: true });
+      const preview = item.previews?.find(file => file.index === index && file.syntax === syntax);
+      if (preview && window.Co2Previews) {
+        if (!preview.id && preview.preview === 'source') {
+          const label = document.createElement('span');
+          label.className = 'source-disabled';
+          label.textContent = (preview.label || preview.name) + (preview.line ? '（第 ' + preview.line + ' 行）' : '');
+          label.title = '本次共享未开放源码';
+          sourceUnavailable = true;
+          parent.append(label); return true;
+        }
+        return !!images?.render([preview], parent, { inline: true });
+      }
       const ref = item.files?.find(file => file.index === index && file.syntax === syntax);
       const card = syntax === 'link' && context?.standalone === true
         && (ref?.kind === 'download' || /\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|md|markdown|txt|json)$/i.test(ref?.name ?? ''));
       return !!(images && ref && images.render([ref], parent, { inline: true, card }));
     } });
+    if (sourceUnavailable) {
+      const note = document.createElement('div'); note.className = 'source-access-note';
+      note.textContent = '本次共享未开放源码'; text.append(note);
+    }
     enhanceRichText(text);
   } else text.textContent = item.text;
   article.append(label, text);
@@ -770,7 +799,7 @@ function renderTranscript(items, parent) {
     } else if (item.role === 'activity') seenWork.add(item.turnId);
   }
   const foldable = item => /^[a-f0-9]{64}$/.test(item.turnId ?? '') && (item.role === 'activity' && !['diff', 'plan'].includes(item.kind)
-    || item.role === 'assistant' && item.phase === 'commentary' && !responses.has(item) && !item.images?.length && !item.files?.length);
+    || item.role === 'assistant' && item.phase === 'commentary' && !responses.has(item) && !item.images?.length && !item.files?.length && !item.previews?.length);
   const groups = new Map();
   for (const item of items) if (foldable(item)) {
     let group = groups.get(item.turnId);
@@ -839,7 +868,8 @@ function transcriptBlocks(root) {
 function replaceTranscript(content) {
   pendingNodes = [];
   const previous = transcriptBlocks(ui.messages);
-  if (!previous.size) { ui.messages.replaceChildren(content); return; }
+  const visuals = window.Co2Previews?.retained(ui.messages, content) ?? [];
+  if (!previous.size && !visuals.length) { ui.messages.replaceChildren(content); return; }
   const next = transcriptBlocks(content);
   const active = document.activeElement;
   const selection = document.getSelection();
@@ -858,11 +888,12 @@ function replaceTranscript(content) {
     if (code.className !== nextCode.className || !after.startsWith(before)) continue;
     retained.push({ block, target, pre, code, suffix: after.slice(before.length), focused, selected, scrollLeft, scrollTop });
   }
-  if (!retained.length) { ui.messages.replaceChildren(content); return; }
+  if (!retained.length && !visuals.length) { ui.messages.replaceChildren(content); return; }
   // Both trees must be connected for moveBefore to preserve native gestures.
-  const rows = [...ui.messages.children];
-  ui.messages.append(content);
-  for (const { block, target, code, suffix } of retained) {
+  const pinned = visuals.length ? window.Co2Previews.keepFrames(ui.messages, content, visuals) : null;
+  const rows = pinned?.obsolete ?? [...ui.messages.children];
+  if (!pinned) ui.messages.append(content);
+  for (const { block, target, code, suffix } of pinned ? retained : [...retained, ...visuals]) {
     if (suffix) {
       // Append without replacing the text nodes at the ends of a selection.
       code.append(document.createTextNode(suffix));
@@ -873,11 +904,83 @@ function replaceTranscript(content) {
     target.remove();
   }
   for (const row of rows) row.remove();
+  for (const body of pinned?.markdown ?? []) enhanceRichText(body);
   for (const { pre, focused, selected, scrollLeft, scrollTop } of retained) {
     if (focused && document.activeElement !== active) active.focus({ preventScroll: true });
     if (selected) selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
     pre.scrollLeft = scrollLeft;
     pre.scrollTop = scrollTop;
+  }
+}
+
+let latestHistoryFrame, loadedHistory, historyDownload, historyFailure = '';
+function finishHistory(error) {
+  const pending = historyDownload;
+  if (!pending) return;
+  clearTimeout(pending.timer);
+  historyDownload = null;
+  historyFailure = error || '';
+  if (error) pending.reject(Error(error));
+  else pending.resolve();
+}
+function historyNotice() {
+  if (!exportSnapshot?.canLoadHistory || !canPropose()) return;
+  const bar = ui['history-status'];
+  bar.hidden = false;
+  bar.textContent = historyFailure || '当前只显示部分共享历史。';
+  const button = document.createElement('button');
+  button.type = 'button'; button.disabled = !!historyDownload;
+  button.textContent = historyDownload ? '正在加载…' : '加载更早消息';
+  button.onclick = () => loadEarlier().catch(() => historyNotice());
+  bar.append(button);
+}
+function loadEarlier() {
+  if (historyDownload) return historyDownload.promise;
+  if (!canPropose() || !exportSnapshot?.canLoadHistory) return Promise.reject(Error('请刷新会话后重试。'));
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+  let resolve, reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  historyDownload = { id, parts: [], promise, resolve, reject };
+  historyFailure = '';
+  historyNotice();
+  armHistoryTimeout();
+  if (!send({ type: 'history-request', historyId: id })) finishHistory('连接不可用，请重试。');
+  return promise;
+}
+function armHistoryTimeout() {
+  clearTimeout(historyDownload.timer);
+  historyDownload.timer = window.setTimeout(() => {
+    finishHistory('加载较早消息超时，当前仍为最近的共享内容。');
+    historyNotice();
+  }, 35000);
+}
+function receiveHistory(frame) {
+  const pending = historyDownload;
+  if (!pending || frame.historyId !== pending.id || !canPropose()) return;
+  try {
+    if (frame.type !== 'history-chunk' || !Number.isSafeInteger(frame.total) || frame.total < 1 || frame.total > Math.ceil(64 * 1024 * 1024 / 30720)
+        || frame.index !== pending.parts.length || frame.index >= frame.total || pending.total && pending.total !== frame.total
+        || typeof frame.data !== 'string' || !frame.data.length || frame.data.length > 40960) throw Error();
+    pending.total = frame.total;
+    pending.parts.push(Uint8Array.from(atob(frame.data), c => c.charCodeAt(0)));
+    if (pending.parts.length < frame.total) {
+      if (pending.parts.length % 4 === 0) send({ type: 'transfer-ack', historyId: pending.id, index: frame.index });
+      armHistoryTimeout(); return;
+    }
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    const text = pending.parts.map(part => decoder.decode(part, { stream: true })).join('') + decoder.decode();
+    const history = JSON.parse(text);
+    if (history.id !== pending.id || !Array.isArray(history.items)
+      || !history.items.every(item => typeof item?.text === 'string' && ['user','assistant','activity'].includes(item.role))) throw Error();
+    loadedHistory = history;
+    renderSnapshot(latestHistoryFrame);
+    if (exportSnapshot?.historyId !== pending.id) throw Error();
+    ui.conversation.scrollTop = 0;
+    finishHistory();
+  } catch {
+    loadedHistory = null;
+    finishHistory('未能加载更早消息，已保留当前对话。');
+    historyNotice();
   }
 }
 
@@ -887,6 +990,13 @@ function renderSnapshot(payload) {
   if (typeof payload.revision === 'number' && Number.isFinite(payload.revision)) {
     if (lastRevision !== null && payload.revision < lastRevision) return;
     lastRevision = payload.revision;
+  }
+  if (JSON.stringify(exportPolicy) !== JSON.stringify(payload.exportPolicy)) {
+    exportPolicy = payload.exportPolicy;
+    preparedKey = activeImportTicket = null;
+    preparingExport?.finish('导出设置已更改，请重新选择。');
+    window.Co2Export?.close();
+    if (ui['agent-import-dialog'].open) ui['agent-import-dialog'].close();
   }
   clearRichText();
   const bridge = payload.desktopBridge === true;
@@ -901,15 +1011,20 @@ function renderSnapshot(payload) {
   const reportedHost = typeof payload.host?.name === 'string' && payload.host.name.trim() && [...payload.host.name].length <= 60 ? payload.host.name : '';
   hostAgentName = reportedHost || (payload.hostAgent === 'claude-code' ? 'Claude Code' : 'Codex');
   proposalLabels.queued = `已提交到 ${hostAgentName} 队列`;
-  contentCapabilities = Array.isArray(payload.capabilities) ? payload.capabilities.filter(c => ['file-original', 'activity-details', 'transfer-ack', 'ack-lane'].includes(c)) : [];
+  contentCapabilities = Array.isArray(payload.capabilities) ? payload.capabilities.filter(c => ['file-original', 'activity-details', 'transfer-ack', 'ack-lane', 'resource-lane'].includes(c)) : [];
   const nearBottom = nearConversationBottom();
   const previousScrollTop = ui.conversation.scrollTop;
   const firstSnapshot = !receivedSnapshot;
   const allItems = payload.items.filter((item) => item && ['user', 'assistant', 'activity'].includes(item.role)
     && typeof item.text === 'string' && (item.role !== 'activity' || contentCapabilities.includes('activity-details')));
-  const items = allItems.slice(-500);
+  latestHistoryFrame = payload;
+  const recent = { items: allItems.slice(-500), historyDetailsOmitted: payload.historyDetailsOmitted,
+    historyTruncated: !!(payload.historyTruncated || payload.historyDetailsOmitted || allItems.length > 500) };
+  const visible = loadedHistory ? window.Co2Export.historyView(recent, loadedHistory) : recent;
+  if (!visible.historyId) loadedHistory = null;
+  const items = visible.items;
   hostOnline = payload.status !== 'offline';
-  images?.retain(new Set(items.flatMap(item => [...(item.images ?? []), ...(item.files ?? []), ...(item.role === 'activity' ? [{ id: item.detailId }] : [])].map(file => file.id))));
+  images?.retain(new Set(items.flatMap(item => [...(item.images ?? []), ...(item.files ?? []), ...(item.previews ?? []), ...(item.role === 'activity' ? [{ id: item.detailId }] : [])].map(file => file.id))));
   const nextAssistantTexts = new Map(items.filter(item => item.role === 'assistant')
     .map(item => [item.id, item.text]));
   const hasNewReply = !firstSnapshot && [...nextAssistantTexts].some(([id, text]) =>
@@ -936,8 +1051,17 @@ function renderSnapshot(payload) {
   const hasRoomAttachment = ref => ref && typeof ref.name === 'string' && /^[a-f0-9]{64}$/.test(ref.id) && ref.url === undefined;
   hasImportableContent = items.some(item => item.role !== 'activity' && (item.text.trim()
     || item.files?.some(hasRoomAttachment) || item.images?.some(hasRoomAttachment)));
-  truncatedImport = payload.historyTruncated === true || payload.historyDetailsOmitted === true || allItems.length > items.length;
-  const partialHistory = allItems.length > 500 || payload.historyTruncated === true || payload.historyDetailsOmitted === true;
+  truncatedImport = visible.historyTruncated || visible.historyDetailsOmitted === true;
+  if (window.Co2Export) {
+    if (exportSnapshot && (exportSnapshot.historyId !== visible.historyId
+      || JSON.stringify(exportSnapshot.recent) !== JSON.stringify(recent.items))) window.Co2Export.changed();
+    exportSnapshot = { title: ui['thread-title'].textContent, host: payload.host,
+      version: payload.exportVersion, items, recent: recent.items, historyId: visible.historyId,
+      canLoadHistory: !!(truncatedImport && !visible.historyId && payload.historyAvailable && window.Co2Export.historyView),
+      historyDetailsOmitted: visible.historyDetailsOmitted === true, historyTruncated: visible.historyTruncated };
+    hasImportableContent = items.length > 0 && hostOnline;
+  }
+  const partialHistory = truncatedImport;
   ui['history-note'].hidden = !partialHistory;
   ui['history-status'].hidden = !partialHistory;
   ui['history-status'].textContent = !partialHistory ? '' : payload.historyDetailsOmitted === true
@@ -949,6 +1073,11 @@ function renderSnapshot(payload) {
       : '当前仅展示最近的共享文字，较早或过长的内容可能已截断。';
   ui['history-note'].textContent = payload.historyDetailsOmitted === true
     ? `为读取对话，部分执行细节已省略；当前视图可能不含全部历史。${allItems.length > 500 || payload.omittedActivities > 0 ? historyNote : ''}` : historyNote;
+  if (visible.historyId && partialHistory) {
+    ui['history-status'].textContent = visible.historyTruncated
+      ? '已加载分享端可提供的消息，仍有较早内容或部分正文无法取得。' : '已加载共享问答，部分执行详情不可用。';
+    ui['history-note'].textContent = ui['history-status'].textContent;
+  }
   receivedSnapshot = true;
   hostOnline = payload.status !== 'offline';
   const agentStatus = ui['agent-status'];
@@ -971,6 +1100,7 @@ function renderSnapshot(payload) {
     ui['sync-label'].textContent = '已暂停 · 显示上次同步内容';
   }
   updateControls();
+  historyNotice();
   if (nearBottom || firstSnapshot) {
     viewLatestReply();
   } else {
@@ -1264,6 +1394,9 @@ function handleMessage(message) {
         refreshCollaboration();
       }
       if (['image-chunk', 'image-unavailable', 'file-chunk', 'file-unavailable', 'activity-chunk', 'activity-unavailable'].includes(payload.type)) images?.receive(payload);
+      if (payload.type === 'export-ready' && preparingExport && payload.request === preparingExport.request)
+        preparingExport.finish(payload.error);
+      if (payload.type === 'history-chunk' || payload.type === 'history-unavailable') receiveHistory(payload);
       if (payload.type === 'snapshot') renderSnapshot(payload);
       if (payload.type === 'message-policy' && typeof payload.requireApproval === 'boolean') {
         requireApproval = payload.requireApproval;
@@ -1442,8 +1575,58 @@ ui['collaboration-toggle'].addEventListener('click', () => {
   if (ui['collaboration-panel'].hidden) { refreshCollaboration(); showCollaboration(); }
   else closeCollaboration();
 });
+function prepareExport(message) {
+  const request = ++exportSerial;
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => finish('导出准备超时，请刷新。'), 15000);
+    function finish(error) {
+      window.clearTimeout(timer);
+      preparingExport = null;
+      if (error) reject(Error(error)); else resolve();
+    }
+    preparingExport = { request, finish };
+    if (!send({ ...message, request })) finish('连接不可用。');
+  });
+}
 ui['import-to-agent'].addEventListener('click', () => {
-  if (!canPropose() || !hasImportableContent) return;
+  if (!canPropose() || !hasImportableContent || exportPolicy?.formats.length === 0) return;
+  preparedKey = null;
+  if (window.Co2Export) {
+    window.Co2Export.open({
+      anchor: ui['import-to-agent'],
+      exportPolicy,
+      agentPicker: true,
+      read() {
+        if (!exportSnapshot || !canPropose()) throw Error('会话已断开。');
+        if (exportSnapshot.version) send({ type: 'export-freeze', version: exportSnapshot.version, historyId: exportSnapshot.historyId });
+        return exportSnapshot;
+      },
+      loadEarlier,
+      image: (ref, view, format) => images.exportResource(ref.id, 'image', ref.name, exportPolicy && { version: view.version, format }),
+      file: (ref, view, format) => images.exportResource(ref.id, ref.kind ?? 'download', ref.name, exportPolicy && { version: view.version, format }),
+      detail: item => images.exportResource(item.detailId, 'activity'),
+      // A newer host checks that this frozen selection is still exportable
+      // before the local download, even if every attachment was cached.
+      authorize: (view, format) => exportPolicy && prepareExport({ type: 'export-authorize', version: view.version, format }),
+      async import(selection) {
+        if (!selection.version) throw Error('分享端不支持按选择导入，请升级 Co² 或导出文件。');
+        const key = e2ee.newKey();
+        await prepareExport({ type: 'export-import', ...selection, key });
+        if (!canPropose()) throw Error('连接不可用。');
+        preparedKey = key;
+        ui['agent-import-actions'].hidden = false;
+        ui['agent-import-status'].textContent = '';
+        ui['agent-import-scope'].textContent = '将所选 ' + selection.indices.length + ' 条记录导入独立会话。';
+        ui['agent-import-dialog'].showModal();
+        launchReceiver();
+      },
+      close() { preparingExport?.finish('已取消。'); },
+    });
+    return;
+  }
+  if (ui['import-to-agent'].getAttribute?.('aria-controls') === 'export-menu') {
+    ui.notice.textContent = '导出组件加载失败，请刷新页面。'; return;
+  }
   ui['agent-import-actions'].hidden = false;
   ui['agent-import-scope'].textContent = truncatedImport
     ? '共享记录已截断，仅导入当前共享范围内的提问、回复和附件。'
@@ -1452,13 +1635,15 @@ ui['import-to-agent'].addEventListener('click', () => {
   launchReceiver();
 });
 function launchReceiver() {
+  if (exportPolicy && !exportPolicy.formats.includes('agent')) return;
   if (!ui['agent-import-dialog'].open || ui['agent-import-actions'].hidden || !canPropose() || !hasImportableContent) return;
   const ticket = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, '0')).join('');
   // A fresh key per attempt seals the manifest and originals for this
   // device's Co². The host receives it sealed; the relay never sees it.
-  const importKey = e2ee.newKey();
+  if (window.Co2Export && !preparedKey) return;
+  const importKey = preparedKey ?? e2ee.newKey();
   activeImportTicket = ticket;
-  if (!send({ type: 'import-key', key: importKey }) || !send({ type: 'import-offer', ticket })) {
+  if ((!preparedKey && !send({ type: 'import-key', key: importKey })) || !send({ type: 'import-offer', ticket })) {
     activeImportTicket = null;
     ui['agent-import-status'].textContent = '无法联系共享服务，请在连接恢复后重试。';
     return;
@@ -1477,7 +1662,7 @@ function launchReceiver() {
 }
 ui['retry-agent-import'].addEventListener('click', launchReceiver);
 ui['close-agent-import'].addEventListener('click', () => ui['agent-import-dialog'].close());
-ui['agent-import-dialog'].addEventListener('close', () => { activeImportTicket = null; });
+ui['agent-import-dialog'].addEventListener('close', () => { activeImportTicket = preparedKey = null; });
 ui['collaboration-back'].addEventListener('click', () => showCollaboration());
 ui['collaboration-close'].addEventListener('click', () => closeCollaboration());
 ui['open-proposals'].addEventListener('click', () => showCollaboration('proposals'));

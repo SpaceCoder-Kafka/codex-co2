@@ -20,7 +20,7 @@ import { ATTACHMENT_CHUNK_BYTES } from './host-protocol.mjs';
 export const CLAUDE_CODE_PROVIDER = Object.freeze({ id: 'claude-code', name: 'Claude Code', version: '0.3.0' });
 export const CLAUDE_CODE_CAPABILITIES = Object.freeze({
   'sessions.list': 'full', 'sessions.import': 'none', 'read.messages': 'full', 'read.phases': 'none', 'read.commands': 'full', 'read.tools': 'full',
-  'read.diffs': 'none', 'read.plans': 'none', 'read.images': 'partial', 'read.files': 'partial', 'read.turn-timing': 'none',
+  'read.diffs': 'none', 'read.plans': 'none', 'read.images': 'partial', 'read.files': 'partial', 'read.source': 'none', 'read.visual': 'none', 'read.turn-timing': 'none',
   'read.history-truncation': 'full', 'deliver.text': 'full', 'deliver.attachments': 'full', 'deliver.author-binding': 'full',
   'deliver.wake-idle': 'full', 'deliver.confirm': 'full', 'deliver.in-place-reply': 'partial', 'control.approval-pending': 'none',
   'control.peer-cannot-approve': 'full', 'lifecycle.closed-notice': 'full',
@@ -160,6 +160,7 @@ export function createClaudeCodeProvider({ mode = 'registry', ownSession, ownSoc
       }
       return { title: sessionTitle(session, await transcriptTitle(file)).slice(0, 512) };
     },
+    exportSession(id) { return handlers.readSession(id); },
     async readSession(id) {
       const session = await find(id);
       if (!session) throw error('这条 Claude Code 会话已关闭', 'session_not_found');

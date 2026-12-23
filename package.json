@@ -1,6 +1,6 @@
 {
   "name": "codex-co2",
-  "version": "0.7.3",
+  "version": "0.7.5",
   "private": true,
   "type": "module",
   "description": "Real-time collaboration for Codex",
@@ -38,7 +38,8 @@
     "agent-plugin:sync": "node scripts/sync-agent-plugin.mjs",
     "agent-plugin:check": "node scripts/sync-agent-plugin.mjs --check",
     "claude-plugin:latest": "node scripts/claude-plugin-latest.mjs",
-    "agent-mcp": "node bin/co2-agent-mcp.mjs"
+    "agent-mcp": "node bin/co2-agent-mcp.mjs",
+    "test:browser:previews": "node --test test/inline-previews.browser.mjs"
   },
   "dependencies": {
     "markdown-it": "15.0.3",
@@ -46,17 +47,22 @@
   },
   "license": "MIT",
   "devDependencies": {
+    "@jitl/quickjs-singlefile-browser-release-sync": "0.32.0",
     "@noble/ciphers": "2.4.0",
     "@noble/curves": "2.4.0",
     "@noble/hashes": "2.4.0",
+    "@observablehq/plot": "0.6.17",
     "dompurify": "3.4.17",
     "esbuild": "0.28.2",
     "exceljs": "4.4.0",
     "fflate": "0.8.3",
     "highlight.js": "11.12.0",
     "katex": "0.19.1",
+    "linkedom": "0.18.15",
     "mermaid": "12.2.0",
     "papaparse": "5.7.0",
-    "pdfjs-dist": "6.5.438"
+    "pdfjs-dist": "6.5.438",
+    "playwright-core": "1.66.1",
+    "quickjs-emscripten-core": "0.32.0"
   }
 }

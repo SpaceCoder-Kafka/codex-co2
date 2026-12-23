@@ -3,9 +3,10 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { inlinePreviewAssets } from '../lib/web-assets.mjs';
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const inputs = ['package-lock.json', 'public/e2ee-entry.mjs', 'lib/e2ee-protocol.mjs', 'public/preview-renderers.mjs', 'public/office-preview.mjs', 'public/office-worker.mjs', 'public/xlsx-worker.mjs', 'public/rich-render.mjs', 'public/rich-render.html', 'scripts/build-web.mjs'];
+const inputs = ['public/export.mjs', 'lib/export-policy.mjs', 'lib/history-view.mjs', 'lib/markdown-parser.mjs', 'lib/markdown-references.mjs', 'package-lock.json', 'public/e2ee-entry.mjs', 'lib/e2ee-protocol.mjs', 'public/preview-renderers.mjs', 'public/office-preview.mjs', 'public/office-worker.mjs', 'public/xlsx-worker.mjs', 'public/rich-render.mjs', 'public/rich-render.html', 'public/inline-previews.mjs', 'lib/preview-markup.mjs', 'lib/web-assets.mjs', 'public/visual-platform.js', 'public/visual-runtime.mjs', 'public/visual-worker.mjs', 'public/visual-render.mjs', 'public/visual-render.html', 'scripts/build-web.mjs'];
 const mime = name => name.endsWith('.html') ? 'text/html; charset=utf-8' : name.endsWith('.css') ? 'text/css; charset=utf-8' : name.endsWith('.ttf') ? 'font/ttf' : /\.(?:bcmap|pfb)$/.test(name) ? 'application/octet-stream' : 'text/javascript; charset=utf-8';
 async function sourceDigest(root) {
   const hash = createHash('sha256');
@@ -30,11 +31,19 @@ export async function buildWeb({ root = projectRoot, publicDir = path.join(root,
   const common = { bundle: true, minify: true, sourcemap: false, platform: 'browser', target: ['chrome120', 'firefox122', 'safari17'], legalComments: 'inline', logLevel: 'silent', plugins: [isolatedDependencies] };
   const result = await build({ ...common, absWorkingDir: root, entryPoints: { previews: 'public/preview-renderers.mjs', 'office.worker': 'public/office-worker.mjs', 'xlsx.worker': 'public/xlsx-worker.mjs' }, outdir: vendor, format: 'esm', splitting: true, outExtension: { '.js': '.mjs' }, chunkNames: 'chunk-[hash]', metafile: true, external: ['node:*', '@napi-rs/canvas'] });
   await build({ ...common, absWorkingDir: root, entryPoints: ['public/rich-render.mjs'], outfile: path.join(vendor, 'rich-render.js'), format: 'iife', external: ['node:*'] });
+  await build({ ...common, absWorkingDir: root, entryPoints: ['public/inline-previews.mjs'], outfile: path.join(vendor, 'inline-previews.js'), format: 'iife' });
+  // The DOM and Plot libraries are input to the interpreter, not the guest page.
+  const virtual = await build({ ...common, absWorkingDir: root, entryPoints: ['public/visual-runtime.mjs'],
+    write: false, format: 'iife', banner: { js: await fs.readFile(path.join(root, 'public/visual-platform.js'), 'utf8') } });
+  await build({ ...common, absWorkingDir: root, entryPoints: ['public/visual-worker.mjs'], outfile: path.join(vendor, 'visual-worker.mjs'),
+    format: 'esm', define: { __CO2_VISUAL_RUNTIME__: JSON.stringify(virtual.outputFiles[0].text) } });
+  await build({ ...common, absWorkingDir: root, entryPoints: ['public/visual-render.mjs'], outfile: path.join(vendor, 'visual-render.js'), format: 'iife' });
   // The guest page loads this classic script before invite-recovery.js and guest.js.
   await build({ ...common, absWorkingDir: root, entryPoints: ['public/e2ee-entry.mjs'], outfile: path.join(vendor, 'e2ee.js'), format: 'iife' });
   await fs.copyFile(dependencyRequire.resolve('pdfjs-dist/build/pdf.worker.mjs'), path.join(vendor, 'pdf.worker.mjs'));
+  await build({ ...common, absWorkingDir: root, entryPoints: ['public/export.mjs'], outfile: path.join(vendor, 'export.js'), format: 'iife', external: ['/vendor/previews.mjs'] });
   const names = Object.keys(result.metafile.outputs).map(name => path.relative(vendor, path.resolve(root, name)));
-  names.push('rich-render.js', 'e2ee.js', 'pdf.worker.mjs');
+  names.push('export.js', 'inline-previews.js', 'rich-render.js', 'visual-render.js', 'visual-worker.mjs', 'e2ee.js', 'pdf.worker.mjs');
   const pdfRoot = path.resolve(path.dirname(dependencyRequire.resolve('pdfjs-dist/build/pdf.worker.mjs')), '..');
   for (const [source, destination, allowed] of [['cmaps', 'pdf-cmaps', /\.bcmap$/], ['standard_fonts', 'pdf-fonts', /\.(?:pfb|ttf)$/], ['wasm', 'pdf-codecs', /^(?:jbig2|openjpeg)_nowasm_fallback\.js$/]]) {
     const files = (await fs.readdir(path.join(pdfRoot, source))).filter(name => allowed.test(name)).sort();
@@ -43,6 +52,7 @@ export async function buildWeb({ root = projectRoot, publicDir = path.join(root,
   }
   const assets = Object.fromEntries(names.sort().map(name => ['/vendor/' + name.replaceAll(path.sep, '/'), 'vendor/' + name.replaceAll(path.sep, '/')]));
   assets['/rich-render.html'] = 'rich-render.html';
+  assets['/visual-render.html'] = 'visual-render.html';
   const manifest = { version: 1, sourceSHA256: await sourceDigest(root), assets, files: {} };
   for (const [url, name] of Object.entries(assets)) manifest.files[url] = createHash('sha256').update(await fs.readFile(path.join(publicDir, name))).digest('hex');
   await fs.writeFile(path.join(vendor, 'asset-manifest.json'), JSON.stringify(manifest));
@@ -58,9 +68,10 @@ export async function ensureWebAssets({ root = projectRoot, publicDir = path.joi
   let manifest;
   try {
     manifest = JSON.parse(await fs.readFile(path.join(publicDir, 'vendor/asset-manifest.json'), 'utf8'));
-    if (manifest.version !== 1 || manifest.sourceSHA256 !== await sourceDigest(root)) manifest = null;
+    if (manifest.version !== 1 || manifest.sourceSHA256 !== await sourceDigest(root)
+      || inlinePreviewAssets.some(url => manifest.assets[url] !== url.slice(1))) manifest = null;
     else for (const [url, name] of Object.entries(manifest.assets)) {
-      if (!/^\/vendor\/(?:pdf-(?:cmaps|fonts|codecs)\/)?[a-zA-Z0-9._-]+$/.test(url) && url !== '/rich-render.html' || typeof name !== 'string' || name.includes('..') || path.isAbsolute(name)) throw Error('Invalid web asset manifest');
+      if (!/^\/vendor\/(?:pdf-(?:cmaps|fonts|codecs)\/)?[a-zA-Z0-9._-]+$/.test(url) && !['/rich-render.html', '/visual-render.html'].includes(url) || typeof name !== 'string' || name.includes('..') || path.isAbsolute(name)) throw Error('Invalid web asset manifest');
       const bytes = await fs.readFile(path.join(publicDir, name));
       if (createHash('sha256').update(bytes).digest('hex') !== manifest.files[url]) { manifest = null; break; }
     }

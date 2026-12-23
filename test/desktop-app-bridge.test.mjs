@@ -147,6 +147,48 @@ test('token, generation, Host, Origin and duplicate connections are rejected', a
   assert.equal(manager.connected, true);
 });
 
+test('a delayed watchdog after sleep lets the original bridge resume before expiring it', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const { manager, runtimeDir } = await fixture(t);
+  const bridge = await startDesktopBridge({ runtimeDir, sourceThreadId: 'synthetic-source', nativeRequest: catalogOrRead([]) });
+  t.after(() => bridge.close());
+  manager.selectThread('synthetic-a');
+  now += 600000;
+  t.mock.timers.tick(10000);
+  assert.equal(manager.connected, true, 'a suspended manager missed its own checks too');
+  assert.equal((await manager.readPage('synthetic-a', {})).thread.id, 'synthetic-a');
+});
+
+test('a peer that stays silent still expires after normal watchdog checks', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() });
+  const { manager, descriptor } = await fixture(t);
+  const { request } = await connectRaw(descriptor);
+  t.after(() => request.destroy());
+  const disconnected = once(manager.eventEmitter, 'disconnected');
+  for (let i = 0; i < 3; i++) t.mock.timers.tick(10000);
+  assert.equal(manager.connected, true);
+  t.mock.timers.tick(10000);
+  assert.equal(manager.connected, false);
+  assert.deepEqual(await disconnected, [{ code: 'desktop_bridge_timeout' }]);
+});
+
+test('wake grace cannot be renewed indefinitely without a message', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const { manager, descriptor } = await fixture(t);
+  const { request } = await connectRaw(descriptor);
+  t.after(() => request.destroy());
+  now += 600000;
+  t.mock.timers.tick(10000);
+  assert.equal(manager.connected, true);
+  now += 600000;
+  t.mock.timers.tick(10000);
+  assert.equal(manager.connected, false);
+});
+
 test('reconnect rotates credentials, rejects pending reads and restores only selected scopes', async t => {
   const { runtimeDir, manager, descriptor } = await fixture(t);
   let release;

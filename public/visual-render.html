@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>交互图表</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --text:#1d2023; --muted:#686d76; --line:#e0e3e8; --primary:#0676ee;
+  --primary-foreground:white; --background:Canvas; --foreground:CanvasText;
+  --muted-foreground:var(--muted); --border:var(--line);
+  --accent:color-mix(in srgb, var(--primary) 10%, Canvas); --accent-foreground:var(--text);
+  --secondary:var(--color-background-secondary); --secondary-foreground:var(--text);
+  --card:Canvas; --card-foreground:var(--text); --radius:10px;
+  --destructive:#c33232; --ring:var(--primary);
+  --viz-series-1:#2563eb; --viz-series-2:#0d9488; --viz-series-3:#ea580c;
+  --viz-series-4:#9333ea; --viz-series-5:#dc2626; --viz-series-6:#0284c7;
+  --color-text-primary:var(--text); --color-text-secondary:var(--muted);
+  --color-border-primary:var(--line); --color-border-secondary:var(--line);
+  --color-background-primary:Canvas; --color-background-secondary:color-mix(in srgb, CanvasText 5%, Canvas);
+  font: 14px/1.5 system-ui, sans-serif; color: CanvasText;
+}
+* {box-sizing:border-box}
+body {margin:0}
+main {display:flow-root; padding:3px; overflow-wrap:anywhere}
+p,h1,h2,h3,h4,figure {margin:.5rem 0}
+h1,h2,h3,h4 {font-weight:600; line-height:1.4}
+h1 {font-size:1.4rem} h2 {font-size:1.25rem} h3 {font-size:1.1rem}
+button,input,select,textarea,.btn {font:inherit;color:inherit;accent-color:var(--primary)}
+button,select,.btn,.form-control,.form-select {
+  padding:.34em .8em; border:1px solid var(--line); border-radius:9px; background:transparent;
+}
+button,.btn,select {cursor:pointer}
+button:hover,.btn:hover {background-color:var(--color-background-secondary)}
+button:disabled {opacity:.5;cursor:default}
+.nav,.viz-controls,dash-tabs,.btn-group {display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:.75em 0}
+.nav-pills .nav-link,dash-tabs button {border-radius:999px}
+.nav-justified .nav-link {flex:1}
+.active.nav-link,[role=tab][aria-selected=true],.btn[aria-pressed=true],.btn.is-selected,.btn.btn-primary {
+  background:var(--primary); border-color:var(--primary); color:var(--primary-foreground);
+}
+.text-muted,.text-secondary {color:var(--muted)}
+.card {border:1px solid var(--line); border-radius:12px}
+.card-body {padding:1rem}
+svg {max-width:100%;height:auto}
+@media (prefers-color-scheme:dark) {
+  :root {--text:#eee;--muted:#aeb3bc;--line:#494c52;--primary:#126dd5}
+}
+hr {border:0;border-top:1px solid var(--line);margin:1em 0}
+.viz-row,.form-check {display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.viz-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr));gap:10px}
+.viz-stat {padding:12px 14px}
+.viz-stat-value {font-size:1.35em;font-weight:600;font-variant-numeric:tabular-nums}
+.btn-ghost {border-color:transparent}
+.btn-block,.form-control,.form-range,.form-select,.viz-tile {width:100%;min-width:0}
+.viz-controls>.form-label {flex:1 1 180px;min-width:0}
+.form-label {display:grid;gap:4px}
+.viz-badge {display:inline-block;font-size:.85em;border-radius:999px;padding:.15em .65em;background:var(--accent)}
+.progress {height:8px;border-radius:8px;background:var(--color-background-secondary);overflow:hidden}
+.progress-bar {height:100%;background:var(--primary)}
+.table-responsive {max-width:100%;overflow-x:auto}
+.table {width:100%;border-collapse:collapse;text-align:start}
+.table :is(td,th) {padding:8px 10px;border-bottom:1px solid var(--line)}
+.table-sm :is(td,th) {padding:4px 6px}
+.text-end {text-align:end;font-variant-numeric:tabular-nums}
+.text-center {text-align:center}
+.text-nowrap {white-space:nowrap}
+@media (pointer:coarse) {
+  button,.btn,select,.form-control {min-height:44px}
+  input,select,textarea {font-size:16px}
+}
+body>.visual-tip {position:fixed;z-index:2147483647;white-space:pre-wrap;pointer-events:none;
+  max-width:min(270px,90vw);overflow-wrap:anywhere;font:12px/1.45 system-ui,sans-serif;
+  border:1px solid var(--line);background:Canvas;color:CanvasText;padding:5px 9px;border-radius:8px;
+  box-shadow:0 2px 8px #0002}
+[hidden] {display:none!important}
+</style>
+<script defer src="/vendor/visual-render.js"></script>
+</head>
+<body><main></main></body>
+</html>

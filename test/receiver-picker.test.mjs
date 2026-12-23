@@ -116,6 +116,64 @@ test('local chooser rechecks availability before any claim, saves only once and 
   assert.doesNotMatch(JSON.stringify(saved), /private synthetic question|测试回答/);
 });
 
+test('an installed Harness has a separate launch action until its owner window is ready, then still needs confirmation', local, async t => {
+  const runtimeDir = await temporary(t);
+  const wait = { action: 'waitForHarness' }, id = 'deepseek-harness';
+  let refreshes = 0, probes = 0, claims = 0, saves = 0;
+  const harness = localImportTarget({ ...target, id, name: 'DeepSeek Harness' }, {
+    importStatus: () => refreshes >= 3,
+    importSession({ importId }) { saves++; return { importId, sessionId: randomUUID() }; },
+    revealImported: () => true,
+  });
+  const other = localImportTarget(target, { importStatus: () => { probes++; return true; },
+    importSession() { assert.fail('another receiver was selected'); }, revealImported: () => false });
+  const picker = createImportPicker({ runtimeDir, link: url(), findHarness: async () => ({ file: '/local/path' }),
+    targets: async () => ++refreshes === 1 ? [other] : [other, harness],
+    claim: async () => { claims++; return { snapshot }; } });
+  assert.equal((await picker(wait)).error, 'invalid');
+  const initial = await picker(refresh);
+  assert.deepEqual(initial.targets, [{ id: target.id, name: target.name }]);
+  assert.equal(initial.canOpenHarness, true);
+  assert.ok(!JSON.stringify(initial).includes('/local/path'));
+  assert.equal((await picker({ ...wait, url: 'dsh://open' })).error, 'invalid');
+  const refreshing = picker(wait);
+  assert.equal((await picker({ action: 'import', target: id })).error, 'busy');
+  const connected = await refreshing;
+  assert.equal(connected.canOpenHarness, undefined);
+  assert.deepEqual(connected.targets, [...initial.targets, { id, name: 'DeepSeek Harness' }]);
+  assert.deepEqual([claims, saves, probes], [0, 0, 2]);
+  assert.deepEqual(await fs.readdir(runtimeDir), []);
+  assert.equal((await picker(wait)).error, 'invalid');
+  assert.equal((await picker({ action: 'import', target: id })).phase, 'saved');
+  assert.equal((await picker(wait)).error, 'consumed');
+  assert.deepEqual([claims, saves], [1, 1]);
+});
+
+test('legacy links, missing installations, timeouts and duplicate Harness plugins cannot grant or consume an import', local, async t => {
+  const runtimeDir = await temporary(t), wait = { action: 'waitForHarness' };
+  const legacy = 'codex-co2://import?' + new URLSearchParams({ origin: 'https://example.invalid', ticket });
+  let scans = 0, claims = 0;
+  const id = 'deepseek-harness';
+  const peer = { id, name: id, request: async () => ({ available: true }) };
+  const input = { runtimeDir, link: url(), targets: async () => [], harnessWaitMs: 0,
+    findHarness: async () => { scans++; return true; }, claim: async () => { claims++; throw Error(); } };
+  for (const opts of [{ link: legacy }, { findHarness: async () => null }, { findHarness: async () => { throw Error(); } }]) {
+    const picker = createImportPicker({ ...input, ...opts });
+    assert.equal((await picker(refresh)).canOpenHarness, undefined);
+    assert.equal((await picker(wait)).error, 'invalid');
+  }
+  assert.equal(scans, 0);
+  for (const providers of [[], [{ ...peer, request: async () => ({ available: false }) }], [peer, peer]]) {
+    const picker = createImportPicker({ ...input, targets: async () => providers });
+    const choice = await picker(refresh);
+    assert.deepEqual(choice.targets, []);
+    assert.equal(choice.canOpenHarness, true);
+    assert.deepEqual(await picker(wait), choice);
+    assert.equal((await picker({ action: 'import', target: id })).changed, true);
+    assert.equal(claims, 0);
+  }
+});
+
 test('known refusal cleans staging, uncertain submission preserves files and cannot be resubmitted', local, async t => {
   for (const outcome of ['notSubmitted', 'unknown']) {
     const runtimeDir = await temporary(t);
@@ -153,7 +211,7 @@ test('receiver credential, generation, sealed requests, Origin check and fresh-s
   assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
   assert.notEqual(d.token, hub.token);
   const host = await readHubDescriptor(runtimeDir);
-  assert.deepEqual(host.extensions, ['sessions.import']);
+  assert.deepEqual(host.extensions, ['sessions.import', 'read.source', 'read.visual']);
   assert.equal(host.key, undefined);
   const post = async headers => {
     const res = await fetch('http://127.0.0.1:' + hub.port + RECEIVER_PATH, { method: 'POST', body: '{"method":"targets"}',

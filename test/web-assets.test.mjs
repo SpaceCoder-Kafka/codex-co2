@@ -53,3 +53,22 @@ test('relay serves exact preview resources and isolates diagram helper CSP and C
   assert.equal((await fetch(relay.url + '/vendor/previews.mjs?x=1')).status, 404);
   assert.equal((await fetch(relay.url + '/vendor/pdf-cmaps/LICENSE')).status, 404);
 });
+
+test('interactive visualizations load local, digest-checked resources with separate frame and worker permissions', async t => {
+  const relay = await startRelay({ registrationSecret: randomBytes(32).toString('base64url'), publicDir: new URL('../public', import.meta.url).pathname });
+  t.after(() => relay.close());
+  const [guest, markup, frame, projector, worker] = await Promise.all(['/', '/vendor/inline-previews.js', '/visual-render.html',
+    '/vendor/visual-render.js', '/vendor/visual-worker.mjs'].map(p => fetch(relay.url + p)));
+  for (const entry of [guest, markup, frame, projector, worker]) assert.equal(entry.status, 200);
+  const policy = response => response.headers.get('content-security-policy');
+  assert.doesNotMatch(policy(guest), /unsafe-eval|unsafe-inline/);
+  assert.match(policy(frame), /sandbox allow-scripts/);
+  assert.doesNotMatch(policy(frame), /allow-same-origin|allow-popups|allow-forms|allow-top-navigation/);
+  assert.match(policy(worker), /'wasm-unsafe-eval'/);
+  for (const entry of [frame, worker]) assert.match(policy(entry), /connect-src 'none'/);
+  assert.equal(projector.headers.get('cross-origin-resource-policy'), 'cross-origin');
+  assert.equal(worker.headers.get('cross-origin-resource-policy'), 'same-origin');
+  for (const url of ['/unknown.html', '/visual-render.html?file=unknown', '/vendor/visual-worker.mjs?x=1']) {
+    assert.equal((await fetch(relay.url + url)).status, 404);
+  }
+});

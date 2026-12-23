@@ -16,7 +16,7 @@ Co² 是服务端，插件主动连接。这样 Desktop 不需要开放任何端
 1. Co² 在 `127.0.0.1` 的随机端口监听，并把连接信息写入运行目录里的 `host-hub.json`：
 
    ```json
-   { "protocol": "co2-host/1", "port": 49152, "token": "<64 位十六进制>", "generation": "<uuid>", "extensions": ["sessions.import"] }
+   { "protocol": "co2-host/1", "port": 49152, "token": "<64 位十六进制>", "generation": "<uuid>", "extensions": ["sessions.import", "read.source", "read.visual"] }
    ```
 
    运行目录必须是当前用户私有的目录（POSIX 上为 `0700`），文件为 `0600`。macOS 上运行目录是 `~/Library/Application Support/Codex Co²/.coop`，Windows 上是 `%LOCALAPPDATA%\Codex Co2\.coop`，可以用环境变量 `CO2_RUNTIME_DIR` 指定。
@@ -58,6 +58,8 @@ Co² 是服务端，插件主动连接。这样 Desktop 不需要开放任何端
 | `read.plans` | | 执行计划 |
 | `read.images` | | 会话中的图片 |
 | `read.files` | | 会话中引用的文件 |
+| `read.source` | 扩展 | 助手引用的项目代码和配置，只读 |
+| `read.visual` | 扩展 | 助手引用的会话内 HTML 图表 |
 | `read.turn-timing` | | 回合用时 |
 | `read.history-truncation` | | 标注只读到了部分历史 |
 | `deliver.text` | 是 | 投递文字消息 |
@@ -82,18 +84,21 @@ Co² 只调用插件声明为 `full` 或 `partial` 的能力对应的方法和�
 | `sessions/importStatus` | `{}` | `{ available: boolean }` |
 | `sessions/import` | `{ importId, title, truncated, messages: [{ role, text }] }` | `{ importId, sessionId }` |
 | `sessions/revealImported` | `{ importId, sessionId }` | `{ opened: boolean }` |
-| `session/open` | `{ sessionId, focus?, loadIfNeeded? }` | `{ title, limits?, attachmentPolicy? }`。之后插件只为已打开的会话服务 |
+| `session/open` | `{ sessionId, focus?, loadIfNeeded? }` | `{ title, limits?, attachmentPolicy?, exportPages? }`。之后插件只为已打开的会话服务 |
 | `session/read` | `{ sessionId }` | 会话视图，见下文 |
 | `session/deliver` | `{ sessionId, deliveryId, text, author: { name, role }, attachments? }` | `{ outcome: "queued" \| "delivered", inputId?, turnId? }` |
-| `session/readAttachment` | `{ sessionId, ref, offset, length, representation? }` | `{ name, mime, size, data }`（`data` 为 base64，单次最多 1 MiB） |
+| `session/exportPage` | `{ sessionId, cursor? }` | 仅用于主人本机导出。`{ data, cursor }`，数据为 Base64 编码的分片，最后一片的游标为 null |
+| `session/readAttachment` | `{ sessionId, ref, offset, length, representation?, ownerExport? }` | `{ name, mime, size, data }`（`data` 为 base64，单次最多 1 MiB） |
 | `session/close` | `{ sessionId }` | `{}` |
 | `session/setAttachments` | `{ sessionId, allowed }` | `{}`。只发给 `attachmentPolicy` 为 `switch` 的会话 |
 
 - `refresh: true` 请插件重新检查它的 Desktop（例如分享者重新打开 Co² 时）；`total` 是全部会话数，用于分页时的计数。
 - 会话目录可以分页列出尚未运行的最近会话元数据；`available: false` 表示当前需要分享者先在原生应用中打开，再刷新后分享。它与 `running`（正在执行回合）含义不同。未提供 `available` 的插件保持原有行为；目录不因此获得读取未选择会话正文的权限。总数尚未确定时省略 `total`。
 - `focus: true` 请插件在 Desktop 中显示这条会话；普通分享、历史重新分享和重启恢复均不请求聚焦。
-- `loadIfNeeded: true` 允许插件在会话尚未加载、无法后台接入时按需打开它；只用于分享者明确新建的分享。已经能后台读取时不得因此切换 Desktop 页面；历史重新分享和重启恢复不请求加载。该字段可省略，旧插件可忽略。
+- `loadIfNeeded: true` 允许插件在会话尚未加载、无法后台接入时按需打开它；只用于主人明确发起的新分享或本机导出。已经能后台读取时不得因此切换 Desktop 页面；历史重新分享和重启恢复不请求加载。该字段可省略，旧插件可忽略。
 - `limits` 只能降低这一条会话的能力，例如云端会话不能接收附件时返回 `{ "deliver.attachments": "none" }`。必需能力不受影响。
+- 主人明确选择一条会话并点击导出后，本机管理连接才可读取该会话。仅向发起者返回正文。若声明 `exportPages: true`，首次不带游标，插件将该时刻的中立视图编码为 UTF-8 JSON，分片传输（每片最多 1 MiB，合计最多 64 MiB）。后续游标仅用于同一已打开会话的这一版内容。过期或无效时停止并提示刷新。旧插件沿用 `session/read`。历史受限时标记 `historyTruncated` 或 `detailsOmitted`。
+- `ownerExport: true` 仅从主人导出清单解析已绑定的资源引用。访客仍只能通过共享视图访问已授权的引用，不转发任何本机导出参数。导出不创建邀请，关闭导出不关闭正在共享的会话。
 - `attachmentPolicy` 说明访客附件由谁开关：`switch`（默认）由分享者在 Co² 中按每次分享开关，Co² 用 `session/setAttachments` 把开关告诉插件，插件可以把它作为第二道保护；`always` 表示只要声明了 `deliver.attachments` 就接收；`none` 表示这条会话不接收附件。
 - `session/deliver` 的 `outcome`：`queued` 表示已排进 Desktop 的队列；`delivered` 表示已写入会话，此时可以带回 `turnId`（插件自己的回合标识，Co² 只用来分组显示）。
 - `representation` 为 `original`（默认）或 `preview`。附件的 `display.fileKind` 为 `download` 时只提供原件。
@@ -108,7 +113,9 @@ Co² 只调用插件声明为 `full` 或 `partial` 的能力对应的方法和�
 
 接收端在私有目录独占创建 `imported-projects/<importId>`，将附件改写为对应消息中的本机链接。只发送新生成的 UUID、标题、截断标记和按原顺序排列的 `user`、`assistant` 文本。SDK 将连接所属的运行目录作为第二参数 `{ runtimeDir }` 交给 `importSession`，插件自行派生工作目录。禁止把导入当作消息投递、启动模型回合或授权访问旧会话。保存并核对新会话后，插件返回本次导入 ID 和新会话 ID。打开失败只重试 `sessions/revealImported`。能确定未提交的失败标记为 `notSubmitted`，写入后失联或无法核对时标记为 `unknown`，禁止自动重提。
 
-本机内置的 Codex 和 Claude Code 接收插件使用同一套方法，独立于分享插件。Codex 官方 CLI 退出后由系统打开核对过的 UUID。Claude Code 仅在新项目下创建记录，调用 `claude --desktop --resume <uuid>`，用新的 Desktop 本机会话元数据核对 ID 和目录。Harness 插件通过原生存储写入并读回，再挂入新工作区。仅所有者客户端可通过原生连接领取一次性定位请求，刷新列表并选中新会话后确认。被分享的会话、浏览器、Agent MCP 和中继均无权调用这些方法。
+本机内置的 Codex 和 Claude Code 接收插件使用同一套方法，独立于分享插件。Codex 官方 CLI 退出后由系统打开核对过的 UUID。Claude Code 仅在新项目下创建记录。macOS 将仅含新 UUID 的 `claude://resume?session=<uuid>` 交给 `com.anthropic.claudefordesktop`，Windows 使用 `claude --desktop --resume <uuid>`。两端都要用新的 Desktop 本机会话元数据核对 ID 和目录。
+
+本机窗口可以单独打开已安装的 Harness，等待窗口插件就绪。只有 `sessions/importStatus` 确认可用时才列为导入目标，打开应用不会领取内容。Harness 插件通过原生存储写入并读回，再挂入新工作区。仅所有者客户端可通过原生连接领取一次性定位请求，刷新列表并选中新会话后确认。被分享的会话、浏览器、Agent MCP 和中继均无权调用这些方法。
 
 跨进程的接收助手只通过 `127.0.0.1` 的 `POST /receiver/import` 请求目标列表或上述三种操作。私有 `receiver-hub.json` 独立保存本代凭据和加密密钥。接入点检查本机地址、Host、无 Origin、代次、凭据和密文，按连接 ID 绑定本次保存结果，最多保留 30 分钟以便重试打开。重启或连接替换后不向新连接转交原请求。接入点不记录导入正文。
 
@@ -153,8 +160,21 @@ Co² 只调用插件声明为 `full` 或 `partial` 的能力对应的方法和�
 - 消息正文只拒绝 NUL 字符，其他控制字符原样保留。
 - 消息的可选字段：`via`（`chatgpt` 或 `other-chat`，表示从其他聊天转来）、`presentation`（`{ kind: "question_reply", replies: [{ question, answer }] }`，问答卡片）、`imageIndices`（用户消息里图片对应的占位顺序）。
 - 用户消息可使用 `displayOnly: true` 表示正文经过展示转换且缺少可核实的原始输入，不能据此匹配投递回执或确定作者。该字段不与 `inputId` 或 `inputDigest` 同时出现。
-- 附件的可选 `display`：`index`、`syntax`（`image` 或 `link`）、`linkIndex`、`label` 指出附件在 Markdown 中的位置和链接文字；`url`（仅 `http(s)`）是远程图片地址；`fileKind`（`download`、`text`、`markdown`、`table`、`pdf`、`xlsx`、`docx`、`pptx`、`video`、`audio`）是展示类型；`previewRef` 指向为这个文件做预览的图片。
+- 附件的可选 `display`：`index`、`syntax`（`image`、`link` 或扩展的 `visual`）、`linkIndex`、`label` 指出附件在 Markdown 中的位置和链接文字；`url`（仅 `http(s)`）是远程图片地址；`fileKind`（`download`、`text`、`markdown`、`table`、`pdf`、`xlsx`、`docx`、`pptx`、`video`、`audio`）是展示类型；`previewRef` 指向为这个文件做预览的图片。
 - 插件不得在视图中放入思考过程、子 Agent 内容、钩子输出、凭据或其他会话的内容。
+
+### 助手引用的只读预览
+
+接入点和插件都支持对应扩展及 `read.files` 时，插件可以在助手消息的 `kind: "file"` 附件中使用以下字段。未协商成功时省略这类引用，不能改为普通附件或原件。
+
+| 用途 | `display.preview` | `display.syntax` | 其他字段 |
+| --- | --- | --- | --- |
+| 项目代码和配置 | `source` | `link` | 可选 `line` 是从 1 开始的原引用行 |
+| 可视化 | `visual` | `visual` | 与 Markdown 图片、链接分别计数 |
+
+两者的 `display.fileKind` 都是 `text`。必须提供 `index`，从 0 开始。禁止附加 `previewRef`、`linkIndex`、`url` 或文件路径。请求通过现有 `session/readAttachment` 传递不透明的 `ref`，只接受 `representation: "preview"`。Codex 插件每次从偏移 0 读取至多 1 MiB，返回 UTF-8 纯文本，超限返回 `preview_too_large`。不跨请求缓存源码。
+
+支持 `read.source` 的插件在可核实本地项目根时返回视图字段 `sourceAvailable: true`。插件在读取前后核对项目根，拒绝越界或受保护文件。图表独立核对所属会话的可视化目录。核心按共享维护默认关闭的源码开关和可见引用标识，仅向已准入的浏览器下发 `previews`。关闭、移除引用或断开时撤销对应权限，分块发送时持续复核。原件、导入及两个 Agent 快照版本均排除这类预览。
 
 ## 安全边界
 

@@ -1,0 +1,114 @@
+#export-menu, #export-picker {
+  box-sizing: border-box; color: #202122; background: white; border: 1px solid #00000010;
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+}
+:is(#export-menu,#export-picker) [hidden] { display: none !important }
+:is(#export-menu,#export-picker) button {
+  display: inline-flex; align-items: center; gap: 6px; border: 0; border-radius: 8px; padding: 6px 10px;
+  background: transparent; color: inherit; font: inherit; min-height: 32px; white-space: nowrap; cursor: pointer;
+}
+:is(#export-menu,#export-picker) button:hover:not(:disabled) { background: #f2f3f4; color: #19191b }
+:is(#export-menu,#export-picker) :is(button,input,summary):focus-visible { outline: 2px solid #22876e; outline-offset: 1px }
+:is(#export-menu,#export-picker) svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex: none }
+#export-menu {
+  position: fixed; inset: auto; margin: 0; padding: 6px; width: max-content; max-width: calc(100vw - 16px);
+  border-radius: 14px; box-shadow: 0 5px 24px #0002, 0 1px 4px #0001;
+}
+#export-menu::backdrop { background: transparent }
+#export-menu button { display: flex; width: 100%; min-height: 41px; justify-content: flex-start; gap: 11px; padding: 9px 16px 9px 12px }
+#export-menu button:focus-visible { background: #f1f2f3; outline: none }
+#export-picker {
+  --pad: 24px; --gutter: 40px;
+  width: min(800px, 96vw); max-width: 96vw; height: min(840px, 93dvh); max-height: 93dvh;
+  padding: 0; margin: auto; overflow: hidden; border-radius: 20px; box-shadow: 0 20px 90px #0002;
+}
+#export-picker[open] { display: flex; flex-direction: column }
+#export-picker::backdrop { background: #16181c59; backdrop-filter: blur(3px) }
+#export-picker :is(.ex-bar,.ex-tools) { display: flex; align-items: center; gap: 12px; margin-inline: var(--pad) }
+#export-picker > .ex-bar:first-child { justify-content: space-between; margin-block: 15px 12px }
+#export-picker .ex-heading { font-size: 18px; font-weight: 620; padding: 5px 7px; margin-left: -7px; min-width: 0 }
+#export-picker .ex-heading span { overflow: hidden; text-overflow: ellipsis }
+#export-picker .ex-heading svg { color: #6c7075 }
+#export-picker .ex-close { margin-right: -5px; justify-content: center; padding: 6px; color: #606267; width: 32px }
+#export-picker .ex-close svg { width: 20px; height: 20px }
+#export-picker .ex-tools input {
+  min-width: 0; flex: 1; font: inherit; height: 38px; padding: 0 12px; border: 1px solid #dddfe2;
+  border-radius: 10px; background: white; color: inherit;
+}
+#export-picker .ex-formats { display: flex; padding: 3px; background: #f2f3f4; border-radius: 10px }
+#export-picker .ex-formats button { font-size: 13px; font-weight: 500; color: #616469; padding: 5px 14px }
+#export-picker .ex-formats button[aria-pressed=true] { color: #151617; background: white; box-shadow: 0 1px 3px #0002 }
+#export-picker .ex-filters { gap: 1px; margin-block: 8px; flex-wrap: wrap; font-size: 13px; color: #505358 }
+#export-picker .ex-filters button:first-child { margin-left: -9px }
+#export-picker .ex-filters button:last-child { margin-right: -9px }
+#export-picker .ex-update { margin-left: auto; color: #16755f }
+#export-picker .ex-filters svg { width: 15px; height: 15px }
+#export-picker :disabled { opacity: .48; cursor: default }
+#export-picker .ex-rows {
+  flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; border-block: 1px solid #ebebed;
+  padding: 10px var(--pad); font-size: 15px; line-height: 1.65;
+}
+#export-picker .ex-row {
+  display: grid; grid-template-columns: var(--gutter) minmax(0,1fr); align-items: start;
+  margin-block: 12px;
+}
+#export-picker .ex-check { display: flex; align-items: center; min-height: 30px; align-self: start; cursor: pointer }
+#export-picker .ex-check input {
+  appearance: auto; flex: none; width: 17px; height: 17px; margin: 0; padding: 0;
+  background: revert; border: revert; border-radius: revert; accent-color: #127961; cursor: pointer;
+}
+#export-picker .ex-content { padding: 3px 0; min-width: 0; overflow-wrap: anywhere; color: #242426; user-select: text }
+#export-picker .ex-user .ex-check { margin-top: 7px }
+#export-picker .ex-user .ex-content { justify-self: end; max-width: 72%; padding: 10px 17px; border-radius: 20px; color: #fafafa; background: #090909 }
+#export-picker .ex-row:not(:has(input:checked)) .ex-content { opacity: .6 }
+#export-picker .ex-row:hover .ex-content { opacity: 1 }
+#export-picker .ex-body:empty { display: none }
+#export-picker .ex-body :is(p,h1,h2,h3,h4,h5,h6,ul,ol,pre,blockquote) { margin: .4em 0; font-size: inherit; line-height: inherit }
+#export-picker .ex-body :is(ul,ol) { padding-left: 1.4em }
+#export-picker .ex-body :is(p,li) { white-space: pre-wrap }
+#export-picker .ex-body > :first-child { margin-top: 0 }
+#export-picker .ex-body > :last-child { margin-bottom: 0 }
+#export-picker .ex-body a { color: inherit; text-decoration: underline; text-underline-offset: 3px }
+#export-picker code { font-size: .92em; background: #8d929724; padding: .1em .28em; border-radius: 4px }
+#export-picker pre { background: #8d929714; padding: 10px; border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere }
+#export-picker pre code { background: none; padding: 0 }
+#export-picker .ex-body :is(table,.table-scroll,.code-block) { display: block; max-width: 100%; overflow: auto }
+#export-picker .ex-body :is(th,td) { text-align: left; padding-right: 12px }
+#export-picker .ex-more { display: block; font-size: 12px; padding: 4px 0 0; min-height: 0; color: inherit; opacity: .8 }
+#export-picker .ex-more:hover:not(:disabled) { background: transparent; color: inherit; text-decoration: underline }
+#export-picker small { display: block; font-size: 12px; opacity: .85 }
+#export-picker .ex-excluded { color: #8a5315; opacity: 1 }
+#export-picker .ex-user .ex-excluded { color: #ffcf97 }
+#export-picker .ex-updated { font-weight: 600 }
+#export-picker .ex-process { color: #72767b; font-size: 13px; margin-block: 6px }
+#export-picker .ex-process > summary { margin-left: var(--gutter) }
+#export-picker summary { display: flex; align-items: center; gap: 7px; padding: 2px 0; list-style: none; cursor: pointer; overflow-wrap: anywhere }
+#export-picker summary::-webkit-details-marker { display: none }
+#export-picker summary::after { content: ''; width: 6px; height: 6px; flex: none; border: solid currentColor; border-width: 0 1.3px 1.3px 0; transform: rotate(-45deg) }
+#export-picker details[open] > summary::after { transform: translateY(-2px) rotate(45deg) }
+#export-picker summary:hover { color: #19191b }
+#export-picker .ex-process .ex-row { margin-block: 6px }
+#export-picker .ex-process .ex-content { padding-left: 12px; border-left: 2px solid #e7e8ea; color: #56595d }
+#export-picker .ex-footer { justify-content: space-between; padding: 14px 0; color: #64676c; font-size: 13px }
+#export-picker .ex-submit { padding: 10px 20px; border-radius: 22px; background: #171818; color: white; font-size: 14px; font-weight: 550 }
+#export-picker .ex-submit:hover:not(:disabled) { background: #38393a; color: white }
+#export-picker :is(.ex-status,.ex-warning) { padding: 8px var(--pad); color: #81501b; background: #fff9ef; font-size: 13px; overflow-wrap: anywhere }
+#export-picker .ex-warning button { font-weight: 600; color: #14624e; padding-block: 0; min-height: 24px }
+#export-picker :is(.ex-status,.ex-warning):empty { display: none }
+#export-thread { display: block; width: 100%; margin-top: 10px; padding: 10px; border: 1px solid #d9dddb; border-radius: 10px; background: transparent; color: inherit }
+@media(max-width:540px) {
+  #export-picker { --pad: 15px; --gutter: 31px; border-radius: 16px }
+  #export-picker .ex-tools { flex-direction: column; align-items: stretch; gap: 8px }
+  #export-picker .ex-tools input { flex: none; width: 100% }
+  #export-picker .ex-formats button { flex: 1; justify-content: center; min-height: 28px }
+  #export-picker .ex-heading { font-size: 16px }
+  #export-picker .ex-filters button { padding-inline: 7px }
+  #export-picker .ex-update:not(:empty) { order: 5; width: 100% }
+  #export-picker .ex-rows { font-size: 14px }
+  #export-picker .ex-user .ex-content { max-width: 86% }
+  #export-picker .ex-submit { padding-inline: 14px }
+}
+@media(max-height:480px) {
+  #export-picker { overflow: auto }
+  #export-picker .ex-rows { min-height: 120px }
+}

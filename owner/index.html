@@ -8,6 +8,10 @@
   <link rel="stylesheet" href="/owner.css">
   <script defer src="/i18n.js"></script>
   <script defer src="/owner.js"></script>
+  <script defer src="/vendor/markdown-it.min.js"></script>
+  <script defer src="/markdown.js"></script>
+  <link rel="stylesheet" href="/export.css">
+  <script defer src="/vendor/export.js"></script>
 </head>
 <body>
   <svg class="icon-definitions" aria-hidden="true"><defs>
@@ -119,6 +123,7 @@
                 </div>
               </fieldset>
               <button id="share" class="primary share-button" disabled>生成邀请 ↗</button>
+              <button id="export-thread" aria-haspopup="menu" aria-controls="export-menu" disabled data-i18n="导出">导出</button>
               <p class="scope-note"><svg><use href="#icon-lock"/></svg><span id="scope-note"></span></p>
             </section>
           </aside>
@@ -157,6 +162,35 @@
             <div id="network-actions" class="network-actions"><button id="save-network" disabled>保存内网地址</button><p id="network-status" class="muted" role="status" aria-live="polite"></p></div>
           </section>
           <section id="share-limit-setting" class="settings-card"><div class="settings-heading"><h2 data-i18n="共享数量">共享数量</h2><p data-i18n="默认最多同时共享 10 条会话，可自定义或选择无限制。">默认最多同时共享 10 条会话，可自定义或选择无限制。</p></div><div class="settings-row"><div><label for="share-limit-mode" data-i18n="同时共享上限">同时共享上限</label><p id="share-limit-hint" class="muted" data-i18n="保存后立即生效并保留；调低上限不会停止已有共享。">保存后立即生效并保留；调低上限不会停止已有共享。</p></div><div class="share-limit-controls"><select id="share-limit-mode" aria-label="共享上限模式" data-i18n-aria-label="共享上限模式" aria-describedby="share-limit-hint"><option value="limited" data-i18n="自定义数量">自定义数量</option><option value="unlimited" data-i18n="无限制">无限制</option></select><input id="share-limit" type="number" min="1" step="1" value="10" required aria-label="共享会话数量" data-i18n-aria-label="共享会话数量" aria-describedby="share-limit-hint"><button id="save-share-limit" data-i18n="保存">保存</button></div></div><p id="share-limit-status" class="muted" role="status" aria-live="polite"></p></section>
+          <section id="export-setting" class="settings-card">
+            <div class="settings-heading">
+              <h2 data-i18n="导出">导出</h2>
+              <p data-i18n="适用于主人和所有浏览器访客。更改自动保存，对已有共享也生效。">适用于主人和所有浏览器访客。更改自动保存，对已有共享也生效。</p>
+            </div>
+            <fieldset>
+              <legend data-i18n="导出方式">导出方式</legend>
+              <div class="export-options export-formats">
+                <label><input type="checkbox" id="export-html" data-export-group="formats" value="html" disabled><span>HTML</span></label>
+                <label><input type="checkbox" id="export-md" data-export-group="formats" value="md" disabled><span>Markdown</span></label>
+                <label><input type="checkbox" id="export-agent" data-export-group="formats" value="agent" disabled><span data-i18n="其他 Agent">其他 Agent</span></label>
+              </div>
+            </fieldset>
+            <fieldset>
+              <legend data-i18n="附件类型">附件类型</legend>
+              <div class="export-options">
+                <label><input type="checkbox" id="export-image" data-export-group="attachments" value="image" disabled><span data-i18n="图片">图片</span><small data-i18n="PNG、JPG、GIF">PNG、JPG、GIF</small></label>
+                <label><input type="checkbox" id="export-document" data-export-group="attachments" value="document" disabled><span data-i18n="文档与文本">文档与文本</span><small data-i18n="PDF、Word、TXT、MD">PDF、Word、TXT、MD</small></label>
+                <label><input type="checkbox" id="export-spreadsheet" data-export-group="attachments" value="spreadsheet" disabled><span data-i18n="表格">表格</span><small data-i18n="Excel、CSV、TSV">Excel、CSV、TSV</small></label>
+                <label><input type="checkbox" id="export-presentation" data-export-group="attachments" value="presentation" disabled><span data-i18n="演示文稿">演示文稿</span><small data-i18n="PPT、PPTX">PPT、PPTX</small></label>
+                <label><input type="checkbox" id="export-archive" data-export-group="attachments" value="archive" disabled><span data-i18n="压缩包">压缩包</span><small data-i18n="ZIP、RAR、7Z">ZIP、RAR、7Z</small></label>
+                <label><input type="checkbox" id="export-media" data-export-group="attachments" value="media" disabled><span data-i18n="音频与视频">音频与视频</span><small data-i18n="MP3、WAV、MP4">MP3、WAV、MP4</small></label>
+                <label><input type="checkbox" id="export-code" data-export-group="attachments" value="code" disabled><span data-i18n="代码与配置">代码与配置</span><small data-i18n="JS、Python、JSON">JS、Python、JSON</small></label>
+                <label><input type="checkbox" id="export-other" data-export-group="attachments" value="other" disabled><span data-i18n="其他文件">其他文件</span><small data-i18n="未列出的文件类型">未列出的文件类型</small></label>
+              </div>
+            </fieldset>
+            <p id="export-setting-status" role="status" aria-live="polite"></p>
+            <p class="export-setting-note" data-i18n="仅控制随会话导出的内容。预览和单独下载仍按共享权限处理，已保存的副本无法收回。">仅控制随会话导出的内容。预览和单独下载仍按共享权限处理，已保存的副本无法收回。</p>
+          </section>
           <section class="settings-card"><div class="settings-heading"><h2 data-i18n="协作通知">协作通知</h2><p data-i18n="访客申请、消息审批与协作异常会及时提醒；点击可查看对应事项。">访客申请、消息审批与协作异常会及时提醒；点击可查看对应事项。</p></div><div class="settings-row"><p class="muted" data-i18n="应用内提醒始终可用。系统通知需要 macOS 授权，通知中不包含消息正文。">应用内提醒始终可用。系统通知需要 macOS 授权，通知中不包含消息正文。</p><button id="notification-settings" data-i18n="启用系统通知…" hidden>启用系统通知…</button></div></section>
           <section class="settings-card"><div class="settings-heading"><h2><span data-i18n="语言与地区">语言与地区</span></h2><p><span data-i18n="选择你偏好的界面语言。">选择你偏好的界面语言。</span></p></div><div class="settings-row"><div><label for="language"><span data-i18n="界面语言">界面语言</span></label><p class="muted"><span data-i18n="切换后立即生效，并在下次打开应用时保留。">切换后立即生效，并在下次打开应用时保留。</span></p></div><select id="language" aria-label="界面语言" data-i18n-aria-label="界面语言"><option value="zh-CN" lang="zh-CN">简体中文</option><option value="zh-TW" lang="zh-TW">繁體中文</option><option value="en" lang="en">English</option></select></div></section>
           <section class="settings-card"><div class="settings-heading"><h2><span data-i18n="个人资料">个人资料</span></h2><p><span data-i18n="让同伴知道正在和谁一起工作。">让同伴知道正在和谁一起工作。</span></p></div><div class="settings-row"><div><label for="owner-name"><span data-i18n="显示名称">显示名称</span></label><p class="muted" id="name-hint"><span data-i18n="用于新共享会话中的消息署名，1–40 个字符。">用于新共享会话中的消息署名，1–40 个字符。</span></p></div><input id="owner-name" type="text" maxlength="80" autocomplete="nickname" placeholder="填写你的名字" data-i18n-placeholder="填写你的名字" required aria-describedby="name-hint"></div></section>

@@ -10,18 +10,21 @@
     <link rel="stylesheet" href="/style.css">
     <script defer src="/vendor/e2ee.js"></script>
     <script defer src="/vendor/markdown-it.min.js"></script>
+    <script defer src="/vendor/inline-previews.js"></script>
     <script defer src="/markdown.js"></script>
     <script defer src="/images.js"></script>
     <script defer src="/notifications.js"></script>
     <script defer src="/invite-recovery.js"></script>
     <script type="module" src="/guest.js"></script>
-  </head>
+    <link rel="stylesheet" href="/export.css">
+  <script defer src="/vendor/export.js"></script>
+</head>
   <body>
     <div class="page-shell">
       <header class="masthead">
         <div class="masthead-content reading-width">
           <div class="heading"><h1 id="thread-title">共享会话</h1><span id="agent-status" class="agent-status" role="status" hidden>Agent 空闲</span></div>
-          <button id="import-to-agent" class="button import-to-agent" type="button" aria-haspopup="dialog" aria-controls="agent-import-dialog" hidden>导入到其他Agent</button>
+          <button id="import-to-agent" class="button import-to-agent" type="button" aria-haspopup="menu" aria-controls="export-menu" hidden>导出</button>
           <div class="collaboration">
             <button id="collaboration-toggle" class="collaboration-toggle" type="button" aria-expanded="false" aria-controls="collaboration-panel">协作详情 <span aria-hidden="true">⌄</span></button>
             <div id="collaboration-panel" class="collaboration-panel" data-view="menu" role="dialog" aria-label="协作详情" hidden>

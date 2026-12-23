@@ -911,3 +911,45 @@ test('first-page history incompatibility never invents an empty shared conversat
   assert.equal(bridge.reads.length, 2);
   await assert.rejects((await attachment.rpcFactory()).request('thread/read', { threadId: THREAD }), { code: 'DESKTOP_APP_SCOPE' });
 });
+
+test('only an explicitly selected local Codex thread can establish a project through catalog metadata', async t => {
+  const bridge = new Bridge(), lookedUp = [];
+  let mode = 'local';
+  bridge.handler = async id => {
+    const value = page(id, [turn('t', [{ id: 'short', type: 'agentMessage',
+      text: { text: '[hidden](/synthetic/example.js)', truncated: true } }])]);
+    Object.assign(value.thread, { kind: 'codex', mode });
+    return value;
+  };
+  const catalog = { list: async () => [], contains: async id => id === THREAD, projectFor: async id => {
+    lookedUp.push(id); return '/selected/project';
+  } };
+  const { attachment } = await fixture(t, { bridge, catalog });
+  const selection = await attachment.selectThread(THREAD);
+  const rpc = selection.openScopedRpc();
+  const scoped = new ScopedThread({ rpc, threadId: THREAD });
+  t.after(() => scoped.close());
+  await scoped.start();
+  assert.equal(await rpc.projectPath(), '/selected/project');
+  assert.equal(scoped.snapshot.items[0].files, undefined);
+  mode = 'durable'; await scoped.refresh();
+  assert.equal(rpc.localPreviewAvailable(), false);
+  assert.equal(await rpc.projectPath(), null);
+  assert.deepEqual(lookedUp, [THREAD]);
+});
+
+test('omitted execution output alone does not mark an otherwise complete export as missing dialogue', async t => {
+  const bridge = new Bridge();
+  bridge.handler = async id => page(id, [turn('only', [user('u', 'question'),
+    { type: 'commandExecution', id: 'c', truncated: true, preview: 'tool summary' },
+    { type: 'agentMessage', id: 'a', text: 'reply' }])]);
+  const { attachment } = await fixture(t, { bridge });
+  const rpc = (await attachment.selectThread(THREAD)).openScopedRpc();
+  const scoped = new ScopedThread({ rpc, threadId: THREAD });
+  t.after(() => scoped.close());
+  await scoped.start();
+  assert.equal(scoped.snapshot.historyTruncated, true);
+  assert.equal(scoped.rawView().historyTruncated, false);
+  assert.equal(scoped.rawView().historyDetailsOmitted, true);
+  assert.deepEqual(scoped.rawView().items.map(item => item.text), ['question', 'reply']);
+});

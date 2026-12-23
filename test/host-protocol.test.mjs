@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { CAPABILITIES, CAPABILITY_IDS, PROTOCOL, validateHello, normalizeView, validateSessionList, capabilityMatrix } from '../lib/host-protocol.mjs';
 import { createHostHub } from '../lib/host-hub.mjs';
 import { createHostProvider, readHubDescriptor } from '../lib/host-provider-sdk.mjs';
+import { HostedThread } from '../lib/hosted-thread.mjs';
 import { openHostSession } from '../lib/host-session.mjs';
 import { withHostProviders, hostSources, providerThread } from '../lib/host-sources.mjs';
 import { hostProviderContract } from './helpers/host-contract.mjs';
@@ -298,4 +299,42 @@ test('the plugin picker paginates its merged catalog and keeps the full total on
 test('the capability matrix in the docs is generated from the current provider declarations', async () => {
   const { render, FILE } = await import('../scripts/host-capabilities.mjs');
   assert.equal((await import('node:fs')).readFileSync(FILE, 'utf8'), render(), 'run node scripts/host-capabilities.mjs');
+});
+
+test('inline declarations require negotiated capabilities, assistant references and strictly typed display hints', () => {
+  const source = { fileKind: 'text', syntax: 'link', preview: 'source', index: 1, line: 319 };
+  const visual = { fileKind: 'text', syntax: 'visual', preview: 'visual', index: 0 };
+  const view = (display, role = 'assistant', kind = 'file') => ({ title: 'Synthetic', status: 'idle',
+    turns: [{ id: 't', status: 'completed', items: [{ id: 'answer', type: 'message', role, text: 'reference',
+      attachments: [{ ref: 'opaque', name: 'demo', kind, display }] }] }] });
+  for (const display of [source, visual]) {
+    assert.deepEqual(normalizeView(view(display), allCaps()).turns[0].items[0].attachments[0].display, display);
+    assert.throws(() => normalizeView(view(display, 'user'), allCaps()), { code: 'invalid_view' });
+    assert.throws(() => normalizeView(view(display, 'assistant', 'image'), allCaps()), { code: 'invalid_view' });
+    assert.throws(() => normalizeView(view(display), allCaps('full', { ['read.' + display.preview]: 'none' })), { code: 'invalid_view' });
+    for (const extra of [{ index: -1 }, { fileKind: 'download' }, { previewRef: 'asset' }, { path: 'never' }, { line: -1 }, { line: 1.2 }]) {
+      assert.throws(() => normalizeView(view({ ...display, ...extra }), allCaps()), { code: 'invalid_view' });
+    }
+  }
+  assert.throws(() => normalizeView(view({ ...visual, line: 1 }), allCaps()), { code: 'invalid_view' });
+  assert.throws(() => normalizeView({ ...view(source), sourceAvailable: 'yes' }, allCaps()), { code: 'invalid_view' });
+});
+
+test('a file-only legacy provider cannot offer assistant source as originals, but user files and reports survive', { skip: !posix }, async t => {
+  const { 'read.source': source, 'read.visual': visual, ...legacy } = allCaps();
+  const { capabilities } = validateHello({ type: 'hello', protocol: PROTOCOL, generation: 'g',
+    provider: { id: 'legacy', name: 'Legacy', version: '0' }, instance: { id: '1' }, capabilities: legacy }, 'g');
+  assert.equal(capabilities['read.source'], 'none');
+  assert.equal(capabilities['read.visual'], 'none');
+  const { connection, desktop } = await setup(t, { capabilities });
+  const items = desktop.sessions.get('s1').turns[0].items;
+  const file = (name, ref = 'file-' + name) => ({ name, ref, kind: 'file' });
+  items[0].attachments = [file('app.mjs', 'manual')];
+  items[2].attachments = ['app.mjs', 'settings.yaml', 'package.json', '.envrc', 'credentials.local.json', 'README.md', 'report.pdf'].map(name => file(name));
+  const thread = new HostedThread({ session: await openHostSession(connection, 's1'), threadId: 'legacy:s1' });
+  t.after(() => thread.close());
+  const snapshot = await thread.start();
+  assert.equal(thread.sourceAvailable, false);
+  assert.deepEqual(snapshot.items.flatMap(item => item.files?.map(f => [item.role, f.name]) ?? []),
+    [['user', 'app.mjs'], ['assistant', 'README.md'], ['assistant', 'report.pdf']]);
 });

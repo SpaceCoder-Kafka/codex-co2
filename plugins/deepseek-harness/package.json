@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-codex-co2",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Codex Co² host and Agent connection for DeepSeek Harness Desktop",
   "type": "module",
   "main": "index.mjs",

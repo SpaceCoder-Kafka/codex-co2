@@ -4,6 +4,30 @@ The [README](../README.en.md) covers the common path. This guide collects the de
 
 [简体中文](guide.md) · **English**
 
+## Export a conversation
+
+Owners select a conversation in the manager and click **Export** without creating an invitation. Admitted visitors can use **Export** at the top of the shared page for messages available on that page only. Owners can select from the history the source app provides. Long conversations and older plugins may return partial history. The picker and saved files indicate missing history. Local copies remain usable after sharing ends.
+
+Under **Settings → Export**, the owner can allow HTML, Markdown and another Agent independently. Choose which attachments to include from images, documents and text, spreadsheets, presentations, archives, audio and video, code and configuration, and other files. All options are enabled by default. Changes save automatically and apply immediately to the owner and all browser visitors, including current shares. Reopen any active export picker to select content again. Clearing every destination hides **Export**. Clearing all attachment types still allows messages and selected activity records.
+
+These settings govern Co² conversation exports. Existing sharing permissions still control previews and individual downloads. Visitors can copy visible content, and saved copies cannot be revoked. **Code and configuration** applies only to downloadable attachments. Source previews and interactive charts stay preview-only.
+
+If the shared page shows only recent history, click **Load earlier messages** (加载更早消息) at the top of the shared page or in the export picker. Co² retrieves available history in chunks, including the beginning of a clipped reply. Review the loaded messages and select what to keep. Any remaining gaps are indicated. Export again to update a previously saved file.
+
+1. Choose **Export as HTML / Markdown** or **Export to another Agent**. Use the menu at the top to switch destinations and keep your selection and edited title. Opening the picker freezes the conversation. Refresh to see new replies. Unchanged messages retain their selection. Select edited messages again to include them.
+2. Replies appear on the left and questions on the right. Select messages with the checkboxes on the far left. Use **Show more** to read long messages. Questions and final replies are selected by default. If the source does not distinguish progress updates from final replies, all natural language messages are selected. You can deselect a question independently or expand work details to select commands, tool results and file changes. Check logs for sensitive information before exporting.
+3. Review the title. Full exports use the conversation title. Excerpts use a neutral title and date. Edit the title to change the file name. For file exports, choose HTML or Markdown.
+
+| Destination | Result |
+| --- | --- |
+| Single HTML file | Browse by question, copy code and switch themes offline. Available images, formulas and diagrams are embedded. Click **Download** in a message to save other original attachments offline. |
+| Markdown | When images or other attachments are available, unzip the downloaded ZIP and keep the Markdown file alongside its `assets/` folder. Relative links in the text open the originals. With no files to include, you receive a single Markdown file. |
+| Export to another Agent | Owners can import into their local Codex. Visitors click **Choose Agent** and select an app in their local Co². Confirm locally to create an independent conversation. The original stays unchanged. Execution records become historical text. If the first selection is an answer, Codex receives an introductory note. The manifest limit is 64 KiB including the title, text and attachment metadata. Select fewer items or switch to a file if necessary. |
+
+Only readable, permitted originals from selected messages are included. Both file formats mark excluded or unavailable attachments and skip automatic downloads of remote images. Plain text paths never authorize a read. Internal records and backups in the Co² runtime directory (`.coop/`) are protected and cannot be exported as ordinary attachments.
+
+The import limit does not apply to either file format. Import requires Co² and the destination app on the receiving computer. If an older host cannot confirm the selection, update it or save a file.
+
 ## Windows installation and updates
 
 When you run the installer manually, it detects the existing installation directory from the current user's uninstall entry, including entries from older versions, and defaults to updating that directory to avoid an accidental second installation. A first installation defaults to `%LOCALAPPDATA%\Programs\Codex Co2`. You can still change the directory in the wizard; an explicit command-line `/D=` path takes priority.
@@ -31,7 +55,9 @@ Remove with `dsh plugin --profile desktop remove dsh-plugin-codex-co2`. Other Ha
 
 ## Connecting Codex and the bridge plugin
 
-Newer Codex Desktop versions connect through the Co² bridge plugin. Co² checks and attempts to restore the connection in the background; opening the manager does not automatically switch Codex pages. For a first connection, installation, or update, click **Connect Codex**, **Install plugin**, or **Update plugin** next to the connection status. On the installation page, click **Install plugin** in the upper right and confirm, and Co² continues connecting. If the wait times out, click the connection button again.
+Newer Codex Desktop versions connect through the Co² bridge plugin. Opening the manager does not automatically switch Codex pages. If the initial handshake with an enabled bridge plugin times out, Co² retries up to three times in the background. You can click **Connect Codex** during these retries.
+
+For a first connection, installation, or update, click **Connect Codex**, **Install plugin**, or **Update plugin** next to the connection status. On the installation page, click **Install plugin** in the upper right and confirm, and Co² continues connecting. If the wait times out, click the connection button again.
 
 After the connection recovers, restart any stopped shares to continue. Sent messages are not automatically resent.
 
@@ -76,23 +102,37 @@ Clearing storage, changing browsers, or switching between IP and hostname may re
 
 ## Guest attachments
 
-On macOS and Windows, new shares that use the bridge plugin allow guest attachments by default when the conversation supports them. Guests can paste screenshots, select or drop files, and send them with or without a message. Files are stored on the host’s computer. To accept only text for a share, turn off **Allow guests to send screenshots and attachments** under **Settings → Messages and approvals**.
+On macOS and Windows, new shares that use the bridge plugin allow guest attachments by default when the conversation supports them. Guests can paste screenshots, select or drop files, and send them with or without a message. Files are stored on the host’s computer. To accept only text, open **Settings → Messages and approvals** and turn off the conversation’s switch under **Allow guests to send screenshots and attachments**. Public and LAN invitations to the same conversation have separate switches.
+
+## Viewing Codex charts and source files in the browser
+
+**Interactive charts** appear inline in assistant replies. Each visitor can switch scenarios, choose data and inspect values independently. New messages preserve the selection in a loaded chart. Refreshing the page resets it. Interactions stay on that page and do not send instructions to the conversation.
+
+- Guests can use standard HTML, CSS, JavaScript, SVG, tabs and dropdowns on their first visit to a LAN with no internet access, as long as they can reach Co². The bundled Plot adapter supports common bar, line, area and scatter charts and frequently used APIs from the Codex chart modules at version 1.13.7.
+- Only explicitly marked HTML in the shared conversation’s visualization directory runs in the isolated interpreter. It has no network, filesystem or conversation API. Ordinary HTML attachments never run automatically. External dependencies, unsupported browser APIs or runtime limits can prevent a chart from loading. Up to eight charts can run at once per page.
+- If a chart is unavailable, check that both sides are up to date, verify the file still exists and refresh the guest page. Each chart or source preview is limited to 1 MiB. Larger files are not truncated.
+
+**Allow source access** is off by default. On the host computer, open **Settings → Messages and approvals** and turn on the conversation’s switch under **Allow source access**. Public and LAN invitations to the same conversation have separate switches. Enable it again for a new or restored share. The switch appears only when the host can identify the local project directory.
+
+- Admitted browser guests can open project code and configuration files explicitly linked by the assistant, including JS, Python, Swift, JSON and YAML. Each expansion reads the entire current file from the host in a read-only viewer. It highlights the original line number, which may have shifted after an edit. Without a valid line number the viewer starts at the top.
+- This permission excludes directory browsing, editing, original downloads, Agent retrieval and imported copies. Paths outside the project, protected locations, recognized credential files and symlinks are unavailable. Turning the switch off stops further transmission and clears open source previews. Turning it back on creates new identifiers.
+- Check the entire file before sharing. Configurations may contain sensitive values, and guests can copy what they have received. Clients declare their role during the handshake, and browsers can be automated. The switch leaves message text, tool records, ordinary documents and files explicitly sent by users under their existing sharing rules.
 
 ## Import to another Agent
 
-1. Install the latest Co² on the receiving computer and open the target app. After admission, click **Import to another Agent** (导入到其他Agent) in the browser and allow it to open Co². If no window opens, use the download link and retry from the page.
-2. Check the sharing origin in the **local Co² window**, select an available Agent and click **Import**. Confirmation is required even with one choice. Refreshing or cancelling does not claim the conversation. Keep the guest page online. The ticket expires in two minutes, after which you can reopen Co² from the page.
+1. Install the latest Co² on the receiving computer and open the target app. After admission, click **Export → Export to another Agent**, select messages, click **Choose Agent** in the browser and allow it to open Co². If no window opens, use the download link and retry from the page.
+2. Check the sharing origin in the **local Co² window**, select an available Agent and click **Import**. Confirmation is required even with one choice. Opening Harness, refreshing the list or cancelling leaves the conversation unclaimed. Keep the guest page online. The ticket expires in two minutes, after which you can reopen Co² from the page.
 3. Continue in the new conversation. Import saves history without submitting a prompt, requesting a model response or changing the host's session or workspace. The recipient keeps the independent copy even after the share ends.
 
 | Destination | Local requirements |
 | --- | --- |
 | Codex | Open a compatible official Codex Desktop at least once. Co² briefly runs its bundled CLI, verifies the new thread, exits the worker and opens the thread in Desktop. |
 | Claude Code (preview) | Sign in to Claude Desktop and open a local session in **Code** mode at least once to initialize the Desktop session and Claude Code project directories. The 2.1.x CLI must support [resuming in Desktop](https://code.claude.com/docs/en/desktop), starting at 2.1.285 or 2.1.334 on Windows ARM64. Co² creates records only in a fresh project and stops on incompatible formats, oversized project names or unsafe directories. The CLI alone is insufficient. |
-| DeepSeek Harness (preview) | Open Desktop **0.2.2-rc.5** and the Co² manager. Update the [native plugin](#deepseek-harness-preview) and ensure the Harness window has loaded it. If Harness requests a restart, restart it yourself and refresh the list. |
+| DeepSeek Harness (preview) | Use Desktop **0.2.2-rc.5** and open the Co² manager to update the [native plugin](#deepseek-harness-preview). If Harness is missing from the list, click **Open DeepSeek Harness**. When the window plugin connects, Co² refreshes the list and selects Harness for you to confirm. If it still hasn't connected, check that the plugin is enabled, restart Harness if prompted, then refresh the list. |
 
-The import preserves the roles, text and attachment links of questions and replies within the last 500 visible items. Partial history is marked in the title. If an assistant reply comes first, a labeled import note opens the first turn. Tool events, approvals, project source trees and execution permissions stay with the host. Each import gets a new local working directory under `.coop/imported-projects/<import ID>`. Available originals are saved there, external images remain links, and missing files are marked on the corresponding messages. Legacy text snapshots contain text only.
+The import preserves the roles, text and attachment links of questions and replies selected from the shared page. It starts with up to 500 recent items. Load earlier messages to select older questions and replies. Partial history is marked in the title. If an assistant reply comes first, a labeled import note opens the first turn. Tool events, approvals, project source trees and execution permissions stay with the host. Each import gets a new local working directory under `.coop/imported-projects/<import ID>`. Available originals are saved there, external images remain links, and missing files are marked on the corresponding messages. Legacy text snapshots contain text only.
 
-If the conversation was saved but opening it was not confirmed, click **Open again** to retry the same session or use the title, session ID and project folder to find it. Check the **Code** tab in Claude Desktop or the `Co² · <first eight characters of the import ID>` workspace in Harness. If the save outcome is unknown, check the app before importing again to avoid duplicates. Share only trusted content and select a trusted local plugin. The browser and relay never receive the target list or selection.
+If the conversation was saved but opening it was not confirmed, click **Open again** to retry the same session. On macOS, Co² sends the new session ID directly to Claude Desktop. If Desktop has yet to confirm receipt, type `/resume` in a local session in the **Code** tab and search by title. In Harness, look for the `Co² · <first eight characters of the import ID>` workspace. If the save outcome is unknown, check the app before importing again to avoid duplicates. Share only trusted content and select a trusted local plugin. The browser and relay never receive the target list or selection.
 
 ## Let Claude Code join (preview)
 

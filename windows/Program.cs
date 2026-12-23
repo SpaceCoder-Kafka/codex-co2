@@ -184,9 +184,22 @@ internal sealed class ManagerWindow : Form
             browser.Settings.IsGeneralAutofillEnabled = false;
             browser.Settings.IsBuiltInErrorPageEnabled = false;
             browser.NavigationStarting += (_, e) => { if (!Policy.SameOrigin(owner, e.Uri)) e.Cancel = true; };
-            browser.FrameNavigationStarting += (_, e) => e.Cancel = true;
+            browser.FrameNavigationStarting += (_, e) =>
+                e.Cancel = !Policy.SameOrigin(owner, e.Uri) || new Uri(e.Uri).AbsolutePath != "/rich-render.html";
             browser.NewWindowRequested += (_, e) => { e.Handled = true; };
-            browser.DownloadStarting += (_, e) => e.Cancel = true;
+            browser.DownloadStarting += (_, e) =>
+            {
+                e.Cancel = true;
+                if (owner is null || !Policy.SameOrigin(owner, view.Source?.AbsoluteUri) ||
+                    !e.DownloadOperation.Uri.StartsWith("blob:" + owner.GetLeftPart(UriPartial.Authority) + "/", StringComparison.Ordinal)) return;
+                var name = Path.GetFileName(e.ResultFilePath);
+                if (Path.GetExtension(name) is not (".html" or ".md" or ".zip")) return;
+                using var save = new SaveFileDialog { FileName = name, OverwritePrompt = true };
+                if (save.ShowDialog(this) != DialogResult.OK) return;
+                e.ResultFilePath = save.FileName;
+                e.Handled = true;
+                e.Cancel = false;
+            };
             browser.PermissionRequested += (_, e) => e.State = CoreWebView2PermissionState.Deny;
             browser.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
             browser.WebResourceRequested += (_, e) =>

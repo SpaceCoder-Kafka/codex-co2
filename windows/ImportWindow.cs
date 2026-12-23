@@ -11,7 +11,7 @@ internal sealed class ImportWindow : Form
     private sealed record Target(string Id, string Name);
     private sealed record Reply(string Phase, string? Origin, Target[]? Targets, bool Changed,
         string? Error, string? Id, string? Name, string? ImportId, string? SessionId,
-        string? Title, string? Workspace, string? AttachmentSummary, bool Opened);
+        string? Title, string? Workspace, string? AttachmentSummary, bool Opened, bool CanOpenHarness);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly string resources = Path.Combine(AppContext.BaseDirectory, "resources");
     private readonly string runtime = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Codex Co2", ".coop");
@@ -25,6 +25,7 @@ internal sealed class ImportWindow : Form
     private readonly ListBox choices = new() { Dock = DockStyle.Fill, IntegralHeight = false, DisplayMember = nameof(Target.Name) };
     private readonly Button confirm = new() { AutoSize = true, Enabled = false };
     private readonly Button refresh = new() { AutoSize = true, Enabled = false };
+    private readonly Button openHarness = new() { AutoSize = true, Visible = false, Anchor = AnchorStyles.Left };
     private readonly Button cancel = new() { AutoSize = true };
     private readonly JobScope job = new();
     private readonly CancellationTokenSource lifetime = new();
@@ -52,11 +53,13 @@ internal sealed class ImportWindow : Form
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = MinimizeBox = false;
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(500, 342);
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18), ColumnCount = 1, RowCount = 4 };
+        ClientSize = new Size(540, 416);
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18), ColumnCount = 1, RowCount = 5 };
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 94));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        info.AutoSize = true;
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
         origin.Font = new Font(Font, FontStyle.Bold);
         choices.AccessibleName = T("选择导入目标");
@@ -64,12 +67,23 @@ internal sealed class ImportWindow : Form
         confirm.Text = T("导入"); refresh.Text = T("刷新列表"); cancel.Text = T("取消");
         buttons.Controls.AddRange(new Control[] { confirm, refresh, cancel });
         layout.Controls.Add(origin, 0, 0); layout.Controls.Add(info, 0, 1);
-        layout.Controls.Add(choices, 0, 2); layout.Controls.Add(buttons, 0, 3);
+        openHarness.Text = T("打开 DeepSeek Harness");
+        layout.Controls.Add(choices, 0, 2); layout.Controls.Add(openHarness, 0, 3); layout.Controls.Add(buttons, 0, 4);
         Controls.Add(layout);
         AcceptButton = confirm;
         CancelButton = cancel;
         cancel.Click += (_, _) => Close();
         refresh.Click += async (_, _) => await Request(new { action = "refresh" });
+        openHarness.Click += async (_, _) =>
+        {
+            try { ActivateUri("dsh://open"); }
+            catch
+            {
+                MessageBox.Show(this, T("无法打开 DeepSeek Harness，请手动打开后刷新列表。"), Text);
+                return;
+            }
+            await Request(new { action = "waitForHarness" }, waiting: true);
+        };
         confirm.Click += async (_, _) =>
         {
             if (choices.SelectedItem is Target target) await Request(new { action = "import", target = target.Id }, true);
@@ -133,12 +147,12 @@ internal sealed class ImportWindow : Form
         Close();
     }
 
-    private async Task Request(object request, bool importing = false)
+    private async Task Request(object request, bool importing = false, bool waiting = false)
     {
         submitting = importing;
-        choices.Enabled = refresh.Enabled = confirm.Enabled = false;
+        choices.Enabled = refresh.Enabled = confirm.Enabled = openHarness.Enabled = false;
         cancel.Enabled = !importing;
-        info.Text = T(importing ? "正在导入会话…" : "正在查找本机 Agent…");
+        info.Text = T(waiting ? "正在连接 DeepSeek Harness…" : importing ? "正在导入会话…" : "正在查找本机 Agent…");
         try
         {
             var result = await Exchange(request);
@@ -151,10 +165,20 @@ internal sealed class ImportWindow : Form
                     + T(result.Targets.Length == 0
                         ? "暂时没有可用的 Agent。请打开 Codex Desktop、配置好 Code 模式的 Claude Desktop，或启用 Co² 插件的 DeepSeek Harness，然后刷新。"
                         : "选择本机 Agent。确认后，Co² 会新建独立会话，保留提问、回复和可下载的附件。导入不会发送消息。");
+                openHarness.Enabled = openHarness.Visible = result.CanOpenHarness;
+                if (result.CanOpenHarness)
+                    info.Text += "\n\n" + T(waiting
+                        ? "DeepSeek Harness 尚未连接。请检查 Co² 插件是否已启用，按提示重启 Harness 后刷新列表。"
+                        : "打开 DeepSeek Harness 并连接 Co² 插件后，即可选择它。");
                 choices.DataSource = result.Targets;
                 choices.Enabled = confirm.Enabled = result.Targets.Length > 0;
                 cancel.Enabled = refresh.Enabled = true;
-                if (choices.Enabled) { choices.SelectedIndex = 0; choices.Focus(); } else refresh.Focus();
+                if (choices.Enabled)
+                {
+                    choices.SelectedIndex = waiting ? Math.Max(0, Array.FindIndex(result.Targets, t => t.Id == "deepseek-harness")) : 0;
+                    choices.Focus();
+                }
+                else refresh.Focus();
                 return;
             }
             if (result.Phase == "saved" && result.Id is not null && result.Name is not null && result.SessionId is not null
@@ -215,13 +239,19 @@ internal sealed class ImportWindow : Form
                 return;
             }
             var location = T("在 {name} 中查找「{title}」，或重试打开同一会话。").Replace("{name}", receipt.Name).Replace("{title}", receipt.Title);
-            if (receipt.Id == "claude-code") location += "\n" + T("请在 Claude Desktop 的 Code 模式中查找。");
+            var caption = T("已保存到 {name}，未能确认打开。").Replace("{name}", receipt.Name);
+            if (receipt.Id == "claude-code")
+            {
+                caption = T("已保存本地副本，Claude Desktop 尚未确认接收。");
+                location = T("请在 Claude Desktop 的 Code 模式中输入 /resume，查找「{title}」，或重试打开同一会话。无需重复导入。")
+                    .Replace("{title}", receipt.Title ?? receipt.SessionId);
+            }
             if (receipt.Id == "deepseek-harness")
                 location += "\n" + T("请在 DeepSeek Harness 的工作区 {workspace} 中查找。").Replace("{workspace}", "Co² · " + receipt.ImportId![..8]);
             location += "\n\n" + T("会话 ID") + "\n" + receipt.SessionId + "\n" + T("项目目录") + "\n" + receipt.Workspace;
             if (!string.IsNullOrEmpty(receipt.AttachmentSummary)) location += "\n\n" + receipt.AttachmentSummary;
             bool canRetry = worker is { HasExited: false };
-            var choice = MessageBox.Show(this, location, T("已保存到 {name}，未能确认打开。").Replace("{name}", receipt.Name),
+            var choice = MessageBox.Show(this, location, caption,
                 canRetry ? MessageBoxButtons.RetryCancel : MessageBoxButtons.OK, MessageBoxIcon.Information);
             if (!canRetry || choice != DialogResult.Retry) { submitting = false; Close(); return; }
         }

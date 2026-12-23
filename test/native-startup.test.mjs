@@ -28,7 +28,8 @@ if [ "$mode" = "picker" ]; then
   while IFS= read -r line; do
     case "$line" in
       *'"link"'*) echo '{"phase":"choose","origin":"https://synthetic.invalid","targets":[]}' ;;
-      *'"refresh"'*) echo '{"phase":"choose","origin":"https://synthetic.invalid","targets":[{"id":"codex","name":"Codex"},{"id":"claude-code","name":"Claude Code"},{"id":"deepseek-harness","name":"DeepSeek Harness"}]}' ;;
+      *'"refresh"'*) echo '{"phase":"choose","origin":"https://synthetic.invalid","canOpenHarness":true,"targets":[{"id":"codex","name":"Codex"},{"id":"claude-code","name":"Claude Code"}]}' ;;
+      *'"waitForHarness"'*) echo '{"phase":"choose","origin":"https://synthetic.invalid","targets":[{"id":"codex","name":"Codex"},{"id":"claude-code","name":"Claude Code"},{"id":"deepseek-harness","name":"DeepSeek Harness"}]}' ;;
       *'"claude-code"'*)
         [ -z "$saved" ] || exit 8
         saved=1
@@ -75,6 +76,7 @@ while IFS= read -r line; do :; done
       .replace('webView.load(URLRequest(url: url))', 'precondition(url.host == "127.0.0.1")')
       .replace('private func receiveImport(', 'func receiveImport(')
       .replace('NSApp.activate(ignoringOtherApps: true)', '')
+      .replace('openHarnessForImport { opened in', 'syntheticOpenHarness { opened in')
       .replace('let choice = alert.runModal()', 'let choice = syntheticChoice(alert)')
       .replace('if alert.runModal() == .alertFirstButtonReturn && reply != nil', 'if syntheticRetry(alert) == .alertFirstButtonReturn && reply != nil'));
     const background = await fs.readFile(path.join(root, 'macos/BackgroundService.swift'), 'utf8');
@@ -128,10 +130,16 @@ func cleanup(_ delegate: AppDelegate, file: StaticString = #fileID, line: UInt =
 // window. The synthetic worker accepts only the second listed destination.
 var choicesMade = 0
 var retries = 0
+var harnessLaunches = 0
+func syntheticOpenHarness(_ completion: (Bool) -> Void) {
+    harnessLaunches += 1
+    completion(true)
+}
 func syntheticRetry(_ alert: NSAlert) -> NSApplication.ModalResponse {
     retries += 1
-    precondition(alert.messageText.contains("已保存到 Claude Code"))
+    precondition(alert.messageText.contains("已保存本地副本") && alert.messageText.contains("尚未确认接收"))
     precondition(alert.informativeText.contains("Claude Desktop 的 Code 模式"))
+    precondition(alert.informativeText.contains("/resume") && alert.informativeText.contains("无需重复导入"))
     precondition(alert.informativeText.contains("Fixture") && alert.informativeText.contains("/synthetic/project"))
     precondition(alert.buttons.map { $0.title } == ["重新打开", "取消"])
     return .alertFirstButtonReturn
@@ -146,10 +154,16 @@ func syntheticChoice(_ alert: NSAlert) -> NSApplication.ModalResponse {
     let list = alert.accessoryView as! NSStackView
     alert.layout()
     let buttons = list.arrangedSubviews as! [NSButton]
+    if choicesMade == 2 {
+        precondition(buttons.map { $0.title } == ["Codex", "Claude Code"])
+        precondition(buttons[0].state == .on && harnessLaunches == 0)
+        precondition(alert.buttons.map { $0.title } == ["导入", "打开 DeepSeek Harness", "刷新列表", "取消"])
+        return .alertSecondButtonReturn
+    }
     precondition(buttons.map { $0.title } == ["Codex", "Claude Code", "DeepSeek Harness"])
-    precondition(buttons[0].state == .on && alert.buttons.count == 3)
+    precondition(buttons[2].state == .on && alert.buttons.count == 3 && harnessLaunches == 1)
     buttons[1].performClick(nil)
-    precondition(buttons[1].state == .on && buttons[0].state == .off)
+    precondition(buttons[1].state == .on && buttons[2].state == .off)
     return .alertFirstButtonReturn
 }
 let receiver = manager(timeout: 2)
@@ -157,7 +171,7 @@ receiver.activeRuntime = runtime
 receiver.language = "zh-CN"
 receiver.receiveImport("synthetic")
 wait { FileManager.default.fileExists(atPath: runtime.appendingPathComponent("picker-closed").path) }
-precondition(choicesMade == 2 && retries == 1 && receiver.statusSource == "会话已导入到 Claude Code。")
+precondition(choicesMade == 3 && retries == 1 && receiver.statusSource == "会话已导入到 Claude Code。")
 // Only a positive missing-job result permits one registration repair. Other
 // failures must remain visible without creating a replacement foreground job.
 func policy(_ responses: [BackgroundStartResult], repairOK: Bool = true,

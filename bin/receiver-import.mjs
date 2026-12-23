@@ -20,6 +20,7 @@ function attachmentSummary(version, counts, language) {
 // lifetime only. The first frame supplies the URL, never a target.
 async function picker(runtimeDir) {
   const { createImportPicker } = await import('../lib/receiver-picker.mjs');
+  const { findHarnessCli } = await import('../lib/deepseek-plugin-install.mjs');
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   let dispatch;
   for await (const line of lines) {
@@ -28,7 +29,7 @@ async function picker(runtimeDir) {
     let reply;
     if (!dispatch) {
       if (!input || Object.keys(input).length !== 1 || typeof input.link !== 'string') throw new Error('link');
-      dispatch = createImportPicker({ runtimeDir, link: input.link,
+      dispatch = createImportPicker({ runtimeDir, link: input.link, findHarness: findHarnessCli,
         summarize: (version, counts) => attachmentSummary(version, counts, process.env.CO2_RECEIVER_LANGUAGE) });
       reply = await dispatch({ action: 'refresh' });
     } else {

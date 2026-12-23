@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 const projectRoot = fileURLToPath(new URL('..', import.meta.url));
 
-export const BROWSER_BUILD_DEPENDENCIES = Object.freeze(['@noble/ciphers', '@noble/curves', '@noble/hashes', 'dompurify', 'exceljs', 'fflate', 'highlight.js', 'katex', 'mermaid', 'papaparse', 'pdfjs-dist']);
+export const BROWSER_BUILD_DEPENDENCIES = Object.freeze(['@jitl/quickjs-singlefile-browser-release-sync', '@observablehq/plot', 'linkedom', 'quickjs-emscripten-core', '@noble/ciphers', '@noble/curves', '@noble/hashes', 'dompurify', 'exceljs', 'fflate', 'highlight.js', 'katex', 'mermaid', 'papaparse', 'pdfjs-dist']);
 const runtimeRoots = ['markdown-it', 'ws'];
 // Reviewed published runtime files, bound to exact locked package versions.
 // Keep the Node import/require exports and the separately served Markdown
@@ -72,7 +72,9 @@ function lockedClosure(lock, roots, { optionalPeers = true } = {}) {
 export function distributionDependencyEntries(lock) {
   const root = lock?.packages?.[''];
   if (!root) return Object.entries(lock.packages ?? {}).filter(([name, pkg]) => name && !pkg.optional).sort(([a], [b]) => a.localeCompare(b, 'en'));
-  if (Object.keys(root.devDependencies ?? {}).some(name => name !== 'esbuild' && !BROWSER_BUILD_DEPENDENCIES.includes(name))) throw new Error('Unreviewed browser-build dependency root');
+  // Build and browser-test tools are never imported into shipped assets.
+  const tools = new Set(['esbuild', 'playwright-core']);
+  if (Object.keys(root.devDependencies ?? {}).some(name => !tools.has(name) && !BROWSER_BUILD_DEPENDENCIES.includes(name))) throw new Error('Unreviewed browser-build dependency root');
   const roots = [...Object.keys(root.dependencies ?? {}), ...BROWSER_BUILD_DEPENDENCIES.filter(name => Object.hasOwn(root.devDependencies ?? {}, name))];
   return lockedClosure(lock, roots).sort(([a], [b]) => a.localeCompare(b, 'en'));
 }

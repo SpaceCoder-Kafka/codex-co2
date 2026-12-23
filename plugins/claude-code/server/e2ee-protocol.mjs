@@ -8,7 +8,7 @@
 // layer does not defend against an active party that rewrites the guest page.
 export const E2EE_VERSION = 1;
 // `ack` carries only download acknowledgements from a guest, with its own relay budget.
-export const LANES = Object.freeze(['default', 'upload', 'ack']);
+export const LANES = Object.freeze(['default', 'upload', 'ack', 'resource']);
 const MAX_CIPHERTEXT_CHARS = 192 * 1024;
 const KEY_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';

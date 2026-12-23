@@ -135,7 +135,7 @@ function sanitizedSvg(svg, styles = '') {
   const escaped = css.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
   return serialized.replace(/<\/svg>$/, '<style>' + escaped + '</style></svg>');
 }
-function mermaidImage(node, source, isCurrent) {
+function mermaidImage(node, source, isCurrent, complete) {
   const doc = node.ownerDocument, nonceBytes = crypto.getRandomValues(new Uint8Array(16)), nonce = [...nonceBytes].map(b => b.toString(16).padStart(2, '0')).join('');
   const frame = doc.createElement('iframe');
   // Mermaid measures text and SVG geometry. display:none would turn every
@@ -143,7 +143,7 @@ function mermaidImage(node, source, isCurrent) {
   frame.style.position = 'fixed'; frame.style.left = '-10000px'; frame.style.top = '0'; frame.style.width = '1024px'; frame.style.height = '768px'; frame.style.opacity = '0'; frame.style.pointerEvents = 'none'; frame.tabIndex = -1; frame.setAttribute('aria-hidden', 'true'); frame.setAttribute('sandbox', 'allow-scripts'); frame.src = '/rich-render.html'; frame.title = '图形生成';
   let disposed = false, url, cancel, timer;
   const cleanup = () => { disposed = true; clearTimeout(timer); clearInterval(cancel); window.removeEventListener('message', receive); frame.remove(); if (url) URL.revokeObjectURL(url); };
-  const fail = message => { if (!isCurrent() || disposed) { cleanup(); return; } node.dataset.renderError = message; frame.remove(); clearTimeout(timer); clearInterval(cancel); window.removeEventListener('message', receive); };
+  const fail = message => { complete?.(); if (!isCurrent() || disposed) { cleanup(); return; } node.dataset.renderError = message; frame.remove(); clearTimeout(timer); clearInterval(cancel); window.removeEventListener('message', receive); };
   function receive(event) {
     if (event.source !== frame.contentWindow || event.origin !== 'null' || event.data?.nonce !== nonce || disposed || !isCurrent()) return;
     if (event.data.type === 'error') { fail('图形无法渲染，保留源码'); return; }
@@ -153,7 +153,11 @@ function mermaidImage(node, source, isCurrent) {
       const img = doc.createElement('img'); img.src = url; img.alt = 'Mermaid 图形'; img.className = 'mermaid-image';
       const pre = doc.createElement('pre'); pre.textContent = source; pre.hidden = true;
       const toggle = doc.createElement('button'); toggle.type = 'button'; toggle.textContent = '查看源码'; toggle.onclick = () => { pre.hidden = !pre.hidden; img.hidden = !pre.hidden; toggle.textContent = pre.hidden ? '查看源码' : '查看图形'; };
-      node.replaceChildren(toggle, img, pre); frame.remove(); clearTimeout(timer); clearInterval(cancel); window.removeEventListener('message', receive);
+      if (complete) {
+        img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(value);
+        node.replaceWith(img); complete();
+      } else node.replaceChildren(toggle, img, pre);
+      frame.remove(); clearTimeout(timer); clearInterval(cancel); window.removeEventListener('message', receive);
     } catch { fail('图形无法渲染，保留源码'); }
   }
   window.addEventListener('message', receive);
@@ -161,7 +165,7 @@ function mermaidImage(node, source, isCurrent) {
   timer = setTimeout(() => fail('图形生成超时，保留源码'), 10000); cancel = setInterval(() => { if (!isCurrent()) cleanup(); }, 100);
   doc.body.append(frame); return cleanup;
 }
-export async function enhanceMarkdown(container, { isCurrent = () => true } = {}) {
+export async function enhanceMarkdown(container, { isCurrent = () => true, offline = false } = {}) {
   const cleanups = [];
   for (const code of container.querySelectorAll('code[class*="language-"]')) {
     if (code.dataset.enhanced || !isCurrent()) continue;
@@ -178,7 +182,9 @@ export async function enhanceMarkdown(container, { isCurrent = () => true } = {}
   }
   for (const diagram of container.querySelectorAll('pre[data-mermaid]')) {
     if (diagram.dataset.enhanced || !isCurrent() || diagram.textContent.length > 32768) continue;
-    diagram.dataset.enhanced = 'true'; cleanups.push(mermaidImage(diagram, diagram.textContent, isCurrent));
+    diagram.dataset.enhanced = 'true';
+    if (offline) await new Promise(resolve => cleanups.push(mermaidImage(diagram, diagram.textContent, isCurrent, resolve)));
+    else cleanups.push(mermaidImage(diagram, diagram.textContent, isCurrent));
   }
   return () => { for (const dispose of cleanups) dispose(); };
 }

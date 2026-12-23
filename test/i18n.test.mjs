@@ -22,8 +22,9 @@ test('all three locale catalogs translate the same keys and preserve template va
 test('all marked static management labels and dynamic translation literals have translations', () => {
   const html = fs.readFileSync(new URL('../owner/index.html', import.meta.url), 'utf8');
   const script = fs.readFileSync(new URL('../owner/owner.js', import.meta.url), 'utf8');
+  const picker = fs.readFileSync(new URL('../public/export.mjs', import.meta.url), 'utf8');
   const sources = [...html.matchAll(/data-i18n(?:-placeholder|-aria-label|-title)?="([^"]+)"/g)].map(m => m[1]);
-  sources.push(...[...script.matchAll(/\bt\('([^'\n]+)'/g)].map(m => m[1]));
+  sources.push(...[...[script, picker].join('\n').matchAll(/\bt\('([^'\n]+)'/g)].map(m => m[1]));
   for (const source of sources) assert.ok(Object.hasOwn(locales.en, source), `Missing: ${source}`);
   const languageSelect = html.match(/<select id="language"[^>]*>(.*?)<\/select>/s)[1];
   assert.equal((languageSelect.match(/<option value=/g) || []).length, 3);

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.5
+
+[中文版 →](https://github.com/SpaceCoder-Kafka/codex-co2/blob/main/docs/release-notes/v0.7.5-zh.md)
+
+- **Export selected conversation history.** Owners can export a selected conversation without creating a share; admitted visitors can export the history available to their shared page. Select messages and optional execution records, then save a standalone HTML file, a Markdown bundle, or continue in another local Agent. Available attachment originals can travel with the export, while excluded or unavailable files are marked.
+- **Manage export settings across clients.** The local manager controls allowed export destinations and attachment categories. Changes apply to owner and browser export flows; already saved copies remain independent. Older history can be loaded when the host provides it.
+- **View interactive Codex charts and source previews.** Shared charts run in a separate bundled interpreter with no network, filesystem or conversation access, including on a LAN without internet. Source previews are controlled per share. Unsupported dependencies, size limits and runtime limits produce an explicit unavailable result.
+- **Recover Desktop connections quietly.** Co² retries passive Codex bridge recovery when the plugin has enough connection information and tolerates delayed heartbeats after sleep. A manual bridge page remains available when a new connection needs it; Co² keeps the existing Desktop runtime.
+- **Improve import and attachment handling.** Imported Harness sessions can be opened from the local picker, Claude imports resume in Desktop, and encrypted image reads respect relay frame limits. Export settings do not expand ordinary attachment access or make private Co² state downloadable.
+
+Packages include Apple Silicon and Intel macOS DMGs, Windows x64 installer and portable archive, and the Claude Code plugin archive. macOS packages are ad-hoc signed and unnotarized; Windows packages are unsigned. Synthetic and package checks do not establish native Desktop or clean-machine installation acceptance.
+
 ## 0.7.3
 
 [中文版 →](https://github.com/SpaceCoder-Kafka/codex-co2/blob/main/docs/release-notes/v0.7.3-zh.md)

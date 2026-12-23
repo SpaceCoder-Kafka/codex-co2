@@ -9,6 +9,7 @@ import WebSocket from 'ws';
 import { startOwner, secret } from '../lib/host.mjs';
 import { startRelay } from '../lib/relay.mjs';
 import { createManagerSettings, openManagerSettings } from '../lib/manager-settings.mjs';
+import { DEFAULT_EXPORT_POLICY } from '../lib/export-policy.mjs';
 
 const until = async predicate => {
   for (let i = 0; i < 300; i++) { if (predicate()) return; await delay(10); }
@@ -93,6 +94,55 @@ test('visitor and Agent admission are opt-in for old settings and commit only af
   await assert.rejects(failing.setAutoAdmitAgents(true), /disk failure/);
   assert.equal(failing.get().autoAdmitVisitors, false);
   assert.equal(failing.get().autoAdmitAgents, false);
+});
+
+test('export settings migrate from older preferences, serialize concurrent edits and stay unchanged on a failed write', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'co2-export-settings-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'settings.json');
+  await fs.writeFile(file, JSON.stringify({ version: 1, shareLimit: 3 }), { mode: 0o600 });
+  const settings = await openManagerSettings(file);
+  await Promise.all([settings.setExportOption('formats', 'agent', false), settings.setExportOption('attachments', 'archive', false),
+    settings.setExportOption('formats', 'html', false), settings.setAutoAdmitVisitors(true)]);
+  const saved = (await openManagerSettings(file)).get();
+  assert.deepEqual(saved.exportPolicy.formats, ['md']);
+  assert.deepEqual(saved.exportPolicy.attachments, DEFAULT_EXPORT_POLICY.attachments.filter(a => a !== 'archive'));
+  assert.equal(saved.shareLimit, 3);
+  assert.equal(saved.autoAdmitVisitors, true);
+  assert.throws(() => settings.get().exportPolicy.formats.push('agent'));
+  for (const args of [['formats', 'exe', true], ['attachments', 'html', true], ['formats', 'md', 1], ['__proto__', 'md', false]])
+    await assert.rejects(settings.setExportOption(...args), /导出设置/);
+  const failed = createManagerSettings({ exportPolicy: saved.exportPolicy, persist: async () => { throw Error('disk'); } });
+  await assert.rejects(failed.setExportOption('formats', 'md', false), /disk/);
+  assert.deepEqual(failed.get().exportPolicy, saved.exportPolicy);
+  await settings.setExportOption('formats', 'md', false);
+  assert.deepEqual((await openManagerSettings(file)).get().exportPolicy.formats, []);
+  for (const policy of [null, {}, { formats: ['md', 'md'], attachments: [] }, { formats: [], attachments: ['unknown'] }]) {
+    await fs.writeFile(file, JSON.stringify({ version: 1, shareLimit: 3, exportPolicy: policy }));
+    await assert.rejects(openManagerSettings(file), /导出设置/);
+  }
+});
+
+test('only authenticated managers can update export policy and existing shares get the same policy', async t => {
+  const registrationSecret = secret(), relay = await startRelay({ registrationSecret }); t.after(() => relay.close());
+  const owner = await startOwner({ ownerDir, relayUrl: relay.url, registrationSecret, rpcFactory: async () => new Rpc() });
+  t.after(() => owner.close());
+  const first = await manager(t, owner), second = await manager(t, owner);
+  await first.request({ type: 'share', threadId: 'synthetic' });
+  const change = { type: 'set-export-option', group: 'formats', option: 'md', enabled: false };
+  const denied = new WebSocket(owner.baseUrl.replace('http:', 'ws:') + '/owner', { origin: owner.baseUrl });
+  await once(denied, 'open');
+  denied.send(JSON.stringify(change));
+  assert.equal((await once(denied, 'close'))[0], 1008);
+  const room = [...owner.rooms.values()][0];
+  assert.deepEqual(room.getExportPolicy(), DEFAULT_EXPORT_POLICY);
+  assert.equal((await first.request({ ...change, roomId: room.roomId })).type, 'error');
+  assert.deepEqual(room.getExportPolicy(), DEFAULT_EXPORT_POLICY);
+  first.send(change);
+  await until(() => first.messages.some(m => m.type === 'export-settings-result')
+    && second.messages.some(m => m.settings?.exportPolicy));
+  assert.deepEqual(room.getExportPolicy().formats, ['html', 'agent']);
+  assert.deepEqual(second.messages.find(m => m.settings?.exportPolicy).settings.exportPolicy, room.getExportPolicy());
 });
 
 test('default allows ten shares; custom and unlimited apply across managers and existing rooms stay active', async t => {

@@ -107,6 +107,37 @@ const room = () => ({ roomId: 'room-1', title: '<script>synthetic title</script>
   expiresAt: Date.now() + 3600000, inviteUrl: 'https://example.invalid/#invite=synthetic',
   guests: [{ id: 'guest-1', name: '<img onerror=synthetic>', status: 'pending' }],
   proposals: [{ id: 'proposal-1', name: 'B', status: 'pending', text: '<script>synthetic proposal</script>' }], approvalPending: false });
+test('export options follow host settings, restore failed toggles and dismiss disabled destinations without a thread refresh', () => {
+  const page = browser(), e = page.elements;
+  const state = { type: 'state', rooms: [], settings: { shareLimit: 10 } };
+  page.receive(state);
+  page.receive({ type: 'threads', threads: [{ id: 'synthetic', name: 'session' }] });
+  const options = Object.values(e).filter(node => node.getAttribute('data-export-group'));
+  assert.equal(options.length, 11);
+  assert.ok(options.every(node => node.checked && !node.disabled));
+  assert.equal(e['export-thread'].disabled, false);
+  const archive = e['export-archive'];
+  archive.checked = false; archive.onchange();
+  assert.deepEqual(page.sent.at(-1), { type: 'set-export-option', group: 'attachments', option: 'archive', enabled: false });
+  assert.ok(options.every(node => node.disabled));
+  page.receive({ type: 'error', operation: 'set-export-option', message: 'disk failure' });
+  assert.ok(archive.checked && !archive.disabled);
+  let closed = 0;
+  page.window.Co2Export = { close() { closed++; } };
+  const restrict = formats => page.receive({ ...state, settings: { ...state.settings, exportPolicy: { formats, attachments: [] } } });
+  restrict([]);
+  assert.equal(closed, 1);
+  assert.ok(e['export-thread'].hidden && e['export-thread'].disabled);
+  assert.match(e['export-setting-status'].textContent, /关闭所有/);
+  restrict(['md']);
+  assert.equal(closed, 2);
+  assert.ok(!e['export-thread'].hidden && !e['export-thread'].disabled);
+  assert.deepEqual(options.filter(node => node.checked).map(node => node.value), ['md']);
+  assert.match(e['export-setting-status'].textContent, /不含附件/);
+  page.socket.close();
+  assert.ok(options.every(node => node.disabled));
+});
+
 test('catalog failure replaces loading with an alert and a successful refresh clears it', () => {
   const page = browser();
   const message = 'Synthetic Desktop connection refused';
@@ -435,6 +466,7 @@ test('passive Desktop states present localized user actions without opening or r
     ['unavailable', '无法检查 Codex 连接，请重试', '重试', false],
     ['checking', '正在检查 Codex 连接…', '重试', true],
     ['recovering', '正在后台恢复 Codex 连接…', '重试', true],
+    ['retrying', '正在后台恢复 Codex 连接…', '连接 Codex', false],
     ['installing', '请在 Codex 中完成插件安装或更新', '重试', true],
   ];
   for (const [state, label, action, busy] of cases) {
@@ -1363,42 +1395,96 @@ test('the manager saves visitor and Agent approval separately without approving 
   assert.ok(page.nodes().some(node => node.textContent === '确认并交给 Agent'));
 });
 
+const policySwitches = (page, id) => page.nodes().filter(n => n.getAttribute('role') === 'switch' && n.id.startsWith(id + '-'));
+function changeSwitch(toggle) {
+  toggle.checked = !toggle.checked;
+  toggle.onchange();
+}
+test('settings group permissions once, listing active invitations across Agent tabs with distinct switches', () => {
+  const page = browser(), e = page.elements;
+  const first = { ...room(), threadId: 'one', canConfigureDesktopUploads: true, desktopUploads: true, canConfigureSource: true };
+  const lan = { ...first, roomId: 'one-lan', intranetOnly: true, desktopUploads: false };
+  const other = { ...first, roomId: 'other', threadId: 'claude-code:two', title: 'Second conversation', sourceName: 'Claude Code', source: 'claude-code' };
+  const ended = { ...first, roomId: 'ended', state: 'revoked', title: 'Ended conversation' };
+  const waiting = { ...first, roomId: 'paused', title: 'Waiting for address' };
+  page.receive(lanState({ rooms: [first, lan, other, ended, waiting], waitingLanRooms: [waiting] }));
+  const groups = () => e['room-policies'].children;
+  const headings = ['允许访客发送截图/附件', '允许查看源码'];
+  const check = language => {
+    assert.equal(groups().length, 2);
+    for (const [index, group] of groups().entries()) {
+      const [heading, hint, list] = group.children;
+      assert.equal(heading.tag, 'h3');
+      assert.equal(heading.textContent, messages[language][headings[index]]);
+      assert.equal(page.nodes().filter(n => n.textContent === heading.textContent).length, 1);
+      assert.equal(page.nodes().filter(n => n.textContent === hint.textContent).length, 1);
+      assert.equal(list.tag, 'ul');
+      assert.equal(list.getAttribute('aria-labelledby'), heading.id);
+      assert.deepEqual(list.children.map(row => row.firstElementChild.firstElementChild.textContent), [first.title, first.title, other.title]);
+      for (const row of list.children) {
+        const [, toggle] = row.children;
+        assert.equal(row.tag, 'li');
+        assert.equal(toggle.type, 'checkbox');
+        assert.equal(toggle.getAttribute('role'), 'switch');
+        assert.equal(toggle.getAttribute('aria-describedby'), hint.id);
+      }
+      assert.match(list.children[2].children[1].getAttribute('aria-label'), /Claude Code/);
+    }
+  };
+  check('zh-CN');
+  const [pubToggle, lanToggle] = policySwitches(page, 'desktop-upload');
+  assert.match(pubToggle.getAttribute('aria-label'), /公网/);
+  assert.match(lanToggle.getAttribute('aria-label'), /内网/);
+  assert.equal(pubToggle.checked, true);
+  assert.equal(lanToggle.checked, false);
+  changeSwitch(lanToggle);
+  assert.deepEqual(page.sent.at(-1), { type: 'set-desktop-uploads', roomId: lan.roomId, enabled: true });
+  tab(e['room-sources'], 'claude-code').onclick();
+  check('zh-CN');
+  for (const language of ['zh-TW', 'en']) {
+    e.language.value = language; e.language.onchange();
+    check(language);
+  }
+  page.receive(lanState({ rooms: [ended] }));
+  assert.equal(groups().length, 0);
+});
+
 test('local attachment permission applies only to the chosen bridge room and follows the confirmed host state', () => {
   const page = browser(), r = { ...room(), canConfigureDesktopUploads: true, desktopUploads: true };
   const other = { ...room(), roomId: 'other-room', title: 'Synthetic other thread' };
   const state = room => page.receive(lanState({ rooms: [room, other] }));
-  const toggles = () => page.nodes().filter(n => n.getAttribute('aria-describedby')?.startsWith('desktop-upload-hint-'));
+  const toggles = () => policySwitches(page, 'desktop-upload');
   state({ ...r, desktopUploads: undefined });
   assert.equal(toggles().length, 0, 'wait until the host reports the room setting');
   state(r);
   const [toggle] = toggles();
   assert.equal(toggles().length, 1, 'no switch for a room that has not advertised this setting');
-  assert.ok(!page.nodes().some(n => n.className === 'upload-policy-title'));
-  assert.equal(toggle.getAttribute('aria-pressed'), 'true');
-  assert.equal(toggle.getAttribute('aria-label'), r.title + '：允许访客发送截图/附件');
+  assert.deepEqual(page.nodes().filter(n => n.className === 'policy-title').map(n => n.textContent), [r.title]);
+  assert.equal(toggle.checked, true);
+  assert.equal(toggle.getAttribute('aria-label'), r.title + ' · 公网：允许访客发送截图/附件');
   assert.ok(page.nodes().some(n => n.id === toggle.getAttribute('aria-describedby') && n.textContent.includes('截图和文件会保存到你的电脑')));
-  toggle.onclick();
+  toggle.focus(); changeSwitch(toggle);
   assert.deepEqual(page.sent.at(-1), { type: 'set-desktop-uploads', roomId: r.roomId, enabled: false });
-  assert.equal(toggle.getAttribute('aria-pressed'), 'true', 'wait for confirmation from the host');
+  assert.equal(toggle.checked, true, 'wait for confirmation from the host');
   state({ ...r, desktopUploads: false });
-  assert.equal(toggles()[0].getAttribute('aria-pressed'), 'false');
-  toggles()[0].onclick();
+  assert.equal(toggles()[0].checked, false);
+  assert.equal(toggles()[0].focused, true, 'host updates preserve keyboard focus on the same switch');
+  changeSwitch(toggles()[0]);
   assert.deepEqual(page.sent.at(-1), { type: 'set-desktop-uploads', roomId: r.roomId, enabled: true });
   state({ ...r, canConfigureDesktopUploads: false });
-  assert.equal(toggles()[0].getAttribute('aria-pressed'), 'false');
-  assert.equal(toggles()[0].textContent, '不可用');
+  assert.equal(toggles()[0].checked, false);
+  assert.ok(page.nodes().some(n => n.id === toggles()[0].getAttribute('aria-describedby') && n.textContent.includes('不支持访客附件')));
   assert.equal(toggles()[0].disabled, true);
-  toggles()[0].onclick();
+  changeSwitch(toggles()[0]);
   state({ ...r, state: 'offline' });
   assert.equal(toggles()[0].disabled, true);
-  toggles()[0].onclick();
+  changeSwitch(toggles()[0]);
   page.receive(lanState({ rooms: [r, { ...other, canConfigureDesktopUploads: true, desktopUploads: false }] }));
-  assert.deepEqual(page.nodes().filter(n => n.className === 'upload-policy-title').map(n => n.textContent.trim()),
-    [`· ${r.title}`, `· ${other.title}`]);
+  assert.deepEqual(page.nodes().filter(n => n.className === 'policy-title').map(n => n.textContent), [r.title, other.title]);
   state(r);
   page.socket.close();
   assert.equal(toggles()[0].disabled, true);
-  toggles()[0].onclick();
+  changeSwitch(toggles()[0]);
   assert.equal(page.sent.filter(m => m.type === 'set-desktop-uploads').length, 2);
 });
 
@@ -2196,6 +2282,14 @@ test('a limited-history share is visibly labelled in its owner card', () => {
   assert.ok(page.nodes().some(node => node.textContent === '当前仅显示部分历史记录。'));
 });
 
+function checkAdditionalInvite(page, title) {
+  const [button, hint] = page.nodes().find(node => node.className === 'additional-invite').children;
+  assert.equal(button.tag, 'button');
+  assert.equal(button.textContent, title);
+  assert.equal(button.className, 'add-invite-button');
+  assert.equal(button.getAttribute('aria-describedby'), hint.id);
+  assert.match(hint.textContent, /原链接保持有效/);
+}
 test('one session card offers a second entrance and keeps copy, stop and guest decisions scoped to the right link', () => {
   const page = browser(), e = page.elements, threadId = 'shared', guestOrigin = 'http://192.168.40.20:4321';
   const lan = { ...room(), threadId, roomId: 'lan', intranetOnly: true, inviteUrl: guestOrigin + '/#room=lan' };
@@ -2211,6 +2305,7 @@ test('one session card offers a second entrance and keeps copy, stop and guest d
   page.threadRows()[0].oncontextmenu({ preventDefault() {} });
   assert.equal(e['menu-share-label'].textContent, '生成公网邀请');
   assert.equal(e['menu-share-lan-label'].textContent, '查看内网邀请');
+  checkAdditionalInvite(page, '添加公网邀请');
   page.click('添加公网邀请');
   assert.deepEqual(page.sent.at(-1), { type: 'share', threadId, intranetOnly: false, ownerName: 'A' });
   page.receive({ ...state, rooms: [pub, lan] });
@@ -2219,6 +2314,7 @@ test('one session card offers a second entrance and keeps copy, stop and guest d
   assert.equal(e['room-count'].textContent, 1);
   assert.equal(page.nodes().filter(n => n.className === 'room').length, 1);
   assert.equal(page.nodes().filter(n => n.className === 'link').length, 2);
+  assert.equal(page.nodes().some(n => n.className === 'additional-invite'), false);
   assert.equal(page.nodes().filter(n => n.className === 'badge' && n.textContent === '内网').length, 3);
   assert.equal(e['menu-share-label'].textContent, '查看公网邀请');
   page.click('复制内网邀请'); page.click('复制公网邀请');
@@ -2241,9 +2337,32 @@ test('adding LAN access to a public share uses its own lifetime, and unrelated p
   page.receive(state);
   assert.equal(e['invite-lifetime-dialog'].open, true);
   e['invite-lifetime-cancel'].onclick();
+  checkAdditionalInvite(page, '添加内网邀请');
   page.click('添加内网邀请');
   assert.equal(e['invite-lifetime-dialog'].open, true);
   chooseLifetime(page, '1d'); e['invite-lifetime-confirm'].onclick();
   assert.deepEqual(page.sent.at(-1), { type: 'share', threadId: pub.threadId, ownerName: pub.ownerName, intranetOnly: true,
     lanAddress: '192.168.40.20', inviteLifetime: '1d' });
+});
+
+test('source policy is independent per shared address and changes only after a host confirmation', () => {
+  const page = browser(), r = { ...room(), canConfigureSource: true, sourceEnabled: false, intranetOnly: false };
+  const lan = { ...r, roomId: 'lan-id', intranetOnly: true, sourceEnabled: true };
+  const toggles = () => policySwitches(page, 'source');
+  page.receive(lanState({ rooms: [r, lan] }));
+  const [a, b] = toggles();
+  assert.match(a.getAttribute('aria-label'), /公网.*允许查看源码/);
+  assert.match(b.getAttribute('aria-label'), /内网.*允许查看源码/);
+  assert.equal(a.checked, false);
+  assert.equal(b.checked, true);
+  changeSwitch(b);
+  assert.deepEqual(page.sent.at(-1), { type: 'set-source-access', roomId: lan.roomId, enabled: false });
+  assert.equal(b.checked, true);
+  changeSwitch(a);
+  assert.deepEqual(page.sent.at(-1), { type: 'set-source-access', roomId: r.roomId, enabled: true });
+  page.receive(lanState({ rooms: [{ ...r, state: 'offline' }, { ...lan, state: 'offline' }] }));
+  assert.equal(toggles()[0].disabled, true);
+  assert.equal(toggles()[1].disabled, false, 'source access can still be revoked offline');
+  page.receive(lanState({ rooms: [room()] }));
+  assert.equal(toggles().length, 0);
 });

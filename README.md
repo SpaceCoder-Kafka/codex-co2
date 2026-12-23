@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.7.3"><img src="https://img.shields.io/badge/release-v0.7.3-2563eb" alt="发布版本 v0.7.3"></a>
+  <a href="https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.7.5"><img src="https://img.shields.io/badge/release-v0.7.5-2563eb" alt="发布版本 v0.7.5"></a>
   <img src="https://img.shields.io/badge/host-macOS%20%7C%20Windows-555555" alt="分享者：macOS 或 Windows">
   <img src="https://img.shields.io/badge/guest-any%20browser-2563eb" alt="协作者：任意浏览器">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e" alt="许可：MIT"></a>
@@ -32,15 +32,15 @@ brew tap SpaceCoder-Kafka/tap && brew install --cask SpaceCoder-Kafka/tap/codex-
 2. 选择「公网访问」或「仅限内网」，生成邀请后私下发给同事，同一会话可同时使用两种邀请。
 3. 默认由你批准同事加入。对方用浏览器打开即可，无需安装，也无需登录 Codex。
 
-需要 DMG 或 Windows 版本？请从 [Releases](https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.7.3) 下载（macOS 包未经公证，Windows 包未签名，首次打开需确认）。连接、附件等细节见[使用指南](docs/guide.md)。
+需要 DMG 或 Windows 版本？请从 [Releases](https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.7.5) 下载（macOS 包未经公证，Windows 包未签名，首次打开需确认）。连接、附件等细节见[使用指南](docs/guide.md)。
 
 **如果 Co² 对你的团队有帮助，欢迎点一个 ⭐，让更多 Codex 用户发现它。**
 
 ## 为什么用 Co²
 
 - **和同一个 Agent 结对编程。** 同事跟着对话进展，直接补充上下文或给出下一步指令。
-- **交接工作不丢上下文。** 点「导入到其他Agent」，在本机 Co² 选择 Codex、Claude Code 或 DeepSeek Harness，就能用独立副本继续对话。
-- **现场评审。** 评审者在浏览器中跟进回复和附件，工具审批仍由你掌控。
+- **留住有价值的对话。** 主人和获准访问的访客都能在「导出」中勾选问答，保存为离线 HTML、Markdown，或导入到自己的 Codex 继续工作。
+- **现场评审。** 评审者可在浏览器中跟进回复和附件、操作 Codex 图表，或在你为本次共享开启源码访问后查看引用文件，工具审批仍由你掌控。
 
 | | 屏幕共享 | 复制粘贴对话 | **Codex Co²** |
 | --- | --- | --- | --- |
@@ -93,7 +93,7 @@ Co² 接入你已经打开的 Codex Desktop，不会重启、修补或替换它�
 
 ## 了解更多
 
-[项目主页](https://spacecoder-kafka.github.io/codex-co2/zh/) · [使用指南](docs/guide.md) · [更新日志](CHANGELOG.md) · [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md)
+[项目主页](https://spacecoder-kafka.github.io/codex-co2/zh/) · [使用指南](docs/guide.md) · [更新日志](CHANGELOG.md) · [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [LINUX DO 社区](https://linux.do)
 
 遇到问题或有建议？请提交 [Issue](https://github.com/SpaceCoder-Kafka/codex-co2/issues)。
 
