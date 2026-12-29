@@ -50,6 +50,8 @@ export function apply(ctx, config = {}) {
     navigation = harnessNavigation(owner);
   });
   const runtime = {
+    canFork: () => typeof ctx.get('sessionController')?.fork === 'function',
+    fork: (sessionId, atSeq) => ctx.get('sessionController').fork({ sessionId, atSeq, allowMigration: false }),
     imports: harnessImportHandlers(ctx, {
       ready: () => navigation?.ready() === true,
       open: id => navigation?.open(id) ?? false,

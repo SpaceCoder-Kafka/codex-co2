@@ -150,6 +150,82 @@ test('new and history invitations through the owner, host protocol and Desktop b
     'a verified summary page must create an invitation without the failing optional completion');
 });
 
+test('owner fork goes through the host hub and Desktop bridge, and only the new thread receives branch messages', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'co2-stack-fork-')));
+  const runtimeDir = path.join(root, '.coop'), bridge = createDesktopAppBridge({ runtimeDir });
+  const [bridgeThread, a, b] = [randomUUID(), randomUUID(), randomUUID()];
+  const known = new Set([a]), reads = [], forks = [], submissions = [];
+  let plugin, attachment, hub, provider, owner, relay, local;
+  t.after(async () => {
+    local?.terminate(); await owner?.close(); provider?.stop(); await hub?.close();
+    await attachment?.close(); plugin?.close(); await bridge.close(); await relay?.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const response = data => ({ success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(data) }] });
+  const nativeRequest = async (method, params) => {
+    if (method === 'tools/list') return { tools: [{ name: 'read_thread' }, { name: 'fork_thread', inputSchema: { properties: {
+      threadId: { type: 'string' }, environment: { anyOf: [{ properties: { type: { enum: ['same-directory'] } } }] },
+    } } }] };
+    assert.equal(params.threadId, bridgeThread);
+    const id = params.arguments.threadId;
+    assert.ok(known.has(id));
+    if (params.tool === 'fork_thread') {
+      assert.deepEqual(params.arguments, { threadId: a, environment: { type: 'same-directory' } });
+      forks.push(id); known.add(b);
+      return response({ status: 'created', sourceThreadId: a, threadId: b, environment: { type: 'same-directory' },
+        synchronization: { status: 'complete' } });
+    }
+    assert.equal(params.tool, 'read_thread'); reads.push(id);
+    return response({ schemaVersion: 1, thread: { id, hostId: 'local', kind: 'codex', status: { type: 'idle' } },
+      page: { order: 'newest_first', nextCursor: null, hasMore: false },
+      turns: [{ id: 'first', status: 'completed', items: [
+        { id: 'question', type: 'userMessage', content: [{ type: 'text', text: 'Synthetic question' }] },
+        { id: 'answer', type: 'agentMessage', text: 'Synthetic answer' },
+      ] }] });
+  };
+  attachment = await attachDesktopApp({ bridge, catalog: { contains: async id => known.has(id), list: async () => [] },
+    queue: { submit: async request => {
+      assert.equal(request.canDispatch(), true);
+      submissions.push(request.threadId);
+      return { id: randomUUID(), clientUserMessageId: request.clientUserMessageId, wakePending: true };
+    } }, openThread: async () => assert.fail('do not focus a readable session'),
+    launchBridge: async () => { plugin = await startDesktopBridge({ runtimeDir, sourceThreadId: bridgeThread, nativeRequest }); },
+    pollIntervalMs: 10000 });
+  hub = createHostHub({ runtimeDir }); await hub.ready;
+  provider = createCodexProvider({ attachment, runtimeDirs: [runtimeDir] }).start();
+  await until(() => hub.providers().length === 1);
+  const registrationSecret = secret(); relay = await startRelay({ registrationSecret });
+  owner = await startOwner({ runtimeDir, relayUrl: relay.url, registrationSecret, attached: true,
+    ...withHostProviders({}, hub), ownerDir: fileURLToPath(new URL('../owner', import.meta.url)),
+    rpcFactory: async () => assert.fail('forking must use the Desktop host protocol') });
+  local = new WebSocket(owner.baseUrl.replace('http:', 'ws:') + '/owner', { origin: owner.baseUrl });
+  const messages = []; local.on('message', bytes => messages.push(JSON.parse(bytes)));
+  await once(local, 'open');
+  local.send(JSON.stringify({ type: 'auth', token: new URLSearchParams(new URL(owner.url).hash.slice(1)).get('owner') }));
+  await until(() => messages.some(m => m.type === 'state'));
+  const request = async (type, expected = 'share-result') => {
+    const offset = messages.length;
+    local.send(JSON.stringify({ type, threadId: a, ...(type === 'fork-status' && { requestId: 1 }) }));
+    const reply = await until(() => messages.slice(offset).find(m => m.type === expected || m.type === 'error'));
+    assert.equal(reply.type, expected, reply.message);
+    return reply;
+  };
+  assert.equal((await request('fork-status', 'fork-status')).status, 'native');
+  assert.deepEqual(reads, []); assert.deepEqual(forks, []);
+  const forked = await request('share-fork');
+  assert.equal(forked.threadId, b); assert.equal(forked.sourceId, a);
+  assert.deepEqual(forks, [a]); assert.ok(reads.includes(a) && reads.includes(b));
+  const normal = await request('share');
+  assert.equal(normal.threadId, a); assert.notEqual(normal.roomId, forked.roomId);
+  assert.deepEqual(submissions, []);
+  const branch = owner.rooms.get(forked.roomId).thread;
+  assert.equal(branch.snapshot.items.at(-1).text, 'Synthetic answer');
+  assert.equal((await branch.submitApproved('Branch only', randomUUID())).kind, 'queued');
+  assert.deepEqual(submissions, [b]);
+  assert.equal((await owner.rooms.get(normal.roomId).thread.submitApproved('Original only', randomUUID())).kind, 'queued');
+  assert.deepEqual(submissions, [b, a]);
+});
+
 test('real bridge, adapter and scope compose through selected read, requested focus and queued acknowledgement', async t => {
   const fixtureDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'co2-desktop-stack-')));
   const runtimeDir = path.join(fixtureDir, '.coop');

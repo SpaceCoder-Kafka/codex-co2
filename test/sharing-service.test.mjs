@@ -59,7 +59,7 @@ test('shutdown attempts all cleanup but never reports stopped when a resource ca
 
 test('host reloads sharing limit and Agent approval after service restart without starting public access', async t => {
   const f = await fixture(t); await f.service.start();
-  assert.deepEqual(f.ownerOptions.managerSettings.get(), { shareLimit: 10, autoAdmitVisitors: false, autoAdmitAgents: false, messageApproval: { visitor: false, agent: true } });
+  assert.deepEqual(f.ownerOptions.managerSettings.get(), { shareLimit: 10, forkByDefault: false, autoAdmitVisitors: false, autoAdmitAgents: false, messageApproval: { visitor: false, agent: true } });
   await f.ownerOptions.managerSettings.setShareLimit(null);
   await f.ownerOptions.managerSettings.setAutoAdmitAgents(true);
   await f.ownerOptions.managerSettings.setMessageApproval('agent', false);
@@ -68,7 +68,7 @@ test('host reloads sharing limit and Agent approval after service restart withou
   const restarted = new SharingService(f.service.options, { ...f.service.dependencies,
     startOwner: async options => { settings = options.managerSettings.get(); return { url: 'http://127.0.0.1:1', revokeAll() {}, close: async () => {} }; } });
   f.services.push(restarted); await restarted.start();
-  assert.deepEqual(settings, { shareLimit: null, autoAdmitVisitors: false, autoAdmitAgents: true, messageApproval: { visitor: false, agent: false } });
+  assert.deepEqual(settings, { shareLimit: null, forkByDefault: false, autoAdmitVisitors: false, autoAdmitAgents: true, messageApproval: { visitor: false, agent: false } });
   assert.equal(f.counts.tunnel, 0);
 });
 
@@ -88,6 +88,82 @@ test('failed public startup is retryable and does not prevent the local manageme
   await assert.rejects(f.ownerOptions.ensureRelay(), /offline/);
   assert.equal(f.service.status.phase, 'ready');
   assert.equal(await f.ownerOptions.ensureRelay(), 'https://synthetic.example'); assert.equal(f.counts.tunnel, 2);
+});
+
+test('desktop keeps one Quick Tunnel through DNS fallback and rechecks without interrupting an online share', async t => {
+  const f = await fixture(t), progress = [], origin = 'https://synthetic-tunnel.trycloudflare.com';
+  const { service } = f;
+  const start = service.dependencies.startTunnel;
+  service.dependencies.startTunnel = async (...args) => ({ ...await start(...args), url: origin });
+  let checked = 0;
+  service.dependencies.checkHealth = async (url, options) => {
+    assert.equal(url, origin);
+    assert.ok(options.guestProbeId && options.quickTunnel);
+    options.onDnsFallback();
+    options.onDnsFallback();
+    return ++checked === 1 ? { ok: false, reason: 'ENOTFOUND' } : { ok: true };
+  };
+  await service.start();
+  service.owner.setConnection = current => progress.push(current);
+  assert.equal(await f.ownerOptions.ensureRelay(false), origin);
+  await f.ownerOptions.checkConnection(false);
+  assert.equal(checked, 3);
+  assert.equal(f.counts.tunnel, 1);
+  assert.equal(service.connection.state, 'online');
+  assert.equal(progress.filter(c => c.stage === 'dns-check').length, 1);
+  assert.ok(progress.every(c => !['unavailable', 'stopped'].includes(c.state) && c.stage !== 'dns-retry'));
+  const raw = await fs.readFile((await service.collectDiagnostics()).path, 'utf8');
+  assert.doesNotMatch(raw, /synthetic-tunnel|trycloudflare/);
+  assert.equal(JSON.parse(raw).events.filter(v => v.event === 'public-tunnel' && v.fallback === 'cloudflare-dns').length, 1);
+});
+
+test('only pure DNS failure rotates an unpublished Quick Tunnel, once per shared startup', { timeout: 20000 }, async t => {
+  await Promise.all(['dns', 'mixed', 'named', 'cancel'].map(async scenario => {
+    const f = await fixture(t), addresses = [], closes = [], allowed = [], progress = [];
+    const service = f.service, { startRelay } = service.dependencies;
+    service.options.publicHealthTimeoutMs = 5500;
+    if (scenario === 'named') Object.assign(service.options, { tunnelTokenFile: '/synthetic/token', origin: 'https://fixed.invalid' });
+    service.dependencies.startRelay = async options => ({
+      ...await startRelay(options), setAllowedOrigins: list => allowed.push([...list]),
+    });
+    let closing;
+    service.dependencies.startTunnel = async () => {
+      const url = service.options.origin ?? `https://attempt-${addresses.length}.invalid`;
+      addresses.push(url);
+      return { url, close: async () => {
+        closes.push(url);
+        if (scenario === 'cancel') closing = service.close();
+      } };
+    };
+    let checks = 0;
+    service.dependencies.checkHealth = async () => ({
+      ok: false, reason: ++checks === 1 && scenario === 'mixed' ? 'HTTP 502' : 'ENOTFOUND',
+    });
+    await service.start();
+    service.owner.setConnection = value => progress.push(value);
+    const failures = await Promise.allSettled([f.ownerOptions.ensureRelay(false), f.ownerOptions.ensureRelay(false)]);
+    assert.ok(failures.every(result => result.status === 'rejected'));
+    assert.equal(failures[0].reason, failures[1].reason);
+    assert.equal(addresses.length, scenario === 'dns' ? 2 : 1, scenario);
+    assert.deepEqual(closes, addresses);
+    assert.deepEqual(allowed, addresses.flatMap(url => [[url], []]));
+    assert.equal(progress.filter(v => v.stage === 'dns-retry').length, scenario === 'dns' ? 1 : 0);
+    assert.equal(f.calls.filter(call => call === 'relay').length, 1);
+    if (scenario === 'cancel') { await closing; return; }
+    assert.equal(failures[0].reason.code, 'PUBLIC_HEALTH_TIMEOUT');
+    assert.equal(service.connection.reason, 'dns');
+    assert.equal(service.connection.state, 'unavailable');
+    assert.ok(!service.tunnel && !service.monitor);
+    if (scenario === 'dns') {
+      const raw = await fs.readFile((await service.collectDiagnostics()).path, 'utf8');
+      assert.doesNotMatch(raw, /attempt-\d|\.invalid/);
+      const events = JSON.parse(raw).events.filter(v => v.event === 'public-tunnel' && v.phase === 'failed');
+      assert.deepEqual(events.map(v => v.code), ['PUBLIC_DNS_UNRESOLVED', 'PUBLIC_HEALTH_TIMEOUT']);
+      assert.equal(events[0].failures, 4);
+      service.dependencies.checkHealth = async () => ({ ok: true });
+      assert.equal(await f.ownerOptions.ensureRelay(false), 'https://attempt-2.invalid');
+    }
+  }));
 });
 
 test('public readiness timeout during retry reports the failed probe, releases the tunnel and permits a fresh check', { timeout: 6000 }, async t => {
@@ -305,16 +381,17 @@ test('deferred retry shares an in-flight first handshake without restarting its 
 test('passive bridge checks retain the attachment and an explicit startup retry reaches its interactive action', async t => {
   const f = await fixture(t); Object.assign(f.service.options, { attach: true, deferDesktop: true });
   let finish, attaches = 0, checks = 0, reconnects = 0, closes = 0;
+  const returnThreadId = randomUUID();
   const info = { transport: 'desktop-app-tools', state: 'connect-required', connected: false };
   f.service.dependencies.attachDesktop = async () => {
     attaches++;
     await new Promise(resolve => { finish = resolve; });
     return { desktopInfo: info, listThreads: async () => [], checkConnection: async () => { checks++; },
-      reconnect: async () => { reconnects++; info.connected = true; info.state = 'connected'; },
+      reconnect: async intent => { assert.deepEqual(intent, { openBridge: true, returnThreadId }); reconnects++; info.connected = true; info.state = 'connected'; },
       close: async () => { closes++; } };
   };
   await f.service.start();
-  const initial = f.ownerOptions.listThreads({}, true), click = f.ownerOptions.reconnectDesktop();
+  const initial = f.ownerOptions.listThreads({}, true), click = f.ownerOptions.reconnectDesktop({ openBridge: true, returnThreadId });
   finish(); await Promise.all([initial, click]);
   assert.deepEqual([attaches, reconnects, closes], [1, 1, 0]);
   info.connected = false; info.state = 'install-required';
@@ -483,7 +560,8 @@ test('Desktop lifecycle events notify every manager without resuming rooms or se
   for (const deferred of [true, false]) {
     const f = await fixture(t); Object.assign(f.service.options, { attach: true, deferDesktop: deferred });
     const attachment = new EventEmitter(), notifications = []; let connected = true, reads = 0;
-    Object.defineProperty(attachment, 'desktopInfo', { get: () => ({ transport: 'desktop-app-tools', connected }) });
+    let forkSupport = 'legacy';
+    Object.defineProperty(attachment, 'desktopInfo', { get: () => ({ transport: 'desktop-app-tools', connected, forkSupport }) });
     Object.assign(attachment, { listThreads: async () => { reads++; return []; }, close: async () => {},
       reconnect: async () => { connected = true; attachment.emit('connected'); } });
     f.service.dependencies.attachDesktop = async () => attachment;
@@ -499,7 +577,15 @@ test('Desktop lifecycle events notify every manager without resuming rooms or se
       await f.ownerOptions.listThreads();
       assert.equal(notifications.at(-1).connected, true, 'first lazy handshake notifies an already-open manager');
     }
+    assert.equal(f.service.status.desktopForkSupport, 'legacy');
+    forkSupport = 'native'; attachment.emit('state-changed');
+    assert.equal(f.service.status.desktopForkSupport, 'native');
+    assert.equal(notifications.at(-1).forkSupport, 'native');
+    forkSupport = 'NEVER_EXPORT'; attachment.emit('state-changed');
+    assert.equal(f.service.status.desktopForkSupport, null);
+    forkSupport = 'native'; attachment.emit('state-changed');
     connected = false; attachment.emit('disconnected');
+    assert.equal(f.service.status.desktopForkSupport, null);
     assert.equal(notifications.at(-1).connected, false);
     await f.service.reconnectDesktop();
     assert.equal(notifications.at(-1).connected, true, 'native reconnect uses the same manager notification');
@@ -524,6 +610,11 @@ test('named tunnel validates before starting resources and checks its configured
   let tunnelOptions;
   const startTunnel = g.service.dependencies.startTunnel;
   g.service.dependencies.startTunnel = async (url, options) => { tunnelOptions = options; return startTunnel(url, options); };
+  g.service.dependencies.checkHealth = async (_url, options) => {
+    assert.equal(options.quickTunnel, undefined);
+    assert.equal(options.onDnsFallback, undefined);
+    return { ok: true };
+  };
   await g.service.start(); await g.ownerOptions.ensureRelay();
   assert.equal(tunnelOptions.tokenFile, '/synthetic/token'); assert.equal(tunnelOptions.origin, 'https://synthetic.example');
   assert.equal(g.service.relayUrl, 'https://synthetic.example');

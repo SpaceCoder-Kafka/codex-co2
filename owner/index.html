@@ -72,7 +72,10 @@
       <div class="desktop-panel">
         <div id="desktop-connection" class="desktop-connection" hidden>
           <p id="desktop-status" role="status"></p>
-          <button id="reconnect-desktop" type="button" data-i18n="重试" hidden disabled>重试</button>
+          <div class="row">
+            <button id="reconnect-desktop" type="button" data-i18n="重试" hidden disabled>重试</button>
+            <button id="open-bridge" type="button" data-i18n="打开桥接页" hidden disabled>打开桥接页</button>
+          </div>
         </div>
         <section id="usage-tips" class="usage-tips" aria-labelledby="usage-tips-title" hidden>
           <span id="usage-tips-title" data-i18n="小技巧">小技巧</span>
@@ -112,9 +115,24 @@
               <div class="share-stat"><strong id="guest-count">0</strong><span data-i18n="已加入的同伴">已加入的同伴</span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 18 18 6M9 6h9v9"/></svg></div>
             </div>
             <section class="selection-card">
-              <span class="eyebrow"><span data-i18n="开始协作">开始协作</span></span><div class="selection-icon"><svg><use href="#icon-sessions"/></svg></div>
-              <h2 id="selected-title"><span data-i18n="选择一条会话">选择一条会话</span></h2><p id="selected-project" class="selected-project"><span data-i18n="从左侧选择你想一起推进的工作。">从左侧选择你想一起推进的工作。</span></p>
-              <div class="selection-meta"><span><span data-i18n="分享者">分享者</span></span><button id="edit-profile" class="text-button"><span id="profile-name"><span data-i18n="前往设置填写名称">前往设置填写名称</span></span><span aria-hidden="true">↗</span></button></div>
+              <div class="share-details">
+                <span class="eyebrow"><span data-i18n="开始协作">开始协作</span></span><div class="selection-icon"><svg><use href="#icon-sessions"/></svg></div>
+                <h2 id="selected-title"><span data-i18n="选择一条会话">选择一条会话</span></h2><p id="selected-project" class="selected-project"><span data-i18n="从左侧选择你想一起推进的工作。">从左侧选择你想一起推进的工作。</span></p>
+                <div class="selection-meta"><span><span data-i18n="分享者">分享者</span></span><button id="edit-profile" class="text-button"><span id="profile-name"><span data-i18n="前往设置填写名称">前往设置填写名称</span></span><span aria-hidden="true">↗</span></button></div>
+                <fieldset id="share-mode" class="share-scope" aria-describedby="mode-note" hidden>
+                  <legend data-i18n="分享方式">分享方式</legend>
+                  <div class="scope-options">
+                    <label><input type="radio" id="mode-direct" name="share-mode" value="direct"><span data-i18n="正常分享">正常分享</span></label>
+                    <label><input type="radio" id="mode-fork" name="share-mode" value="fork"><span data-i18n="Fork 分享">Fork 分享</span></label>
+                  </div>
+                  <p id="mode-note" role="status" aria-live="polite"></p>
+                  <p id="fork-warning" hidden></p>
+                  <button type="button" class="text-button" id="fork-retry" hidden>重新检测</button>
+                  <button type="button" class="text-button" id="fork-rebuild" hidden>重建分支</button>
+                  <button type="button" class="text-button" id="fork-resume" hidden data-i18n="核对新分支并分享">核对新分支并分享</button>
+                  <button type="button" class="text-button" id="fork-discard" hidden data-i18n="处理待核对记录">处理待核对记录</button>
+                </fieldset>
+              </div>
               <fieldset id="share-scope" class="share-scope" hidden>
                 <legend data-i18n="访问范围">访问范围</legend>
                 <div class="scope-options">
@@ -122,8 +140,10 @@
                   <label><input type="radio" id="scope-lan" name="share-scope" value="lan"><svg aria-hidden="true"><use href="#icon-lan"/></svg><span data-i18n="仅限内网">仅限内网</span></label>
                 </div>
               </fieldset>
-              <button id="share" class="primary share-button" disabled>生成邀请 ↗</button>
-              <button id="export-thread" aria-haspopup="menu" aria-controls="export-menu" disabled data-i18n="导出">导出</button>
+              <div class="share-actions">
+                <button id="share" class="primary share-button" disabled>生成邀请 ↗</button>
+                <button id="export-thread" aria-haspopup="menu" aria-controls="export-menu" disabled data-i18n="导出">导出</button>
+              </div>
               <p class="scope-note"><svg><use href="#icon-lock"/></svg><span id="scope-note"></span></p>
             </section>
           </aside>
@@ -160,6 +180,85 @@
             <div id="lan-address-row" class="settings-row network-address" hidden><div><label for="lan-address" data-i18n="内网地址">内网地址</label><p id="lan-address-hint" class="muted" data-i18n="同事通过 Wi-Fi 或有线网络访问时，选择电脑在该网络上的地址。只有共享地址发生变化时才需要换址。使用 VPN 或虚拟网卡时，访客也须能访问该网络。">同事通过 Wi-Fi 或有线网络访问时，选择电脑在该网络上的地址。只有共享地址发生变化时才需要换址。使用 VPN 或虚拟网卡时，访客也须能访问该网络。</p></div><select id="lan-address" aria-label="内网地址" data-i18n-aria-label="内网地址" aria-describedby="lan-address-hint" disabled></select></div>
             <p id="network-note" class="settings-note"></p>
             <div id="network-actions" class="network-actions"><button id="save-network" disabled>保存内网地址</button><p id="network-status" class="muted" role="status" aria-live="polite"></p></div>
+          </section>
+          <section id="fork-setting" class="settings-card" hidden>
+            <div class="settings-row">
+              <div>
+                <label for="fork-default" data-i18n="默认以 Fork 方式分享会话">默认以 Fork 方式分享会话</label>
+                <p id="fork-default-hint" class="muted" data-i18n="仅影响之后从列表发起的分享。每次可单独选择，已有邀请保持不变。">仅影响之后从列表发起的分享。每次可单独选择，已有邀请保持不变。</p>
+              </div>
+              <input id="fork-default" class="switch" type="checkbox" role="switch" aria-describedby="fork-default-hint" disabled>
+            </div>
+          </section>
+          <section id="api-setting" class="settings-card" hidden>
+            <div class="settings-row">
+              <div>
+                <label for="api-enabled" data-i18n="开放 API">开放 API</label>
+                <p id="api-hint" class="muted" data-i18n="允许内网工具按会话 ID 申请 Fork 邀请。仅限授权目录，访客凭一次性链接直接加入。">允许内网工具按会话 ID 申请 Fork 邀请。仅限授权目录，访客凭一次性链接直接加入。</p>
+              </div>
+              <input id="api-enabled" class="switch" type="checkbox" role="switch" aria-describedby="api-hint" disabled>
+            </div>
+            <div id="api-checks" hidden></div>
+            <div id="api-content" hidden>
+              <p class="muted" data-i18n="持有 Key 的人可以分享目录及子目录中的会话，无需逐条确认。不同工具会看到同一分支中的追问。">持有 Key 的人可以分享目录及子目录中的会话，无需逐条确认。不同工具会看到同一分支中的追问。</p>
+              <div id="api-url-row" class="api-field" hidden>
+                <label for="api-url" data-i18n="内网接口地址">内网接口地址</label>
+                <div class="api-line"><input id="api-url" readonly aria-describedby="api-request-hint"><button id="api-copy-url" data-i18n="复制地址">复制地址</button></div>
+                <dl id="api-request-hint" class="muted">
+                  <dt data-i18n="POST 请求头">POST 请求头</dt>
+                  <dd><code>Authorization: Bearer &lt;API_KEY&gt;</code> <code>Content-Type: application/json</code></dd>
+                  <dt data-i18n="JSON 请求体">JSON 请求体</dt>
+                  <dd><code>{"sessionId":"&lt;SESSION_ID&gt;"}</code> <span data-i18n="使用原会话 ID">使用原会话 ID</span></dd>
+                </dl>
+              </div>
+              <div id="api-created" class="api-field" hidden>
+                <label for="api-key" data-i18n="新 Key 只显示一次，请立即保存">新 Key 只显示一次，请立即保存</label>
+                <div class="api-line"><input id="api-key" readonly autocomplete="off" aria-describedby="api-request-hint"><button id="api-copy-key" class="primary" data-i18n="复制 Key">复制 Key</button><button id="api-hide-key" data-i18n="已保存">已保存</button></div>
+              </div>
+              <div id="api-keys"></div>
+              <button id="api-add" class="text-button" data-i18n="添加 API Key">添加 API Key</button>
+              <div id="api-editor" class="api-field" hidden>
+                <div class="api-line"><label for="api-roots" data-i18n="授权项目目录">授权项目目录</label><button id="api-choose" aria-describedby="api-roots-hint" data-i18n="选择目录">选择目录</button></div>
+                <p id="api-roots-hint" class="muted" data-i18n="请选择 Agent 执行任务时的工作目录（cwd），授权范围包含所有子目录。请勿选择存放会话记录（JSONL）的目录。">请选择 Agent 执行任务时的工作目录（cwd），授权范围包含所有子目录。请勿选择存放会话记录（JSONL）的目录。</p>
+                <textarea id="api-roots" rows="2" spellcheck="false" aria-describedby="api-roots-hint" data-i18n-placeholder="填写项目绝对路径，每行一个" placeholder="填写项目绝对路径，每行一个"></textarea>
+                <details id="api-options">
+                  <summary data-i18n="名称和自定义 Key">名称和自定义 Key</summary>
+                  <label for="api-name" data-i18n="工具名称（可选）">工具名称（可选）</label>
+                  <input id="api-name" maxlength="60" autocomplete="off">
+                  <div id="api-secret-row">
+                    <label for="api-secret" data-i18n="自定义 Key（留空自动生成）">自定义 Key（留空自动生成）</label>
+                    <input id="api-secret" type="password" autocomplete="new-password" spellcheck="false" maxlength="256" data-i18n-placeholder="建议使用至少 32 位随机字符" placeholder="建议使用至少 32 位随机字符">
+                  </div>
+                </details>
+                <div class="api-line"><button class="primary" id="api-save-key"></button><button id="api-cancel" data-i18n="取消">取消</button></div>
+              </div>
+              <div id="api-address-row" class="api-field"><label for="api-address" data-i18n="内网地址">内网地址</label><select id="api-address"></select></div>
+              <p id="api-trust" class="muted" data-i18n="接口使用 HTTPS。后端可单独信任此证书，浏览器直调需可信证书和允许的网页来源。">接口使用 HTTPS。后端可单独信任此证书，浏览器直调需可信证书和允许的网页来源。</p>
+              <button class="text-button" id="api-show-cert" data-i18n="查看公开证书">查看公开证书</button>
+              <div id="api-public-row" class="api-field" hidden>
+                <textarea id="api-public" rows="4" readonly aria-label="公开证书" data-i18n-aria-label="公开证书"></textarea>
+                <button id="api-copy-cert" data-i18n="复制证书">复制证书</button>
+              </div>
+              <details id="api-network">
+                <summary data-i18n="浏览器直调、证书和端口">浏览器直调、证书和端口</summary>
+                <label for="api-origins" data-i18n="允许的网页来源（每行一个，留空仅供后端调用）">允许的网页来源（每行一个，留空仅供后端调用）</label>
+                <textarea id="api-origins" rows="2" placeholder="https://tools.example.com" spellcheck="false"></textarea>
+                <p class="muted" data-i18n="浏览器用户能看到 Key。按执行记录限制权限时，请将 Key 放在工具后端。">浏览器用户能看到 Key。按执行记录限制权限时，请将 Key 放在工具后端。</p>
+                <label for="api-port" data-i18n="HTTPS 端口">HTTPS 端口</label><input id="api-port" type="number" min="1024" max="65535" step="1">
+                <details>
+                  <summary data-i18n="更换 HTTPS 证书">更换 HTTPS 证书</summary>
+                  <p class="muted" data-i18n="证书需包含所选 IP。留空保留当前证书，首次启用时自动生成。">证书需包含所选 IP。留空保留当前证书，首次启用时自动生成。</p>
+                  <label id="api-regenerate-row" hidden><input type="checkbox" id="api-regenerate"> <span data-i18n="重新生成本机证书，调用方需重新信任">重新生成本机证书，调用方需重新信任</span></label>
+                  <label for="api-cert" data-i18n="证书链（PEM）">证书链（PEM）</label>
+                  <textarea id="api-cert" autocomplete="off" spellcheck="false" maxlength="32768" rows="3"></textarea>
+                  <label for="api-private" data-i18n="配套私钥（PEM）">配套私钥（PEM）</label>
+                  <textarea id="api-private" autocomplete="off" spellcheck="false" maxlength="16384" rows="3"></textarea>
+                </details>
+                <button id="api-save-network" data-i18n="保存接口设置">保存接口设置</button>
+              </details>
+              <p class="muted" data-i18n="关闭接口会停止所有 API 共享。停用 Key 会结束对应访问，手动分享照常运行。">关闭接口会停止所有 API 共享。停用 Key 会结束对应访问，手动分享照常运行。</p>
+            </div>
+            <p id="api-status" class="muted" role="status" aria-live="polite"></p>
           </section>
           <section id="share-limit-setting" class="settings-card"><div class="settings-heading"><h2 data-i18n="共享数量">共享数量</h2><p data-i18n="默认最多同时共享 10 条会话，可自定义或选择无限制。">默认最多同时共享 10 条会话，可自定义或选择无限制。</p></div><div class="settings-row"><div><label for="share-limit-mode" data-i18n="同时共享上限">同时共享上限</label><p id="share-limit-hint" class="muted" data-i18n="保存后立即生效并保留；调低上限不会停止已有共享。">保存后立即生效并保留；调低上限不会停止已有共享。</p></div><div class="share-limit-controls"><select id="share-limit-mode" aria-label="共享上限模式" data-i18n-aria-label="共享上限模式" aria-describedby="share-limit-hint"><option value="limited" data-i18n="自定义数量">自定义数量</option><option value="unlimited" data-i18n="无限制">无限制</option></select><input id="share-limit" type="number" min="1" step="1" value="10" required aria-label="共享会话数量" data-i18n-aria-label="共享会话数量" aria-describedby="share-limit-hint"><button id="save-share-limit" data-i18n="保存">保存</button></div></div><p id="share-limit-status" class="muted" role="status" aria-live="polite"></p></section>
           <section id="export-setting" class="settings-card">
@@ -248,9 +347,17 @@
     </main>
   </div>
   <div id="thread-menu" class="thread-menu" role="menu" aria-label="会话操作" data-i18n-aria-label="会话操作" hidden>
+    <button id="menu-direct" role="menuitemradio" aria-checked="true" hidden data-i18n="正常分享">正常分享</button>
+    <button id="menu-mode" role="menuitemradio" aria-checked="false" hidden data-i18n="Fork 分享">Fork 分享</button>
     <button id="menu-share" role="menuitem"><svg aria-hidden="true"><use href="#icon-public"/></svg><span id="menu-share-label"></span></button>
     <button id="menu-share-lan" role="menuitem" hidden><svg aria-hidden="true"><use href="#icon-lan"/></svg><span id="menu-share-lan-label"></span></button>
   </div>
+  <dialog id="fork-dialog" class="invite-lifetime-dialog" aria-labelledby="fork-title" aria-describedby="fork-description">
+    <h2 id="fork-title"></h2>
+    <p id="fork-source"></p>
+    <p id="fork-description" class="muted"></p>
+    <div class="invite-lifetime-actions"><button id="fork-cancel" data-i18n="取消">取消</button><button id="fork-confirm" class="primary"></button></div>
+  </dialog>
   <dialog id="diagnostics-dialog" class="diagnostics-dialog" aria-labelledby="diagnostics-title" aria-describedby="diagnostics-description">
     <h2 id="diagnostics-title" data-i18n="诊断日志">诊断日志</h2>
     <p id="diagnostics-description" class="muted" data-i18n="收集版本、连接状态和错误记录，不包含会话正文、凭据或邀请链接。">收集版本、连接状态和错误记录，不包含会话正文、凭据或邀请链接。</p>

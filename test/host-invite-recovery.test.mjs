@@ -107,6 +107,54 @@ test('expired invitation remains recoverable after card dismissal and approval a
   assert.equal(first.watch().inviteUrl, approved.inviteUrl);
 });
 
+test('an in-flight recovery holds the old branch through open, and an old invitation never recovers into its replacement', async t => {
+  const [a, b, c] = [randomUUID(), randomUUID(), randomUUID()];
+  const release = Promise.withResolvers(), turnId = randomUUID();
+  let block = false, entered = false, created = 0;
+  class BranchRpc extends Rpc {
+    async request(method, params) {
+      if (params.threadId === b && block) { entered = true; await release.promise; }
+      const { thread } = await super.request(method, params);
+      thread.turns = [{ id: turnId, status: 'completed', items: [{ id: 'reply', type: 'agentMessage', text: 'Synthetic answer' }] }];
+      return { thread };
+    }
+  }
+  const f = await fixture(t, {
+    forkSource: () => ({ status: () => ({ status: 'native' }), create: () => ++created === 1 ? b : c }),
+    rpcFactory: async () => new BranchRpc(),
+  });
+  const fork = async (rebuild = false) => {
+    const offset = f.local.messages.length;
+    f.local.send({ type: 'share-fork', threadId: a, ...(rebuild && { expectedBranch: b, rebuildFrom: b }) });
+    return until(() => f.local.messages.slice(offset).find(m => m.type === 'share-result' || m.type === 'error' && m.operation === 'share-fork'));
+  };
+  const link = await fork();
+  assert.equal(link.threadId, b, link.message);
+  const original = f.owner.rooms.get(link.roomId);
+  original.close({ reason: 'expired' });
+  const request = await f.request(original);
+  block = true;
+  const restoring = f.approve(request);
+  try {
+    await until(() => entered);
+    assert.match((await fork(true)).message, /全部共享/);
+    assert.equal(created, 1);
+  } finally { block = false; release.resolve(); }
+  const recovered = await restoring;
+  const restored = f.owner.rooms.get(new URLSearchParams(new URL(recovered.inviteUrl).hash.slice(1)).get('room'));
+  assert.equal(restored.threadId, b);
+  restored.close({ reason: 'expired' });
+  const pending = await f.request(restored);
+  const next = await fork(true);
+  assert.equal(next.threadId, c, next.message);
+  const approved = await f.approve(pending);
+  const guest = await f.join(approved.inviteUrl, pending.input.visitorToken);
+  await until(() => guest.room.guests.get(guest.id)?.status === 'admitted');
+  assert.equal(guest.room.threadId, b);
+  assert.equal(f.owner.rooms.get(next.roomId).guests.size, 0);
+  assert.equal(created, 2);
+});
+
 test('two explicit approvals reuse an already active invitation without changing its policy or connections', async t => {
   const f = await fixture(t), original = await f.share('one');
   original.close({ reason: 'interrupted' });

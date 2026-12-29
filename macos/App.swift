@@ -580,6 +580,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         statusLabel.lineBreakMode = .byTruncatingTail
         let config = WKWebViewConfiguration(); config.websiteDataStore = .nonPersistent()
         config.userContentController.add(self, name: "copyInvite")
+        config.userContentController.add(self, name: "apiProject")
         config.userContentController.add(self, name: "languagePreference")
         config.userContentController.add(self, name: "notificationSettings")
         config.userContentController.add(self, name: "appUpdates")
@@ -1223,6 +1224,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
               message.frameInfo.securityOrigin.protocol == owner.scheme,
               message.frameInfo.securityOrigin.host == owner.host,
               message.frameInfo.securityOrigin.port == owner.port else { return }
+        if message.name == "apiProject", message.body as? String == "choose" {
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.allowsMultipleSelection = true
+            panel.message = localized("选择允许 API 分享的项目目录")
+            guard panel.runModal() == .OK, owner == ownerURL,
+                  let bytes = try? JSONSerialization.data(withJSONObject: panel.urls.map { $0.path }),
+                  let json = String(data: bytes, encoding: .utf8) else { return }
+            webView.evaluateJavaScript("window.co2ApiProjects?.(\(json))", completionHandler: nil)
+            return
+        }
         if message.name == "appUpdates" {
             guard let object = message.body as? [String: Any] else { return }
             updates.handle(object); return

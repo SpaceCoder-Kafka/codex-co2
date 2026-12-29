@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.7.5"><img src="https://img.shields.io/badge/release-v0.7.5-2563eb" alt="Release v0.7.5"></a>
+  <a href="https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.8.0"><img src="https://img.shields.io/badge/release-v0.8.0-2563eb" alt="Release v0.8.0"></a>
   <img src="https://img.shields.io/badge/host-macOS%20%7C%20Windows-555555" alt="Host: macOS or Windows">
   <img src="https://img.shields.io/badge/guest-any%20browser-2563eb" alt="Guest: any browser">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e" alt="License: MIT"></a>
@@ -32,7 +32,7 @@ brew tap SpaceCoder-Kafka/tap && brew install --cask SpaceCoder-Kafka/tap/codex-
 2. Choose **Public** or **LAN only** and send the invitation privately. Both links can be active for the same conversation.
 3. By default, you approve your teammate’s request to join. They use a browser with no install and no Codex login.
 
-Prefer a DMG or Windows build? Download from [Releases](https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.7.5) (macOS packages are unnotarized and Windows builds unsigned, so confirm on first launch). See the [guide](docs/guide.en.md) for connection, attachment and other details.
+Prefer a DMG or Windows build? Download from [Releases](https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.8.0) (macOS packages are unnotarized and Windows builds unsigned, so confirm on first launch). See the [guide](docs/guide.en.md) for connection, attachment and other details.
 
 **If Co² helps your team, give it a ⭐ so other Codex users can find it.**
 
@@ -82,7 +82,9 @@ flowchart LR
   H -. "or intranet only (HTTP)" .-> G
 ```
 
-Co² attaches to the Codex Desktop you already have open. It doesn't restart, patch or replace it, and it stops if the interface is incompatible. Only the conversation you pick is shared, guest messages land in that conversation, and the Agent keeps running on your machine.
+Co² attaches to the Codex Desktop you already have open. It doesn't restart, patch or replace it, and it stops if the interface is incompatible. Direct invitations send replies to the original conversation, while [Share a fork](docs/guide.en.md#share-a-fork) keeps replies in a shared branch with the Agent still running on your machine.
+
+LAN tools can use the [LAN share API](docs/guide.en.md#lan-share-api) to open a dedicated fork from a run record and ask follow-up questions with a one-time invitation.
 
 ## Security at a glance
 

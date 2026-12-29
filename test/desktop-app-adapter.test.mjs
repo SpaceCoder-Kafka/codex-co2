@@ -390,12 +390,38 @@ test('a share opened while the Desktop app is waiting starts with approval pendi
 
   await scoped.start();
   assert.deepEqual(approvals, [true]);
+  assert.equal(scoped.rawView().notice, undefined);
   await scoped.refresh();
   assert.deepEqual(approvals, [true]);
 
   status = { type: 'active', activeFlags: ['waitingOnUserInput'] };
   await scoped.refresh();
   assert.deepEqual(approvals, [true, false]);
+  assert.deepEqual(scoped.rawView().notice, { kind: 'waitingForInput' });
+});
+
+test('Desktop app tools project selected terminal and tool errors without turning filtered history into empty failures', async t => {
+  const { bridge, attachment } = await fixture(t);
+  const error = { message: '额度已用完，请在 18:30 重试。', additionalDetails: 'private-details', headers: { token: 'private-token' } };
+  const tool = { id: 'tool', type: 'mcpToolCall', tool: 'example', status: 'failed',
+    argumentsPreview: { text: 'private-arguments' }, error: { message: '没有权限', stack: 'private-stack' } };
+  bridge.handler = async id => page(id, [
+    { ...turn('failure', [user('prompt', '测试'), tool]), status: 'failed', error },
+    { ...turn('empty'), status: 'failed', error },
+    { ...turn('filtered', [{ type: 'reasoning', id: 'hidden', text: 'private-reasoning' }]), status: 'failed', error },
+  ]);
+  const selection = await attachment.selectThread(THREAD);
+  const rpc = selection.openScopedRpc(), scoped = new ScopedThread({ rpc, threadId: THREAD });
+  t.after(() => { scoped.close(); rpc.close(); });
+  const { thread } = await rpc.request('thread/read', { threadId: THREAD });
+  assert.deepEqual(thread.turns.at(-1).items.at(-1).error, { message: '没有权限' });
+  assert.doesNotMatch(JSON.stringify(thread), /private-/);
+  await scoped.start();
+  const { turnPresentation } = scoped.rawView();
+  assert.deepEqual(turnPresentation.get('failure').notice, { kind: 'failed', text: error.message });
+  assert.equal(turnPresentation.get('empty').empty, true);
+  assert.equal(turnPresentation.get('filtered').empty, undefined);
+  assert.doesNotMatch(JSON.stringify(scoped.snapshot), /额度已用完|没有权限|private-/);
 });
 
 test('native queued acknowledgement is immediate and never fabricates a turn or input readback', async t => {
@@ -952,4 +978,34 @@ test('omitted execution output alone does not mark an otherwise complete export 
   assert.equal(scoped.rawView().historyTruncated, false);
   assert.equal(scoped.rawView().historyDetailsOmitted, true);
   assert.deepEqual(scoped.rawView().items.map(item => item.text), ['question', 'reply']);
+});
+
+test('fork status uses only the live capability and catalog, then creation rechecks an idle local source without prompting', async t => {
+  const { bridge, attachment, indexed, calls } = await fixture(t);
+  const invoked = [], options = { canContinue: () => true };
+  assert.deepEqual(await attachment.forkStatus(THREAD), { status: 'unavailable', reason: 'bridge' });
+  bridge.supportsFork = true;
+  bridge.forkThread = async id => { invoked.push(id); return OTHER; };
+  assert.deepEqual(await attachment.forkStatus(CLIENT), { status: 'unavailable', reason: 'closed' });
+  assert.deepEqual(await attachment.forkStatus(THREAD), { status: 'native' });
+  assert.deepEqual(bridge.reads, []);
+  const source = page(THREAD, [turn('previous', [user('u', 'original')])]);
+  source.thread.kind = 'codex';
+  for (const override of [{ kind: 'other' }, { mode: 'remote' }, { status: { type: 'active', activeFlags: [] } }, { status: { type: 'systemError' } }]) {
+    bridge.handler = async () => ({ ...source, thread: { ...source.thread, ...override } });
+    await assert.rejects(attachment.forkThread(THREAD, options), { outcome: 'notSubmitted' });
+  }
+  bridge.handler = async () => ({ ...source, turns: [] });
+  await assert.rejects(attachment.forkThread(THREAD, options), { code: 'fork_empty', outcome: 'notSubmitted' });
+  bridge.handler = async () => { indexed.delete(THREAD); return source; };
+  await assert.rejects(attachment.forkThread(THREAD, options), { outcome: 'notSubmitted' });
+  indexed.add(THREAD);
+  bridge.handler = async () => source;
+  await assert.rejects(attachment.forkThread(THREAD, { canContinue: () => false }), { outcome: 'notSubmitted' });
+  assert.deepEqual(invoked, []);
+  assert.equal(await attachment.forkThread(THREAD, options), OTHER);
+  assert.deepEqual(invoked, [THREAD]); assert.deepEqual(calls, []);
+  assert.ok(bridge.reads.every(call => call.id === THREAD && call.includeOutputs === false && call.turnLimit === 1));
+  bridge.forkThread = async () => THREAD;
+  await assert.rejects(attachment.forkThread(THREAD, options), { code: 'fork_unconfirmed' });
 });

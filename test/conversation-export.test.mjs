@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import { strFromU8, unzipSync } from 'fflate';
 import { choose, markdownFile, fileStem } from '../public/export.mjs';
@@ -247,7 +247,16 @@ test('new replies and completed prefixes stay in order across the shared history
 test('admitted browser loads older dialogue through sealed, paced chunks and imports only a selected early item', async t => {
   const registrationSecret = secret();
   const relay = await startRelay({ registrationSecret });
-  const room = new SharedRoom({ registrationSecret, relayUrl: relay.url, threadId: 'test', rpcFactory: async () => new Rpc(true) });
+  const reason = '合成历史提示🙂'.repeat(3000);
+  class HistoricalFailure extends Rpc {
+    async request(...args) {
+      const response = await super.request(...args);
+      const { turns } = response.thread;
+      turns.unshift({ id: 'failure', status: 'failed', items: [turns[0].items.shift()], error: { message: reason } });
+      return response;
+    }
+  }
+  const room = new SharedRoom({ registrationSecret, relayUrl: relay.url, threadId: 'test', rpcFactory: async () => new HistoricalFailure(true) });
   t.after(async () => { room.close(); await relay.close(); });
   await room.start();
   const ws = new WebSocket(relay.url.replace('http:', 'ws:') + '/guest', { origin: relay.url });
@@ -281,6 +290,27 @@ test('admitted browser loads older dialogue through sealed, paced chunks and imp
   assert.equal(expanded.items[0].text, question.text);
   assert.equal(expanded.items.at(-1).text.length, 100000);
   assert.equal(expanded.items.length, 15);
+  const [notice] = expanded.notices;
+  assert.equal(notice.turnId, expanded.items[0].turnId);
+  assert.equal(recent.notices?.length ?? 0, 0);
+  assert.ok(recent.capabilities.includes('notice-pages'));
+  const page = async (overrides = {}) => {
+    const requestId = randomUUID();
+    ws.send({ type: 'notice-request', requestId, offset: notice.text.length, limit: 20000,
+      ref: notice.ref, version: notice.version, ...overrides });
+    return until(() => events.find(e => e.requestId === requestId));
+  };
+  assert.equal((await page({ version: 'f'.repeat(64) })).type, 'notice-unavailable');
+  let reconstructed = notice.text;
+  while (reconstructed.length < notice.totalChars) {
+    const next = await page({ offset: reconstructed.length });
+    assert.equal(next.type, 'notice-page');
+    assert.equal(next.offset, reconstructed.length);
+    assert.ok(next.text.length && next.text.isWellFormed());
+    reconstructed += next.text;
+  }
+  assert.equal(reconstructed, reason);
+  assert.doesNotMatch(JSON.stringify(peer.raw), /合成历史提示|notice-request|notice-page/);
   assert.equal(room.thread.snapshot.items.some(m => m.id === 'q'), false);
   assert.equal(JSON.stringify(peer.raw).includes(question.text), false);
   const key = e2ee.newKey();
@@ -292,4 +322,21 @@ test('admitted browser loads older dialogue through sealed, paced chunks and imp
   assert.equal((await until(() => events.find(m => m.type === 'export-ready' && m.request === 2))).error, undefined);
   assert.deepEqual(guest.selectedImport.messages.map(m => m.text), [question.text]);
   assert.equal(guest.selectedImport.messages[0].attachments.length, 1);
+  assert.doesNotMatch(JSON.stringify(guest.selectedImport), /合成历史提示|notices/);
+  guest.history = null;
+  assert.equal((await page()).type, 'notice-unavailable');
+});
+
+test('a cleared or replaced notice cannot return when the live window advances', () => {
+  const a = { ...question, turnId: 'a' }, b = { ...reply, turnId: 'b' };
+  const old = { kind: 'paused', turnId: 'a', text: 'stale', ref: 'r', version: 'a'.repeat(64) };
+  const recent = { items: [a, b], historyTruncated: true };
+  for (const notices of [[], [{ ...old, version: 'b'.repeat(64) }]]) {
+    const history = { items: [a, b], notices: [old] };
+    assert.deepEqual(historyView({ ...recent, notices }, history, { live: true }).notices, notices);
+    assert.deepEqual(historyView({ ...recent, items: [b], notices: [] }, history, { live: true }).notices, []);
+  }
+  const history = { items: [a, b], notices: [old] };
+  const partial = { ...recent, notices: [], omittedNotices: [old.version.slice(0, 32)] };
+  assert.deepEqual(historyView(partial, history, { live: true }).notices, [old]);
 });

@@ -43,6 +43,60 @@ async function fixture(t) {
   return { rpc, bridge };
 }
 
+test('native terminal failure and interruption reasons preserve the public message and follow history on refresh', async t => {
+  const { rpc, bridge } = await fixture(t);
+  const retryAt = '2026-12-25T18:30:00+08:00';
+  const message = 'You’ve hit your usage limit.\nTry again at 6:30 PM.';
+  const error = { message, codexErrorInfo: 'usageLimitExceeded', retryAt,
+    additionalDetails: 'private-additional-details', stack: 'private-stack', request: { text: 'private-request' } };
+  const fail = (id, error, extra = {}) => ({ id, items: [], status: 'failed', error, ...extra });
+  Object.assign(rpc.thread.turns[0], { status: 'failed', error });
+  rpc.thread.turns.push(fail('type-only', { codexErrorInfo: 'usageLimitExceeded' }),
+    fail('network', { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429, raw: 'private' } } }),
+    fail('unknown', { code: 429, codexErrorInfo: 'private-future-code', retryAt: 'private-token' }),
+    fail('partial', null, { itemsView: 'notLoaded' }),
+    fail('paused', { codexErrorInfo: 'misalignmentPolicyViolation', misalignment: { reviewTarget: 'private-target' } }),
+    fail('cancel', { message: '已由用户中断' }, { status: 'interrupted' }),
+    fail('success', error, { status: 'completed' }));
+  await bridge.refresh();
+  const presentations = bridge.rawView().turnPresentation;
+  assert.deepEqual(presentations.get('seed'), { turnStatus: 'failed', notice: { kind: 'failed', text: message, retryAt } });
+  assert.deepEqual(presentations.get('type-only'), { turnStatus: 'failed', empty: true,
+    notice: { kind: 'failed', text: '已达到使用额度' } });
+  assert.deepEqual(presentations.get('network').notice, { kind: 'failed', text: '连接失败' });
+  assert.deepEqual(presentations.get('unknown').notice, { kind: 'failed' });
+  assert.equal(presentations.get('partial').empty, undefined);
+  assert.equal(presentations.get('paused').notice.kind, 'paused');
+  assert.deepEqual(presentations.get('cancel').notice, { kind: 'interrupted', text: '已由用户中断' });
+  assert.deepEqual(presentations.get('success'), { turnStatus: 'completed' });
+  assert.doesNotMatch(JSON.stringify([...presentations]), /private/);
+  assert.doesNotMatch(JSON.stringify(bridge.snapshot), /usage limit|notice|retryAt|private/);
+  rpc.thread.turns = [rpc.thread.turns[0]];
+  rpc.thread.turns[0].error = null;
+  await bridge.refresh();
+  assert.equal(bridge.rawView().turnPresentation.size, 1);
+  assert.deepEqual(bridge.rawView().turnPresentation.get('seed').notice, { kind: 'failed' });
+});
+
+test('the public error field is bounded and excludes diagnostic dumps and embedded credentials', async t => {
+  const { rpc, bridge } = await fixture(t);
+  const link = new URL('https://example.invalid/help?token=private-token');
+  link.username = 'private-user';
+  link.password = 'private-password';
+  const message = ['请稍后再试。', 'Authorization: Bearer private-token', 'Cookie: private-session', 'api_key=private-key',
+    link.href, 'sk-private-api-key',
+    '    at example (/private-path/index.js:44:21)', 'private-stack'].join('\n');
+  rpc.thread.turns = [message, '异常 {"details":"private-json"}', '异常\nResponse headers: private-meta',
+    '异常\n-----BEGIN SYNTHETIC PRIVATE KEY-----\nprivate-key', '甲'.repeat(65535) + '🙂'.repeat(2048)]
+    .map((text, i) => ({ id: String(i), status: 'failed', items: [], error: { message: text } }));
+  await bridge.refresh();
+  const notices = [...bridge.rawView().turnPresentation.values()].map(p => p.notice);
+  assert.ok(notices[0].text.startsWith('请稍后再试。'));
+  assert.doesNotMatch(JSON.stringify(notices), /private-/i);
+  assert.equal(notices.at(-1).text, '甲'.repeat(65535));
+  assert.equal(notices.at(-1).truncated, true);
+});
+
 test('omitted native execution details remain explicit without forwarding arbitrary diagnostic data', async t => {
   const { rpc, bridge } = await fixture(t);
   rpc.thread.historyDetailsOmitted = true;
@@ -397,6 +451,92 @@ async function approvalFixture(t, status = nativeActive(), localAppServer = true
   };
   return { rpc, bridge, approvals, changeStatus, requestApproval, holdRead };
 }
+
+test('only explicit selected-turn retries appear live and progress, resolution or completion clears them', async t => {
+  const { rpc, bridge, changeStatus } = await approvalFixture(t);
+  const retry = { threadId: THREAD, turnId: 'seed', willRetry: true, error: { message: '重新连接 1/3', additionalDetails: 'private' } };
+  const current = () => bridge.rawView().notice;
+  for (const invalid of [{ threadId: 'other' }, { turnId: 'unknown' }, { willRetry: 'true' }, { error: null }]) {
+    rpc.notification('error', { ...retry, ...invalid });
+    assert.equal(current(), undefined);
+  }
+  rpc.notification('error', retry);
+  assert.deepEqual(current(), { kind: 'retrying', text: '重新连接 1/3' });
+  rpc.notification('item/agentMessage/delta', { threadId: THREAD, turnId: 'seed', itemId: 'assistant', delta: '…' });
+  assert.equal(current(), undefined);
+  rpc.notification('error', retry);
+  rpc.notification('item/started', { threadId: THREAD, turnId: 'seed', item: { id: 'message-2', type: 'agentMessage', text: '继续' } });
+  assert.equal(current(), undefined);
+  rpc.notification('error', retry);
+  changeStatus(nativeActive('waitingOnUserInput'));
+  assert.deepEqual(current(), { kind: 'waitingForInput' });
+  changeStatus(nativeActive('waitingOnApproval'));
+  assert.equal(current(), undefined);
+  rpc.notification('error', retry);
+  changeStatus(nativeActive('waitingOnApproval'));
+  assert.equal(current(), undefined, 'approval supersedes the transient retry even when approval was already pending');
+  changeStatus(nativeActive());
+  rpc.notification('error', retry);
+  rpc.notification('thread/approval/changed', { threadId: THREAD, pending: true });
+  assert.equal(current(), undefined);
+  rpc.notification('error', retry);
+  rpc.notification('turn/completed', { threadId: THREAD, turn: { id: 'seed', status: 'completed' } });
+  assert.equal(current(), undefined);
+  rpc.notification('error', retry);
+  assert.equal(current(), undefined);
+  assert.deepEqual(bridge.rawView().turnPresentation.get('seed'), { turnStatus: 'completed' });
+});
+
+test('a non-retry error supplements only a confirmed terminal failure, never a successful turn', async t => {
+  for (const status of ['completed', 'failed']) {
+    const { rpc, bridge } = await approvalFixture(t);
+    rpc.notification('error', { threadId: THREAD, turnId: 'seed', willRetry: false,
+      error: { message: '当前额度已用完', additionalDetails: 'private' } });
+    rpc.notification('item/completed', { threadId: THREAD, turnId: 'seed', item: rpc.thread.turns[0].items[0] });
+    assert.equal(bridge.rawView().notice, undefined);
+    assert.deepEqual(bridge.rawView().turnPresentation.get('seed'), { turnStatus: 'running' });
+    rpc.notification('turn/completed', { threadId: THREAD, turn: { id: 'seed', status, items: [] } });
+    const terminal = bridge.rawView().turnPresentation.get('seed');
+    assert.equal(terminal.empty, undefined);
+    assert.deepEqual(terminal.notice, status === 'failed' ? { kind: 'failed', text: '当前额度已用完' } : undefined);
+  }
+});
+
+test('a confirmed misalignment block can arrive before completion without classifying ordinary running errors as failures', async t => {
+  const { rpc, bridge } = await approvalFixture(t);
+  const turn = rpc.thread.turns[0];
+  turn.error = { message: 'Paused, 429, usage limit exceeded', codexErrorInfo: 'other' };
+  await bridge.refresh();
+  const current = () => bridge.rawView().turnPresentation.get('seed');
+  assert.deepEqual(current(), { turnStatus: 'running' });
+  turn.error = { message: '需要核查', misalignment: { detailedExplanation: '请检查刚才的操作', steer: 'private-steer' } };
+  const expected = { kind: 'paused', text: '需要核查\n\n请检查刚才的操作' };
+  rpc.notification('error', { threadId: THREAD, turnId: 'seed', willRetry: false, error: turn.error });
+  assert.deepEqual(bridge.rawView().notice, expected);
+  await bridge.refresh();
+  assert.equal(bridge.rawView().notice, undefined);
+  assert.deepEqual(current(), { turnStatus: 'running', notice: expected });
+  rpc.notification('item/agentMessage/delta', { threadId: THREAD, turnId: 'seed', itemId: 'assistant', delta: '…' });
+  assert.deepEqual(current(), { turnStatus: 'running' });
+});
+
+test('an authoritative read reconciles live retries after restored progress or a missed terminal event', async t => {
+  const { rpc, bridge } = await approvalFixture(t);
+  const retry = { threadId: THREAD, turnId: 'seed', willRetry: true, error: { message: '稍后重试' } };
+  rpc.notification('error', retry);
+  await bridge.refresh();
+  assert.equal(bridge.rawView().notice.kind, 'retrying');
+  rpc.thread.turns[0].items.at(-1).text += ' 继续输出';
+  await bridge.refresh();
+  assert.equal(bridge.rawView().notice, undefined);
+  rpc.notification('turn/started', { threadId: THREAD, turn: { id: 'next' } });
+  rpc.notification('error', { ...retry, turnId: 'next' });
+  rpc.thread.turns.push({ id: 'next', items: [], status: 'failed', error: { message: '重试次数已达上限' } });
+  await bridge.refresh();
+  assert.equal(bridge.rawView().notice, undefined);
+  assert.deepEqual(bridge.rawView().turnPresentation.get('next'),
+    { turnStatus: 'failed', empty: true, notice: { kind: 'failed', text: '重试次数已达上限' } });
+});
 
 test('native aggregate status clears approval while the selected turn is still running', async t => {
   const { rpc, bridge, approvals, changeStatus, requestApproval } = await approvalFixture(t);

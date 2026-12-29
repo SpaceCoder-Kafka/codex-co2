@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { activityItem, activityDetail, projectActivity, turnDiffActivity, aggregateTurnActivities, MAX_ACTIVITY_DETAIL_BYTES } from '../lib/thread-activities.mjs';
+import { activityItem, activityDetail, activityError, projectActivity, turnDiffActivity, aggregateTurnActivities, MAX_ACTIVITY_DETAIL_BYTES } from '../lib/thread-activities.mjs';
 import { projectDesktopThread } from '../lib/desktop-ipc.mjs';
 
 const key = 'synthetic-room-key', detail = item => JSON.parse(activityDetail(item).bytes);
@@ -40,6 +40,40 @@ test('tool cards extract recognized text only and discard app context, raw argum
   const output = activityItem(sample('functionCallOutput', { name: 'fixture', namespace: 'test', output: 'standalone text' }), key);
   assert.equal(detail(output).text, 'standalone text');
   assert.equal(detail(activityItem({ ...raw, result: { unknown: 'private-object' } }, key)).text, '');
+});
+
+test('failed tool cards keep the sanitized error once and expose it separately only to the host provider', () => {
+  const message = '源文件不存在\nAuthorization: Bearer private-key';
+  const error = { message, stack: 'private-stack', additionalDetails: 'private-dump' };
+  const text = { type: 'text', text: message };
+  const cases = [
+    sample('mcpToolCall', { tool: 'read', status: 'failed', error, result: { content: [text] } }),
+    sample('mcpToolCall', { tool: 'read', status: 'completed', result: { isError: true, content: [text], _meta: 'private-details' } }),
+    sample('dynamicToolCall', { tool: 'read', status: 'completed', success: false, contentItems: [text] }),
+    sample('dynamicToolCall', { tool: 'read', status: 'failed', error, contentItems: [{ type: 'text', text: '工具输出' }] }),
+    sample('commandExecution', { command: 'read', status: 'failed', error, aggregatedOutput: message }),
+    sample('commandExecution', { command: 'read', status: 'failed', error, aggregatedOutput: 'Log\n' + message + '\n' }),
+  ];
+  for (const raw of cases) {
+    const projected = projectActivity(raw), item = activityItem(projected, key);
+    assert.deepEqual(projectActivity(projected), projected);
+    assert.equal(item.status, 'failed');
+    assert.equal(activityError(item), '源文件不存在\n[已隐藏]');
+    assert.equal(detail(item).text.split('源文件不存在').length, 2);
+    assert.equal(detail(item).error, undefined);
+    assert.doesNotMatch(JSON.stringify([projected, detail(item)]), /private-/);
+    assert.doesNotMatch(JSON.stringify(item), /源文件不存在/);
+  }
+  for (const raw of [
+    sample('commandExecution', { command: 'run', status: 'failed', aggregatedOutput: '普通日志' }),
+    sample('dynamicToolCall', { tool: 'test', status: 'completed', contentItems: [text] }),
+    sample('mcpToolCall', { tool: 'test', status: 'completed', result: { content: [text] } }),
+  ]) assert.equal(activityError(activityItem(raw, key)), undefined);
+  const dump = '{"debug":"private-dump"}';
+  const redacted = activityItem(sample('mcpToolCall', { tool: 'test', status: 'failed', error: { message: dump },
+    result: { content: [{ type: 'text', text: 'ordinary log\n' + dump }] } }), key);
+  assert.equal(activityError(redacted), undefined);
+  assert.equal(detail(redacted).text, 'ordinary log');
 });
 
 test('Diff and structured/text plans retain only display fields and normalize step status', () => {

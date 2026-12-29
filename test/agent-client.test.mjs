@@ -30,14 +30,14 @@ class Rpc extends EventEmitter {
   calls = [];
   async request(method, params) {
     if (method === 'turn/start') { this.calls.push(params); return { turn: { id: randomUUID() } }; }
-    return { thread: { id: params.threadId, name: 'Synthetic title', status: { type: 'idle' }, turns: [{ id: 'turn', status: 'completed', items: [
+    return { thread: { id: params.threadId, name: 'Synthetic title', status: { type: 'idle' }, turns: this.turns ?? [{ id: 'turn', status: 'completed', items: [
       { id: 'user', type: 'userMessage', content: [{ type: 'text', text: 'Synthetic opening' }] },
       { id: 'reply', type: 'agentMessage', text: this.reply ?? PRIVATE_REPLY }] }] } };
   }
   close() {}
 }
 
-async function fixture(t, { requireApproval = false, lan = false, inviteLifetime, autoAdmitAgents, reply } = {}) {
+async function fixture(t, { requireApproval = false, lan = false, inviteLifetime, autoAdmitAgents, reply, turns } = {}) {
   const address = '192.168.20.10', hostname = 'synthetic-co2.local';
   let listeners = 0, pageRequests = 0;
   const registrationSecret = secret(), relay = await startRelay({ registrationSecret, ...(lan ? {
@@ -63,6 +63,7 @@ async function fixture(t, { requireApproval = false, lan = false, inviteLifetime
   if (lan) relay.setLanHostname(hostname, lanEntryHostname(hostname, address));
   const rpc = new Rpc(), permissions = new GuestPermissions();
   rpc.reply = reply;
+  rpc.turns = turns;
   const room = await new SharedRoom({ relayUrl: relay.url, registrationSecret, threadId: 'synthetic-thread', requireApproval,
     autoAdmitAgents, permissions, rpcFactory: async () => rpc,
     ...(lan ? { intranetOnly: true, inviteOrigin: relay.inviteOrigin, inviteLifetime } : {}) }).start();
@@ -653,6 +654,123 @@ test('waitMet: idle waits for Codex to run a confirmed message that sits in its 
   assert.equal(waitMet({ ...client, state: 'ended' }, 'idle', open), true);
 });
 
+test('waitMet: only a private receipt and matching visible author and turn can end a wait for a native error', () => {
+  const proposal = { text: AGENT_PROPOSAL, status: 'accepted', authorId: 'me', confirmedItemId: 'u' };
+  const user = { role: 'user', id: 'u', author: { kind: 'guest', id: 'me' }, text: AGENT_PROPOSAL, turnId: 't', turnStatus: 'running' };
+  const other = { ...user, id: 'v', author: { kind: 'guest', id: 'other' }, turnId: 'other', turnStatus: 'failed' };
+  const activity = { id: 'a', role: 'activity', status: 'failed', text: 'Synthetic activity', turnId: 't' };
+  const snapshot = { status: 'running', items: [user, activity, other], notices: [{ kind: 'failed', turnId: 'other' }] };
+  const client = { state: 'admitted', hostOnline: true, proposals: new Map([['p', proposal]]), snapshot };
+  const start = { requestId: 'p', open: new Set(['p']) };
+  const ready = () => waitMet(client, 'idle', start);
+  assert.equal(ready(), false, 'other guest used the exact same text');
+  other.author = user.author;
+  assert.equal(ready(), false, 'the same author sent that text again');
+  for (const notice of [{ kind: 'tool', itemId: 'a', turnId: 't' }, { kind: 'paused' }, { kind: 'failed' },
+    { kind: 'retrying', turnId: 't' }, { kind: 'waitingForInput' }]) {
+    snapshot.notices = [notice];
+    assert.equal(ready(), false, notice.kind);
+  }
+  snapshot.notices = [{ kind: 'paused', turnId: 't' }];
+  assert.equal(ready(), true, 'the matching explicit pause returns while the session is running');
+  proposal.status = 'processing';
+  assert.equal(waitMet(client, 'decision', start), false);
+  assert.equal(ready(), false);
+  proposal.status = 'queued';
+  assert.equal(waitMet(client, 'decision', start), true);
+  assert.equal(waitMet(client, 'change', start), false);
+  assert.equal(ready(), true);
+  snapshot.notices = [];
+  user.turnStatus = 'failed';
+  assert.equal(ready(), true, 'failure without a reason still returns without an assistant message');
+  snapshot.status = 'idle';
+  proposal.confirmedItemId = null;
+  assert.equal(ready(), false, 'revoked receipt');
+  proposal.confirmedItemId = 'u';
+  proposal.authorId = 'wrong';
+  assert.equal(ready(), false, 'author mismatch');
+  proposal.authorId = 'me';
+  client.hostOnline = false;
+  assert.equal(ready(), false, 'stale disconnected snapshot');
+  client.hostOnline = true;
+  snapshot.items = [user, activity];
+  user.turnStatus = 'completed';
+  snapshot.approvalPending = true;
+  assert.equal(ready(), false);
+  snapshot.approvalPending = false;
+  for (const kind of ['retrying', 'waitingForInput']) {
+    snapshot.notices = [{ kind }];
+    assert.equal(ready(), false);
+  }
+  snapshot.notices = [{ kind: 'paused', turnId: 'other' }];
+  snapshot.items.unshift(other);
+  assert.equal(ready(), true, 'an older pause in history does not block the next completed turn');
+});
+
+test('MCP keeps shared notices separate from replies and pins an idle wait to its own confirmed turn', async t => {
+  const f = await fixture(t);
+  const server = createAgentMcp({ stateDir: f.stateDir, connectionProtection: protection() });
+  t.after(() => server.close());
+  await callTool(server, 'co2_connect', { invite: f.invite, wait_seconds: 0 });
+  const guest = await until(() => pendingGuest(f.room));
+  f.room.admit(guest.id, true);
+  const client = server.clients.get(f.room.roomId);
+  await until(() => client.snapshot);
+  const user = { id: 'u', role: 'user', text: AGENT_PROPOSAL, turnId: 't', turnStatus: 'running', author: { kind: 'guest', id: 'me' } };
+  const activity = { id: 'a', role: 'activity', text: 'Synthetic command', status: 'failed', turnId: 't' };
+  const other = { ...user, turnId: 'other', id: 'v', turnStatus: 'failed' };
+  const receipt = (requestId, confirmedItemId) => f.room.deliver({ type: 'proposal-status', requestId, text: AGENT_PROPOSAL,
+    status: 'accepted', authorId: 'me', confirmedItemId }, guest.id);
+  const publish = (revision, items, notices, approvalPending = false) => f.room.sendSealed({
+    type: 'snapshot', revision: 10000 + revision, status: 'running', capabilities: ['activity-details'], items, notices, approvalPending,
+  }, guest.id);
+  const failure = { kind: 'failed', turnId: 'other', text: 'Synthetic different failure' };
+  const retry = { kind: 'retrying', text: 'Synthetic retry', retryAt: '2026-12-25T12:00:00Z' };
+  const tool = { kind: 'tool', turnId: 't', itemId: 'a', text: 'Synthetic tool failure', extra: 'private' };
+  receipt('first', null);
+  publish(1, [other, user, activity], [failure, tool, retry], true);
+  await until(() => client.snapshot.revision === 10001);
+  const read = JSON.parse((await callTool(server, 'co2_read', { limit: 1 })).text);
+  assert.equal(read.approval_pending, true);
+  assert.equal(read.items[0].turn_status, 'running');
+  assert.equal(read.items[0].status, 'failed');
+  assert.deepEqual(read.notices.map(n => n.kind), ['tool', 'retrying']);
+  assert.equal(read.notices[0].item_id, 'a');
+  assert.equal(read.notices[0].extra, undefined);
+  assert.equal(read.notices[1].retry_at, retry.retryAt);
+  assert.deepEqual(JSON.parse((await callTool(server, 'co2_read', { roles: ['user'] })).text).notices.map(n => n.kind), ['failed', 'retrying']);
+  const status = (await callTool(server, 'co2_status')).text;
+  assert.match(status, /审批工具调用/);
+  assert.match(status, /Synthetic retry/);
+  assert.doesNotMatch(status, /Synthetic different failure/);
+  const waiting = callTool(server, 'co2_wait', { until: 'idle', timeout_seconds: 2 });
+  await delay(0);
+  receipt('second', 'v');
+  const paused = { kind: 'paused', turnId: 't', text: 'Synthetic review required' };
+  publish(2, [{ ...user, turnStatus: 'failed' }, other], [paused, failure]);
+  await until(() => client.snapshot.revision === 10002);
+  receipt('first', 'u');
+  const result = (await waiting).text;
+  assert.match(result, /消息 first 所在回合已暂停/);
+  assert.match(result, /Synthetic review required/);
+  assert.doesNotMatch(result, /等待超时|请原样转给用户|Synthetic retry/);
+  const failed = (await callTool(server, 'co2_wait', { until: 'idle', timeout_seconds: 1 })).text;
+  assert.match(failed, /消息 second 所在回合失败/);
+  assert.match(failed, /Synthetic different failure/);
+  assert.doesNotMatch(failed, /等待超时|请原样转给用户|Synthetic review required/);
+  receipt('second', null);
+  await until(() => client.proposals.get('second').confirmedItemId === null);
+  assert.equal(waitMet(client, 'idle', {}), false);
+  f.room.deliver({ type: 'proposal-status', requestId: 'third', text: AGENT_PROPOSAL, status: 'processing' }, guest.id);
+  await until(() => client.proposals.get('third')?.status === 'processing');
+  assert.equal(waitMet(client, 'idle', {}), false, 'waiting for the new proposal must not report the previous failure');
+  const next = callTool(server, 'co2_wait', { until: 'idle', timeout_seconds: 2 });
+  await delay(10);
+  receipt('third', 'u');
+  assert.match((await next).text, /消息 third 所在回合已暂停/);
+  assert.ok(f.hostFrames.every(frame => !frame.includes(paused.text) && !frame.includes(retry.text)));
+});
+
 test('an Agent gets the host reply to its own message in full, named after the host product', () => {
   const long = '长'.repeat(25000);
   const snapshot = { status: 'idle', hostAgent: 'claude-code', items: [
@@ -683,6 +801,79 @@ test('an Agent gets the host reply to its own message in full, named after the h
   assert.match(idle, /includes its full reply/);
 });
 
+
+test('MCP shows the native failure on the tool only and keeps waiting for the active turn', async t => {
+  const turns = [{ id: 'busy', status: 'inProgress', items: [
+    { id: 'prompt', type: 'userMessage', content: [{ type: 'text', text: 'Synthetic prompt' }] },
+    { id: 'tool', type: 'mcpToolCall', server: 'synthetic', tool: 'lookup', status: 'failed',
+      error: { message: 'Synthetic file missing', stack: 'private-stack' } },
+  ] }];
+  const f = await fixture(t, { turns });
+  const server = createAgentMcp({ stateDir: f.stateDir, connectionProtection: protection() });
+  t.after(() => server.close());
+  await callTool(server, 'co2_connect', { invite: f.invite, wait_seconds: 0 });
+  const guest = await until(() => pendingGuest(f.room));
+  f.room.admit(guest.id, true);
+  const client = server.clients.get(f.room.roomId);
+  await until(() => client.snapshot);
+  const read = JSON.parse((await callTool(server, 'co2_read')).text);
+  const tool = read.items.find(i => i.id === 'tool');
+  assert.equal(tool.status, 'failed');
+  assert.equal(tool.turn_status, 'running');
+  assert.deepEqual(read.notices.map(n => [n.kind, n.item_id, n.turn_id, n.text]), [
+    ['tool', tool.id, tool.turn_id, 'Synthetic file missing'],
+  ]);
+  assert.equal(waitMet(client, 'idle', {}), false);
+  assert.doesNotMatch((await callTool(server, 'co2_status')).text, /Synthetic file missing|失败/);
+});
+
+test('MCP continues a long native failure over the sealed channel without creating an assistant reply', async t => {
+  const message = 'Synthetic quota exhausted.\n' + '请稍后再试😀'.repeat(5000);
+  const turns = [{ id: 'failure', status: 'failed', error: { message, codexErrorInfo: 'usageLimitExceeded', additionalDetails: 'private' },
+    items: [{ id: 'prompt', type: 'userMessage', content: [{ type: 'text', text: 'Synthetic question' }] }] }];
+  const f = await fixture(t, { turns });
+  const server = createAgentMcp({ stateDir: f.stateDir, connectionProtection: protection() });
+  t.after(() => server.close());
+  await callTool(server, 'co2_connect', { invite: f.invite, wait_seconds: 0 });
+  const guest = await until(() => pendingGuest(f.room));
+  f.room.admit(guest.id, true);
+  const client = server.clients.get(f.room.roomId);
+  await until(() => client.snapshot);
+  const read = JSON.parse((await callTool(server, 'co2_read')).text);
+  assert.deepEqual(read.items.map(i => i.role), ['user']);
+  assert.match(read.note, /co2_read_notice/);
+  let [page] = read.notices;
+  assert.equal(page.kind, 'failed');
+  assert.equal(page.turn_id, read.items[0].turn_id);
+  assert.equal(page.total_chars, message.length);
+  assert.equal(page.has_more, true);
+  assert.equal(page.text, message.slice(0, page.next_offset));
+  const { ref, version } = page;
+  const call = args => callTool(server, 'co2_read_notice', { ref, version, ...args });
+  for (const invalid of [{ limit: 1 }, { limit: 20001 }, { offset: -1 }, { offset: message.length + 1 }, { offset: 1.2 },
+    { version: undefined }, { version: '0'.repeat(64) }, { ref: '1'.repeat(64) }, { offset: message.indexOf('😀') + 1 }]) {
+    assert.equal((await call(invalid)).isError, true);
+  }
+  let assembled = page.text;
+  while (page.has_more) {
+    const offset = page.next_offset;
+    const result = await call({ offset, limit: 12000 });
+    assert.equal(result.isError, false, result.isError ? result.text : '');
+    page = JSON.parse(result.text);
+    assert.equal(page.ref, ref);
+    assert.equal(page.version, version);
+    assert.equal(page.offset, offset);
+    assert.ok(page.text.isWellFormed() && page.next_offset > offset);
+    assembled += page.text;
+  }
+  assert.equal(assembled, message);
+  assert.ok(f.hostFrames.every(frame => Buffer.byteLength(frame) <= 96 * 1024
+    && !frame.includes('请稍后再试') && !frame.includes(ref) && !frame.includes(version)));
+  assert.equal(f.rpc.calls.length, 0);
+  f.room.removeGuest(guest.id, true);
+  await until(() => client.state === 'ended');
+  await assert.rejects(client.readNotice(ref, { version }), /无法读取/);
+});
 
 test('MCP reads an encrypted 100k reply from the beginning across snapshot and UTF-16 boundaries', async t => {
   const reply = '首'.repeat(3999) + '😀' + '正文\n甲😀乙'.repeat(14000) + '尾';
@@ -766,6 +957,7 @@ test('a legacy host receives no unknown request and the original read still work
   f.room.admit((await until(() => pendingGuest(f.room))).id, true);
   await until(() => client.snapshot);
   await assert.rejects(client.readMessage('reply'), /未提供分段读取/);
+  await assert.rejects(client.readNotice('a'.repeat(64), { version: 'b'.repeat(64) }), /未提供提示续读|提示不可见/);
   assert.equal(readableItems(client.snapshot).at(-1).text, PRIVATE_REPLY);
   assert.equal(client.state, 'admitted');
 });

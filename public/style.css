@@ -38,7 +38,7 @@ h2 { font-size: 18px; font-weight: 600; margin: 0 0 8px; }
 .status-pill[data-state='pending'] .status-dot { animation: breathe 1.7s ease-in-out infinite; }
 .agent-status { flex-shrink: 0; color: #888; font-size: 11px; white-space: nowrap; }
 .agent-status[data-running='true'] { color: #41765c; }
-.agent-status[data-approval-pending='true'] { color: #916224; }
+.agent-status[data-native-status]:not([data-native-status='']), .agent-status[data-approval-pending='true'] { color: #916224; }
 .workspace { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .reading-width { width: min(100% - 48px, 736px); margin-inline: auto; }
 .context-bar { flex-shrink: 0; max-height: 32%; overflow-y: auto; scrollbar-width: thin; }
@@ -308,8 +308,17 @@ textarea:disabled { color: #aaa; }
 .work-group { margin: 22px 0 28px; min-width: 0; }
 .work-summary { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 0 10px; color: #999; font-size: 13px; line-height: 1.5; border: 0; border-bottom: 1px solid var(--border); background: transparent; text-align: left; }
 .work-summary:hover { color: #666; }
-.message:has(+ .turn-duration) { margin-bottom: 8px; }
+.message:has(+ .turn-duration), .work-group:has(+ .turn-duration) { margin-bottom: 8px; }
 .turn-duration { margin: 0 0 24px; color: var(--secondary); font-size: 13px; line-height: 1.5; }
+.turn-duration:has(+ .turn-reason) { margin-bottom: 5px; color: #707070; }
+.turn-reason { border-left: 2px solid #bb882e; padding-left: 11px; margin-bottom: 24px; font-size: 14px; line-height: 1.68; white-space: pre-wrap; overflow-wrap: anywhere; }
+.turn-reason[data-kind='failed'] { border-color: #c55c48; }
+.turn-reason-detail { font-size: 12px; color: #707070; }
+.turn-reason-toggle { display: flex; align-items: center; gap: 7px; font-size: 13px; color: #565656; margin-top: 4px; padding: 1px 4px 1px 0; border: 0; background: transparent; }
+.turn-reason-toggle::after { content: ""; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1.25px 1.25px 0; transform: translateY(-2px) rotate(45deg); }
+.turn-reason-toggle[aria-expanded='true']::after { transform: translateY(1px) rotate(225deg); }
+.turn-reason-toggle:hover { text-decoration: underline; }
+@media (pointer: coarse) { .turn-reason-toggle { min-height: 44px; } }
 .work-content { padding-top: 10px; }
 .work-content .message { margin: 10px 0 14px; font-size: 14px; line-height: 1.7; }
 .work-content .message-activity { margin: 5px 0; }

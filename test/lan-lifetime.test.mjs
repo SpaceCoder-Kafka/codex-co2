@@ -249,3 +249,73 @@ test('authenticated owner applies all four LAN lifetimes to new and history shar
   manager.send({ type: 'share', threadId: 'synthetic', inviteLifetime: 'permanent' }); await manager.next('error');
   assert.equal(activations, prior);
 });
+
+function apiUnit(t) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1800000000000 });
+  const room = new SharedRoom({ ...lanOptions(), apiSource: 'synthetic-source', inviteLifetime: 'permanent' });
+  room.state = 'online';
+  room.thread = { snapshot: { status: 'idle' }, close() {} };
+  t.after(() => room.close());
+  const issue = () => room.apiVisits.issue({ keyId: 'tool', cwd: '/synthetic' });
+  const enter = (ticket, proof) => {
+    const grant = room.apiVisits.claim(ticket, proof);
+    if (grant) {
+      room.guests.set('guest', { id: 'guest', ...grant, status: 'admitted' });
+      room.emit('change');
+    }
+    return grant;
+  };
+  return { room, issue, enter, tick: ms => t.mock.timers.tick(ms) };
+}
+
+test('an unopened API ticket expires after two minutes, then its slot is retained for exactly thirty minutes', t => {
+  const { room, issue, enter, tick } = apiUnit(t);
+  const ticket = issue();
+  tick(120000);
+  assert.equal(enter(ticket, secret()), null);
+  tick(1800000 - 1);
+  assert.equal(room.closed, false);
+  tick(1);
+  assert.equal(room.closed, true);
+  assert.equal(room.apiVisits.grants.size, 0);
+});
+
+test('rejoining at minute 29 resets API idleness, and a pending host approval holds the slot', t => {
+  const { room, issue, enter, tick } = apiUnit(t);
+  const ticket = issue(), proof = secret();
+  const visitor = enter(ticket, proof);
+  tick(31 * 60000);
+  assert.equal(room.closed, false);
+  room.guests.clear(); room.emit('change');
+  tick(29 * 60000);
+  assert.equal(enter(ticket, proof).participantId, visitor.participantId);
+  tick(2 * 60000);
+  assert.equal(room.closed, false);
+  room.thread.snapshot.status = 'running';
+  room.guests.clear(); room.emit('change');
+  tick(31 * 60000);
+  assert.equal(room.closed, false);
+  room.approvalPending = true; room.thread.snapshot.status = 'idle'; room.emit('change');
+  tick(31 * 60000);
+  assert.equal(room.closed, false);
+  room.approvalPending = false; room.emit('change');
+  tick(1800000 - 1);
+  assert.equal(room.closed, false);
+  tick(1);
+  assert.equal(room.closed, true);
+});
+
+test('a later pending invitation outlives a departure, while failed claims do not extend the API lease', t => {
+  const { room, issue, enter, tick } = apiUnit(t);
+  const first = issue();
+  assert.ok(enter(first, secret()));
+  const second = issue();
+  room.guests.clear(); room.emit('change');
+  tick(120000);
+  assert.equal(enter(second, secret()), null);
+  tick(1750000);
+  assert.equal(enter(first, secret()), null);
+  assert.equal(room.closed, false);
+  tick(50000);
+  assert.equal(room.closed, true);
+});

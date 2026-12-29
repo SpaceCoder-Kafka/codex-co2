@@ -138,3 +138,18 @@ test('the landing page survives a host restart while waiting on a cached address
   assert.equal(result.probes[1].url, '/');
   assert.deepEqual(result.navigations, [canonicalOrigin + '/' + fragment]);
 });
+
+test('a single-use API ticket stays in the fragment across both LAN landing routes', async () => {
+  const full = fragment + '&k=' + 'k'.repeat(43) + '&visit=' + 'v'.repeat(43);
+  for (const bad of [fragment + '&visit=', full + '&visit=' + 'x'.repeat(43)]) {
+    const res = await openInBrowser(bad, []);
+    assert.match(res.status, /完整邀请/);
+    assert.deepEqual(res.navigations, []);
+    assert.deepEqual(res.probes, []);
+  }
+  for (const online of [true, false]) {
+    const res = await openInBrowser(full, [online ? { status: 204, marker: probeId } : new Error('no mDNS')]);
+    assert.deepEqual(res.navigations, [(online ? canonicalOrigin + '/' : ipOrigin + '/lan-ip') + full]);
+    assert.ok(res.probes.every(probe => !probe.url.includes('visit')));
+  }
+});

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.0
+
+[中文版 →](https://github.com/SpaceCoder-Kafka/codex-co2/blob/main/docs/release-notes/v0.8.0-zh.md)
+
+- **Collaborate on a native conversation fork.** Choose Fork sharing for Codex, Claude Code or DeepSeek Harness to create and verify a branch through the host's native interface. Reuse its discussion for later invitations, rebuild it explicitly from the original, or set Fork as the default for new shares. The original and fork can still use the same project files, tools and execution permissions.
+- **Create one-time LAN fork invitations by session ID.** The authenticated local share API can request a fork invitation with an explicit source and session ID. Unsupported capabilities, busy sessions or unverifiable forks stop the request instead of sharing the original conversation.
+- **See why the host Agent pauses or fails.** Browsers and Agents can read session-scoped native retry, failure, quota and review-pause notices, with expandable details and paged Agent reads. Native approvals remain in the host. Exported execution records include tool errors only when selected.
+- **Keep reading while the conversation updates.** Live transcript refreshes preserve text selections. Desktop reconnection stays in the background when possible; explicitly opening the bridge can return to the selected or recent Codex conversation. Public invitations wait for verified guest connectivity.
+
+Packages include Apple Silicon and Intel macOS DMGs, Windows x64 installer and portable archive, and the Claude Code plugin archive. macOS packages are ad-hoc signed and unnotarized; Windows packages are unsigned. Synthetic and package checks do not establish native Desktop or clean-machine installation acceptance.
+
 ## 0.7.5
 
 [中文版 →](https://github.com/SpaceCoder-Kafka/codex-co2/blob/main/docs/release-notes/v0.7.5-zh.md)

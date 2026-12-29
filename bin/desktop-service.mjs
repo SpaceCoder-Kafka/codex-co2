@@ -79,9 +79,9 @@ const makeService = ({ persistentLan = false } = {}) => new SharingService({ mod
   ...(process.env.CO2_DIAGNOSTICS_VERSION ? { diagnosticsAppInfo: { version: process.env.CO2_DIAGNOSTICS_VERSION,
     build: process.env.CO2_DIAGNOSTICS_BUILD, channel: process.env.CO2_DIAGNOSTICS_CHANNEL,
     codexDesktopVersion: process.env.CO2_DIAGNOSTICS_DESKTOP_VERSION, codexCliVersion: process.env.CO2_DIAGNOSTICS_CLI_VERSION } } : {}),
-  // Avoid querying a newly allocated name before it has propagated. Windows
-  // can retain a first negative answer for over a minute.
-  quickTunnelDnsGraceMs: windows ? 4000 : 1000,
+  // Registration can precede DNS publication by several seconds. A premature
+  // negative answer can also stay cached on the local network for all guests.
+  quickTunnelDnsGraceMs: 5000,
   publicHealthTimeoutMs: windows ? 120000 : 30000,
   cliPath: values.cli, cloudflaredPath: values.cloudflared, lazyPublic: true, appPath, attach: values.attach,
   // Host plugins (co2-host/1) connect on every platform.
@@ -115,7 +115,8 @@ const command = async (service, type) => {
     if (type === 'revoke-all') { service.revokeAll(); return { ok: true }; }
     if (type === 'connect-current') {
       if (!values.attach) throw safeError('当前为隔离实验模式，请使用日常 Codex 接入模式。');
-      await service.reconnectDesktop(); return { ok: true };
+      if (!await service.reconnectDesktop()) throw safeError('Codex 尚未连接，请在 Co² 管理窗口查看连接状态。');
+      return { ok: true };
     }
     if (values.attach && type === 'account') return { attached: true };
     if (values.attach && type === 'login') throw safeError('请直接在日常 Codex 中登录，然后重新连接助手。');

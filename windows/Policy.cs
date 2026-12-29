@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -102,6 +103,23 @@ internal static class Policy
         return octets[0] == 10 || (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31)
             || (octets[0] == 192 && octets[1] == 168);
     }
+    // A leaf for the selected LAN IP only. This never changes a trust store.
+    public static (string Cert, string Key) CreateApiCertificate(string address)
+    {
+        if (!PrivateIPv4(address)) throw new ArgumentException("Invalid LAN address");
+        var ip = System.Net.IPAddress.Parse(address);
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest("CN=" + address, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddIpAddress(ip);
+        request.CertificateExtensions.Add(san.Build());
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, false));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment, true));
+        using var leaf = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddDays(365));
+        return (leaf.ExportCertificatePem(), rsa.ExportPkcs8PrivateKeyPem());
+    }
+
     static bool LanName(string host, int port)
     {
         var labels = host.Split('.');

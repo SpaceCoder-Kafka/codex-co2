@@ -2,15 +2,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import dns from 'node:dns';
 import { EventEmitter, on, once } from 'node:events';
 import fs from 'node:fs/promises';
+import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import tls from 'node:tls';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 import { SharingService } from '../lib/sharing-service.mjs';
+import { createLoopbackConnection } from '../lib/host-loopback.mjs';
+import { withHostProviders } from '../lib/host-sources.mjs';
+import { CODEX_CAPABILITIES, CODEX_PROVIDER } from '../lib/codex-provider.mjs';
 import { secret } from '../lib/host.mjs';
 import { e2ee } from '../lib/e2ee.mjs';
 import { startRelay } from '../lib/relay.mjs';
@@ -29,7 +35,7 @@ async function until(predicate) {
 
 // A disposable TLS terminator forwards only to the real guest listener on
 // loopback. Trust the test certificate in this test worker, never in the OS.
-async function fixture(t, { lan = false } = {}) {
+async function fixture(t, { lan = false, attachment } = {}) {
   const root = await fs.mkdtemp('/tmp/co2-public-');
   let service;
   t.after(async () => {
@@ -37,7 +43,7 @@ async function fixture(t, { lan = false } = {}) {
     finally { await fs.rm(root, { recursive: true, force: true }); }
   });
   const config = path.join(root, 'test.cnf'), key = path.join(root, 'test.key'), cert = path.join(root, 'test.crt');
-  await fs.writeFile(config, '[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\nsubjectAltName=IP:127.0.0.1\n');
+  await fs.writeFile(config, '[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\nsubjectAltName=IP:127.0.0.1,DNS:synthetic-tunnel.trycloudflare.com\n');
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=localhost',
     '-config', config, '-keyout', key, '-out', cert], { stdio: 'pipe', timeout: 10000 });
   const trust = tls.getCACertificates();
@@ -89,7 +95,7 @@ async function fixture(t, { lan = false } = {}) {
       startRelay: options => options.lanAddress ? startLoopbackLanRelay(options) : startRelay(options),
       checkHealth: (url, options) => options.direct ? checkLoopbackLan(new URL(url), options.signal) : checkHealth(url, options),
     }),
-    attachDesktop: async () => ({
+    attachDesktop: async () => attachment ?? ({
       listThreads: async () => [], selectThread: async () => {}, close() {},
       rpcFactory: async () => {
         const rpc = new EventEmitter(), turns = [];
@@ -133,6 +139,119 @@ async function fixture(t, { lan = false } = {}) {
   await until(() => received.some(m => m.type === 'state'));
   return { service, origin, network, calls, interrupt, routes, manager, send, received };
 }
+
+test('a cached DNS miss verifies the same Quick Tunnel over TLS and WSS before reporting online', async t => {
+  const { service, network, origin, received, routes } = await fixture(t);
+  const host = 'synthetic-tunnel.trycloudflare.com', publicOrigin = 'https://' + host;
+  const { startTunnel } = service.dependencies;
+  service.dependencies.startTunnel = async (...args) => ({ ...await startTunnel(...args), url: publicOrigin });
+  const error = Object.assign(Error('Synthetic cached negative answer'), { code: 'ENOTFOUND' });
+  const system = dns.lookup;
+  t.mock.method(dns, 'lookup', (name, ...args) => name === host
+    ? queueMicrotask(() => args.at(-1)(error)) : system(name, ...args));
+  for (const method of ['resolve4', 'resolve6']) t.mock.method(dns.Resolver.prototype, method, (_host, cb) => queueMicrotask(() => cb(error)));
+  const queries = [], verifiedNames = [];
+  const get = https.get, connect = tls.connect;
+  t.mock.method(https, 'get', (url, options, cb) => {
+    if (url.hostname === host) return get(url, options, cb);
+    assert.equal(url.hostname, 'cloudflare-dns.com');
+    assert.equal(url.searchParams.get('name'), host);
+    queries.push(url.searchParams.get('type'));
+    const record = { name: host, type: queries.at(-1) === 'A' ? 1 : 28 };
+    const body = { TC: false, Status: 0, Question: [record], Answer: record.type === 1 ? [{ ...record, data: '104.16.0.1' }] : [] };
+    queueMicrotask(() => cb(Object.assign(Readable.from([JSON.stringify(body)]), { statusCode: 200, headers: { 'content-type': 'application/dns-json' } })));
+    return new EventEmitter();
+  });
+  // Exercise the real lookup for both sockets, then route the test connection
+  // exclusively to the local fixture, preserving TLS SNI and certificate checks.
+  t.mock.method(tls, 'connect', (options, ...args) => {
+    assert.equal(options.host, host);
+    assert.equal(options.servername, host);
+    assert.notEqual(options.rejectUnauthorized, false);
+    const lookup = (name, opts, cb) => options.lookup(name, opts, (err, records) => {
+      if (err) return cb(err);
+      assert.equal(opts.all ? records[0].address : records, '104.16.0.1');
+      verifiedNames.push(name);
+      if (opts.all) cb(null, [{ address: '127.0.0.1', family: 4 }]);
+      else cb(null, '127.0.0.1', 4);
+    });
+    return connect({ ...options, port: Number(new URL(origin).port), lookup }, ...args);
+  });
+  assert.equal(await service.publicEndpoint.relayForShare(), publicOrigin);
+  assert.deepEqual(queries, ['A', 'AAAA']);
+  assert.deepEqual(verifiedNames, [host, host]);
+  assert.deepEqual(routes, ['/health', '/guest']);
+  assert.equal(network.starts, 1);
+  assert.equal(service.publicEndpoint.connection.state, 'online');
+  assert.ok(received.some(m => m.connections?.public.stage === 'dns-check'));
+  assert.equal((await checkHealth(publicOrigin, { quickTunnel: true, guestProbeId: 'wrong-tunnel' })).ok, false);
+});
+
+test('a fresh DNS retry keeps one verified fork, checks HTTPS and WSS, and never replaces the published address', { timeout: 25000 }, async t => {
+  const source = randomUUID(), branch = randomUUID(), forks = [], opened = [];
+  const peer = createLoopbackConnection({ provider: CODEX_PROVIDER, instance: { id: 'desktop' }, capabilities: CODEX_CAPABILITIES,
+    handlers: {
+      forkStatus: () => ({ status: 'native' }),
+      forkSession(id) { forks.push(id); return branch; },
+      openSession(id) { opened.push(id); return { title: 'Synthetic fork' }; },
+      readSession(id) {
+        assert.equal(id, branch);
+        return { status: 'idle', title: 'Synthetic fork', turns: [{ id: 'turn', status: 'completed', items: [
+          { id: 'answer', type: 'message', role: 'assistant', text: 'Synthetic answer' },
+        ] }] };
+      },
+      deliver() { assert.fail('Preparing a public link must never prompt the model'); },
+    } });
+  const attachment = withHostProviders({ close: () => peer.close() }, { providers: () => [peer] });
+  const { service, origin, received, send, routes, manager } = await fixture(t, { attachment });
+  const first = 'https://unpublished.invalid', { startTunnel, checkHealth } = service.dependencies;
+  let starts = 0, misses = 0, closed = 0, publishedDnsFailure = false;
+  service.dependencies.startTunnel = async (...args) => {
+    if (++starts === 1) return { url: first, close: async () => { closed++; } };
+    assert.equal(closed, 1);
+    assert.equal(service.owner.rooms.size, 0);
+    return startTunnel(...args);
+  };
+  service.dependencies.checkHealth = (url, options) => {
+    if (url === first) {
+      misses++;
+      assert.deepEqual(forks, [source]); assert.deepEqual(opened, [branch]);
+      return { ok: false, reason: 'ENOTFOUND' };
+    }
+    assert.equal(url, origin);
+    return publishedDnsFailure ? { ok: false, reason: 'EAI_AGAIN' } : checkHealth(url, options);
+  };
+  const result = async request => {
+    const replies = on(manager, 'message', { close: ['close'] });
+    send(request);
+    for await (const [bytes] of replies) {
+      const reply = JSON.parse(bytes);
+      if (reply.type === 'share-result' || reply.type === 'error') return reply;
+    }
+    assert.fail('Owner disconnected during public setup');
+  };
+  const reply = await result({ type: 'share-fork', threadId: source, ownerName: 'Owner', intranetOnly: false });
+  assert.equal(reply.type, 'share-result', reply.message);
+  assert.equal(reply.sourceId, source); assert.equal(reply.threadId, branch);
+  assert.deepEqual(forks, [source]); assert.deepEqual(opened, [branch]);
+  assert.equal(starts, 2); assert.equal(misses, 4);
+  assert.deepEqual(routes, ['/health', '/guest']);
+  assert.ok(received.some(m => m.connections?.public.stage === 'dns-retry'));
+  assert.ok(received.some(m => m.connections?.public.dnsRetry === true));
+  assert.ok(received.every(m => !JSON.stringify(m).includes(first)));
+  assert.equal(service.owner.rooms.size, 1);
+  const room = service.owner.rooms.get(reply.roomId), link = room.view().inviteUrl;
+  assert.equal(new URL(link).origin, origin);
+  publishedDnsFailure = true;
+  for (let i = 0; i < 5; i++) await service.checkConnection(false);
+  assert.equal(service.publicEndpoint.connection.state, 'unavailable');
+  assert.equal(starts, 2); assert.equal(room.view().inviteUrl, link);
+  publishedDnsFailure = false;
+  await service.checkConnection(false);
+  assert.equal(service.publicEndpoint.connection.state, 'online');
+  assert.equal(room.view().inviteUrl, link);
+  assert.equal(starts, 2);
+});
 
 test('public shares keep registration local and recover the same sealed room after a tunnel disruption', { timeout: 30000 }, async t => {
   const { service, origin, network, interrupt, routes, calls, send, received } = await fixture(t);

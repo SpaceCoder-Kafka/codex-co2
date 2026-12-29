@@ -453,6 +453,34 @@ test('canonical projection merges the Desktop local tail without reordering load
   assert.ok(!JSON.stringify(rolledBack).includes('tail-answer')); assert.equal(rolledBack.turns[1].items.some(item => item.type === 'fileChange'), false);
 });
 
+test('Desktop terminal notices follow the selected native status, never a stale overlay or continuation target', () => {
+  const native = state(), history = native.turnHistory.history.entitiesByKey['turn:1'];
+  const error = { message: 'Codex 已暂停', codexErrorInfo: 'misalignmentPolicyViolation',
+    misalignment: { detailedExplanation: '请确认是否应授予管理员权限。', steer: { prompt: 'private-steer' }, reviewTarget: 'private-target' },
+    additionalDetails: 'private-details' };
+  Object.assign(history, { status: 'interrupted', error, itemsPagination: { hasLoadedOldest: false } });
+  const read = () => projectDesktopThread(native, THREAD);
+  const expected = { kind: 'paused', text: 'Codex 已暂停\n\n请确认是否应授予管理员权限。' };
+  assert.deepEqual(read().turns[0].notice, expected);
+  assert.doesNotMatch(JSON.stringify(read()), /private-/);
+  native.turns = [{ ...history, status: 'inProgress', error: null }];
+  assert.deepEqual(read().turns[0].notice, expected);
+  native.turns[0].status = 'completed';
+  assert.equal(read().turns[0].notice, undefined);
+  native.turns[0].status = 'interrupted';
+  delete native.turns[0].error;
+  assert.deepEqual(read().turns[0].notice, expected);
+  native.turnHistory = { kind: 'legacy' };
+  native.turns = [{ ...history, items: [], params: { input: [] }, itemsPagination: undefined }];
+  native.threadRuntimeStatus = { type: 'active', activeFlags: ['waitingOnUserInput', 'private-flag'] };
+  assert.deepEqual(read().status, { type: 'active', activeFlags: ['waitingOnUserInput'] });
+  assert.deepEqual(read().turns[0].notice, expected);
+  assert.equal(read().turns[0].itemsOmitted, undefined);
+  native.turns[0].items = [{ type: 'reasoning', id: 'hidden', text: 'private-text' }];
+  assert.equal(read().turns[0].itemsOmitted, true);
+  assert.doesNotMatch(JSON.stringify(read()), /private-/);
+});
+
 test('canonical merge follows native pagination, local steering and terminal assistant precedence', () => {
   const native = state(), history = native.turnHistory.history.entitiesByKey['turn:1'];
   history.params.input = []; history.status = 'completed'; history.durationMs = 4500;

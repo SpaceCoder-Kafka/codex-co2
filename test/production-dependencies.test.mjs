@@ -2,10 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import os from 'node:os';
+import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { distributionDependencyEntries, productionDependencyPlan, copyProductionDependencies, assertProductionDependencies } from '../scripts/production-dependencies.mjs';
 import { npmNotices } from '../scripts/third-party-notices.mjs';
+import { copyServiceSources, publicSource } from '../scripts/public-source.mjs';
 
 const project = fileURLToPath(new URL('..', import.meta.url));
 async function fixture(t) {
@@ -22,9 +25,9 @@ async function fixture(t) {
 
 test('published service dependency closure is exact while notices retain browser dependencies marked dev', async () => {
   const lock = JSON.parse(await fs.readFile(path.join(project, 'package-lock.json')));
-  assert.deepEqual(Object.keys(lock.packages[''].dependencies).sort(), ['markdown-it', 'ws']);
+  assert.deepEqual(Object.keys(lock.packages[''].dependencies).sort(), ['@anthropic-ai/claude-agent-sdk', 'markdown-it', 'ws']);
   assert.equal(lock.packages['node_modules/mermaid'].dev, true);
-  assert.deepEqual(productionDependencyPlan(lock).map(item => item.name).sort(), ['argparse', 'entities', 'linkify-it', 'markdown-it', 'mdurl', 'punycode.js', 'uc.micro', 'ws']);
+  assert.deepEqual(productionDependencyPlan(lock).map(item => item.name).sort(), ['@anthropic-ai/claude-agent-sdk', 'argparse', 'entities', 'linkify-it', 'markdown-it', 'mdurl', 'punycode.js', 'uc.micro', 'ws']);
   const names = distributionDependencyEntries(lock).map(([name]) => name);
   assert.ok(names.includes('node_modules/mermaid'));
   assert.ok(names.includes('node_modules/pdfjs-dist'));
@@ -51,8 +54,8 @@ test('cropped real modules run WebSocket, Node Markdown imports and browser Mark
   await fs.mkdir(path.join(root, 'node_modules/ws/demo'));
   await fs.writeFile(path.join(root, 'node_modules/ws/demo/unused.js'), 'throw Error("demo must not ship")');
   const receipt = await copyProductionDependencies({ sourceRoot: root, destination: output });
-  assert.equal((await assertProductionDependencies({ sourceRoot: root, nodeModules: output, receipt })).packages, 8);
-  assert.equal((await assertProductionDependencies({ sourceRoot: '/nonexistent-build-copy', expectedLockSHA256: receipt.lockSHA256, nodeModules: output, receipt })).packages, 8);
+  assert.equal((await assertProductionDependencies({ sourceRoot: root, nodeModules: output, receipt })).packages, 9);
+  assert.equal((await assertProductionDependencies({ sourceRoot: '/nonexistent-build-copy', expectedLockSHA256: receipt.lockSHA256, nodeModules: output, receipt })).packages, 9);
   await assert.rejects(assertProductionDependencies({ expectedLockSHA256: '0'.repeat(64), nodeModules: output, receipt }), /does not match the lockfile/);
   assert.ok(!Object.keys(receipt.files).some(name => /\.map$|\.d\.[cm]?ts$|\/demo\/|\/test\/|\/bin\//.test(name)));
   assert.ok(!Object.keys(receipt.files).some(name => name.startsWith('mermaid/')));
@@ -62,6 +65,8 @@ test('cropped real modules run WebSocket, Node Markdown imports and browser Mark
     import {readFile} from 'node:fs/promises';
     import {createRequire} from 'node:module';
     import vm from 'node:vm';
+    import { forkSession } from '@anthropic-ai/claude-agent-sdk';
+    assert.equal(typeof forkSession, 'function');
     import WebSocket, {WebSocketServer} from 'ws';
     import MarkdownIt from 'markdown-it';
     const require=createRequire(import.meta.url);
@@ -81,6 +86,27 @@ test('cropped real modules run WebSocket, Node Markdown imports and browser Mark
   assert.equal(result.error, undefined);
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /cropped service modules ready/);
+});
+
+test('the packaged fork worker can create a native Claude branch outside the source tree without SDK peers or CLI binaries', async t => {
+  const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'co2-packaged-fork-')));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const service = path.join(home, 'service'), config = path.join(home, '.claude');
+  const cwd = path.join(home, 'project'), id = randomUUID();
+  const dir = path.join(config, 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));
+  await fs.mkdir(dir, { recursive: true }); await fs.mkdir(cwd);
+  const original = JSON.stringify({ uuid: randomUUID(), parentUuid: null, type: 'user', sessionId: id, cwd,
+    isSidechain: false, timestamp: new Date().toISOString(), message: { role: 'user', content: 'Packaged fork fixture' } }) + '\n';
+  await fs.writeFile(path.join(dir, id + '.jsonl'), original);
+  await copyServiceSources((await publicSource()).contents, service);
+  await copyProductionDependencies({ sourceRoot: project, destination: path.join(service, 'node_modules') });
+  const result = spawnSync(process.execPath, [path.join(service, 'lib/claude-code-fork.mjs'), id],
+    { cwd, env: { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: config, ...(process.platform === 'win32' && { SystemRoot: process.env.SystemRoot }) },
+      encoding: 'utf8', timeout: 15000 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^[0-9a-f-]{36}$/); assert.notEqual(result.stdout, id);
+  assert.match(await fs.readFile(path.join(dir, result.stdout + '.jsonl'), 'utf8'), /Packaged fork fixture/);
+  assert.equal(await fs.readFile(path.join(dir, id + '.jsonl'), 'utf8'), original);
 });
 
 test('package and receipt validation reject unreviewed versions, missing runtime files and stale locks', async t => {

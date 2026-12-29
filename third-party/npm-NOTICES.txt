@@ -34,6 +34,16 @@ SOFTWARE.
 
 
 ========================================================================
+@anthropic-ai/claude-agent-sdk@0.3.357 (SEE LICENSE IN README.md)
+https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-0.3.357.tgz
+Integrity: sha512-ToJ7vOvah9x9ZklHULF+sAVbiNWy9pMh7k5eAatQN2L/3Twbic3J6/CQT0C4K+EFWI0HOO312r1O9u849uOHYA==
+
+
+--- LICENSE.md ---
+© Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements outlined here: https://code.claude.com/docs/en/legal-and-compliance.
+
+
+========================================================================
 @braintree/sanitize-url@7.1.2 (MIT)
 https://registry.npmjs.org/@braintree/sanitize-url/-/sanitize-url-7.1.2.tgz
 Integrity: sha512-jigsZK+sMF/cuiB7sERuo9V7N9jx+dhmHHnQyDSVdpZwVutaBu7WvNYqMDLSgFgfB30n452TP3vjDAvFC973mA==

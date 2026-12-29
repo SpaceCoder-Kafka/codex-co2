@@ -563,7 +563,7 @@ internal sealed class ManagerWindow : Form
         var origin = manager!.GetLeftPart(UriPartial.Authority);
         var script = "(() => { if (window !== window.top || location.origin !== " + JsonSerializer.Serialize(origin) + ") return; "
             + "const post=(channel,body)=>window.chrome.webview.postMessage({channel,body}); "
-            + "window.webkit={messageHandlers:{copyInvite:{postMessage:body=>post('copyInvite',body)},languagePreference:{postMessage:body=>post('languagePreference',body)},appUpdates:{postMessage:body=>post('appUpdates',body)},diagnosticLogs:{postMessage:body=>post('diagnosticLogs',body)}}}; "
+            + "window.webkit={messageHandlers:{apiProject:{postMessage:body=>post('apiProject',body)},copyInvite:{postMessage:body=>post('copyInvite',body)},languagePreference:{postMessage:body=>post('languagePreference',body)},appUpdates:{postMessage:body=>post('appUpdates',body)},diagnosticLogs:{postMessage:body=>post('diagnosticLogs',body)}}}; "
             + "window.co2Language=" + JsonSerializer.Serialize(language) + ";window.co2AppInfo=" + JsonSerializer.Serialize(AppInfo()) + ";"
             + "window.co2UpdateState=" + JsonSerializer.Serialize(updates.State) + "; })();";
         await view.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(script);
@@ -583,6 +583,13 @@ internal sealed class ManagerWindow : Form
                 if (ok) { try { Clipboard.SetText(link); } catch { ok = false; } }
                 if (id.Length > 0 && id.Length <= 64)
                     await Script("window.co2InviteCopyResult?.(" + JsonSerializer.Serialize(new { requestId = id, ok }) + ")");
+            }
+            else if (channel.GetString() == "apiProject" && Policy.SameOrigin(owner, e.Source)
+                && body.ValueKind == JsonValueKind.String && body.GetString() == "choose")
+            {
+                using var picker = new FolderBrowserDialog { ShowNewFolderButton = false };
+                if (picker.ShowDialog(this) == DialogResult.OK && Policy.SameOrigin(owner, view.Source?.AbsoluteUri))
+                    await Script("window.co2ApiProjects?.(" + JsonSerializer.Serialize(new[] { picker.SelectedPath }) + ")");
             }
             else if (channel.GetString() == "diagnosticLogs" && Policy.SameOrigin(owner, e.Source) && Policy.DiagnosticsRequest(body, out var requestId))
             {

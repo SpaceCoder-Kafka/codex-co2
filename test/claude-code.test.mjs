@@ -22,8 +22,11 @@ import { openHostSession, listProviderSessions } from '../lib/host-session.mjs';
 import { createClaudeCodeProvider, CLAUDE_CODE_CAPABILITIES, CLAUDE_CODE_SESSION_CAPABILITIES } from '../lib/claude-code-provider.mjs';
 import { runHook, FORWARD_DENIED } from '../lib/claude-code-hook.mjs';
 import { withHostProviders } from '../lib/host-sources.mjs';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import { createClaudeFork } from '../lib/claude-code-fork.mjs';
 import { hostProviderContract } from './helpers/host-contract.mjs';
+import { withProviderApi } from './helpers/share-api.mjs';
 
 // Synthetic Claude Code registry, transcript and local socket fixtures only.
 // Nothing here starts Claude Code, reads the real ~/.claude or calls a model.
@@ -147,7 +150,8 @@ test('native image formats keep their bytes and reject noncanonical base64', () 
 });
 
 function claudeHome(t, { status = 'idle', peerProtocol = 1 } = {}) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'co2-cc-'));
+  // The SDK keys project storage by the canonical working directory.
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'co2-cc-')));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const sessionId = randomUUID(), cwd = path.join(home, 'project dir');
   const socket = path.join(home, 's.sock');
@@ -327,11 +331,11 @@ test('a Claude Code title comes from a rename, then its AI title, then a real re
 });
 
 // A hub plus the Claude Code provider in registry mode, over the real protocol.
-async function claudeProvider(t, h, { dirs = [h.home], desktopDirs = [] } = {}) {
+async function claudeProvider(t, h, { dirs = [h.home], desktopDirs = [], forker } = {}) {
   const runtimeDir = path.join(h.home, '.coop');
   fs.mkdirSync(runtimeDir, { mode: 0o700 });
   const hub = createHostHub({ runtimeDir }); await hub.ready;
-  const provider = createClaudeCodeProvider({ dirs, desktopDirs, runtimeDirs: [runtimeDir], pollMs: 20 }).start();
+  const provider = createClaudeCodeProvider({ dirs, desktopDirs, runtimeDirs: [runtimeDir], pollMs: 20, forker }).start();
   t.after(async () => { provider.stop(); await hub.close(); });
   const connection = await until(() => hub.providers()[0], 'Claude Code provider');
   return { hub, provider, connection, runtimeDir };
@@ -679,3 +683,129 @@ test('Co² prefers the session\'s own plugin over the general provider', { skip:
   assert.equal(session.connection.instance.id, h.sessionId);
 });
 
+
+async function claudeForkFixture(t) {
+  const h = claudeHome(t);
+  fs.mkdirSync(h.cwd);
+  const userId = randomUUID();
+  const entry = { sessionId: h.sessionId, cwd: h.cwd, version: '2.1.341', isSidechain: false, userType: 'external', timestamp: new Date().toISOString() };
+  const original = line({ ...entry, parentUuid: null, type: 'user', uuid: userId,
+    message: { role: 'user', content: [{ type: 'text', text: 'Fork this question' }, nativeImage()] } })
+    + line({ ...entry, parentUuid: userId, type: 'assistant', uuid: randomUUID(),
+      message: { role: 'assistant', type: 'message', id: 'synthetic', content: [{ type: 'text', text: 'Inherited answer' }] } });
+  fs.writeFileSync(h.file, original);
+  const cli = path.join(h.home, 'synthetic-cli'), args = [], childSocket = path.join(h.home, 'fork.sock');
+  const received = posix && await socketServer(t, childSocket);
+  const forker = createClaudeFork({ home: h.home, env: { ...process.env, CLAUDE_CODE_SESSION_ID: 'excluded', NODE_OPTIONS: 'excluded' },
+    resolveCli: async () => cli, async run(file, argv, opts) {
+      assert.equal(opts.env.CLAUDE_CODE_SESSION_ID, undefined);
+      assert.equal(opts.env.NODE_OPTIONS, undefined);
+      assert.equal(opts.env.ANTHROPIC_API_KEY, undefined);
+      assert.equal(opts.env.HOME, h.home);
+      if (file === process.execPath) {
+        assert.equal(opts.env.CLAUDE_CONFIG_DIR, h.home);
+        assert.equal(opts.cwd, h.cwd); assert.equal(argv[1], h.sessionId);
+        return promisify(execFile)(file, argv, opts);
+      }
+      assert.equal(file, cli); args.push(argv);
+      if (argv[0] === '--help') return { stdout: '--bg --resume --fork-session' };
+      assert.equal(opts.cwd, h.cwd);
+      // Simulate the selected child announcing its own background socket.
+      h.register(process.ppid, { sessionId: argv[2], messagingSocketPath: childSocket, kind: 'bg' });
+      return { stdout: '' };
+    } });
+  const { hub, runtimeDir } = await claudeProvider(t, h, { forker });
+  return { hub, runtimeDir, h, args, received, original };
+}
+
+test('the pinned native SDK forks only the selected history and attachments, then the branch uses its own peer socket', async t => {
+  const { hub, h, args, received, original } = await claudeForkFixture(t);
+  const base = withHostProviders({}, hub);
+  const sourceId = 'claude-code:' + h.sessionId, handle = await base.forkSource(sourceId);
+  assert.equal(await handle.project(), h.cwd);
+  assert.deepEqual(await handle.status(), { status: 'native' });
+  assert.deepEqual(args, [['--help']]); assert.deepEqual(fs.readdirSync(path.dirname(h.file)), [path.basename(h.file)]);
+  const target = await handle.create(randomUUID()), id = target.slice('claude-code:'.length);
+  assert.notEqual(target, sourceId);
+  assert.deepEqual(args, [['--help'], ['--bg', '--resume', id]]);
+  const branch = path.join(path.dirname(h.file), id + '.jsonl');
+  const copied = fs.readFileSync(branch, 'utf8').trim().split('\n').map(JSON.parse).filter(m => ['user', 'assistant'].includes(m.type));
+  assert.deepEqual(copied.map(m => m.type), ['user', 'assistant']);
+  assert.ok(copied.every(m => m.forkedFrom.sessionId === h.sessionId && m.sessionId === id));
+  assert.deepEqual(copied[0].message.content[1], nativeImage());
+  assert.equal(fs.readFileSync(h.file, 'utf8'), original);
+  assert.equal((await readClaudeSessions({ dirs: [h.home] })).some(s => s.sessionId === id), false);
+  if (!posix) return; // Windows delivery needs the child's own plugin.
+  const live = await (await base.selectThread(target, { forkTarget: true })).openHostSession();
+  const history = await live.read();
+  assert.match(JSON.stringify(history), /Inherited answer/);
+  const image = history.turns.flatMap(turn => turn.items).flatMap(item => item.attachments ?? [])[0];
+  assert.ok(image); assert.deepEqual((await live.readAttachment(image.ref)).bytes, PNG);
+  fs.appendFileSync(h.file, human(randomUUID(), 'Later source question'));
+  assert.doesNotMatch(JSON.stringify(await live.read()), /Later source question/);
+  assert.deepEqual(received, [], 'creating the fork never submits user input');
+  await live.deliver({ text: 'Branch only', author: { name: 'Owner', role: 'agent' }, deliveryId: randomUUID() });
+  await until(() => received.length);
+  assert.match(received[0].message.content, /Branch only/);
+  assert.doesNotMatch(fs.readFileSync(h.file, 'utf8'), /Branch only/); await live.close();
+});
+
+test('Claude fork capability checks reject busy, closed, incompatible and CLI-less sessions before mutation', async t => {
+  const h = claudeHome(t);
+  let available = false;
+  const { hub } = await claudeProvider(t, h, { forker: { available: () => available, create: () => assert.fail('no fork') } });
+  const sourceFor = withHostProviders({}, hub).forkSource;
+  const handle = await sourceFor('claude-code:' + h.sessionId);
+  assert.deepEqual(await handle.status(), { status: 'unavailable', reason: 'cli' });
+  available = true;
+  assert.deepEqual(await handle.status(), { status: 'unavailable', reason: 'workspace' });
+  await assert.rejects(handle.create(randomUUID()), { outcome: 'notSubmitted' });
+  fs.mkdirSync(h.cwd);
+  assert.deepEqual(await handle.status(), { status: 'native' });
+  for (const [values, reason] of [[{ status: 'running' }, 'busy'], [{ status: 'waiting' }, 'busy'], [{ peerProtocol: 9 }, 'version']]) {
+    h.register(process.pid, values);
+    assert.deepEqual(await handle.status(), { status: 'unavailable', reason });
+    await assert.rejects(handle.create(randomUUID()), { outcome: 'notSubmitted' });
+  }
+  assert.equal((await (await sourceFor('claude-code:' + randomUUID())).status()).reason, 'closed');
+});
+
+test('unavailable CLI, malformed child ID and a failed launch never resume the original or run a prompt', async () => {
+  const source = { cwd: os.tmpdir(), configDir: os.tmpdir(), sessionId: randomUUID() };
+  const child = randomUUID();
+  const launches = [];
+  let stdout = source.sessionId;
+  const forker = createClaudeFork({ home: os.tmpdir(), resolveCli: () => path.join(os.tmpdir(), 'synthetic-cli'), async run(file, args) {
+    if (args[0] === '--help') return { stdout: '--bg --resume --fork-session' };
+    if (file === process.execPath) return { stdout };
+    launches.push(args); throw Error('launch failed');
+  } });
+  assert.equal(await forker.available(), true);
+  await assert.rejects(forker.create(source, () => false), { outcome: 'notSubmitted' });
+  await assert.rejects(forker.create(source, () => true), { code: 'fork_unconfirmed' });
+  stdout = child;
+  assert.equal(await forker.create(source, () => true), child);
+  assert.deepEqual(launches, [['--bg', '--resume', child]]);
+  assert.equal(await createClaudeFork({ resolveCli: () => null }).available(), false);
+});
+
+test('the share API forks via the real Claude SDK and reads a reply over a synthetic background channel', { skip: !posix }, async t => {
+  const { hub, runtimeDir, h, args, received, original } = await claudeForkFixture(t);
+  await withProviderApi(t, { hub, runtimeDir, cwd: h.cwd, sessionId: h.sessionId, agent: 'claude-code' },
+    async ({ guest, room, rejoin }) => {
+      const branchId = args[1][2], file = path.join(path.dirname(h.file), branchId + '.jsonl');
+      assert.equal(room.threadId, 'claude-code:' + branchId);
+      assert.notEqual(branchId, h.sessionId);
+      assert.match(JSON.stringify(guest.snapshot()), /Inherited answer/);
+      assert.ok(guest.snapshot().items.some(item => item.images?.length));
+      guest.send({ type: 'proposal', requestId: randomUUID(), text: 'Follow up on Claude API fork' });
+      const sent = await until(() => received[0], 'branch peer socket');
+      assert.match(sent.message.content, /Follow up on Claude API fork/);
+      await recordDelivery({ file }, received)(sent.msg_id);
+      const answered = visitor => visitor.snapshot()?.items.some(item => item.text === 'Synthetic follow-up');
+      await until(() => answered(guest), 'Claude API follow-up');
+      assert.ok(answered(await rejoin()));
+      assert.equal(args.filter(argv => argv[0] === '--bg').length, 1);
+      assert.equal(fs.readFileSync(h.file, 'utf8'), original);
+    });
+});

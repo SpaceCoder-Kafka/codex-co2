@@ -323,3 +323,40 @@ test('bridge upgrade errors preserve their specific code for the authenticated m
   assert.deepEqual(diagnostics, [{ event: 'operation-failure', operation: 'reconnect-desktop', code: 'DESKTOP_BRIDGE_UPDATE_FAILED' }]);
   assert.doesNotMatch(JSON.stringify({ messages, diagnostics }), /NEVER_LOG_UPGRADE_DETAILS/);
 });
+
+test('manager retries require an explicit flag to open the bridge and report actual connection state', async t => {
+  const calls = [];
+  let state = 'retrying';
+  const owner = await startOwner({ ownerDir: new URL('../owner', import.meta.url).pathname, registrationSecret: secret(),
+    getDesktopConnection: () => ({ transport: 'desktop-app-tools', connected: false, state }),
+    reconnectDesktop: async intent => { calls.push(intent); return intent.openBridge; } });
+  t.after(() => owner.close());
+  const ws = new WebSocket(owner.baseUrl.replace('http:', 'ws:') + '/owner', { origin: owner.baseUrl });
+  t.after(() => ws.terminate());
+  const messages = [];
+  ws.on('message', bytes => messages.push(JSON.parse(bytes)));
+  await once(ws, 'open');
+  ws.send(JSON.stringify({ type: 'auth', token: new URLSearchParams(new URL(owner.url).hash.slice(1)).get('owner') }));
+  await until(() => messages.some(m => m.type === 'state'));
+  const results = () => messages.filter(m => m.type === 'desktop-result');
+  ws.send(JSON.stringify({ type: 'reconnect-desktop', openBridge: 'true' }));
+  await until(() => messages.some(m => m.type === 'error'));
+  assert.equal(calls.length, 0);
+  ws.send(JSON.stringify({ type: 'reconnect-desktop' }));
+  await until(() => results().length === 1);
+  assert.equal(results()[0].connected, false);
+  ws.send(JSON.stringify({ type: 'reconnect-desktop', openBridge: true }));
+  await until(() => messages.filter(m => m.type === 'error').length === 2);
+  assert.equal(calls.length, 1);
+  state = 'connect-required';
+  ws.send(JSON.stringify({ type: 'reconnect-desktop', openBridge: true }));
+  await until(() => results().length === 2);
+  assert.equal(results()[1].connected, true);
+  const returnThreadId = '00000000-0000-4000-8000-000000000001';
+  ws.send(JSON.stringify({ type: 'reconnect-desktop', returnThreadId }));
+  ws.send(JSON.stringify({ type: 'reconnect-desktop', openBridge: true, returnThreadId: 'codex://threads/other' }));
+  await until(() => messages.filter(m => m.type === 'error').length === 4);
+  ws.send(JSON.stringify({ type: 'reconnect-desktop', openBridge: true, returnThreadId }));
+  await until(() => results().length === 3);
+  assert.deepEqual(calls, [{ openBridge: false }, { openBridge: true }, { openBridge: true, returnThreadId }]);
+});

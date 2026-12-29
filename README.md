@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.7.5"><img src="https://img.shields.io/badge/release-v0.7.5-2563eb" alt="发布版本 v0.7.5"></a>
+  <a href="https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.8.0"><img src="https://img.shields.io/badge/release-v0.8.0-2563eb" alt="发布版本 v0.8.0"></a>
   <img src="https://img.shields.io/badge/host-macOS%20%7C%20Windows-555555" alt="分享者：macOS 或 Windows">
   <img src="https://img.shields.io/badge/guest-any%20browser-2563eb" alt="协作者：任意浏览器">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e" alt="许可：MIT"></a>
@@ -32,7 +32,7 @@ brew tap SpaceCoder-Kafka/tap && brew install --cask SpaceCoder-Kafka/tap/codex-
 2. 选择「公网访问」或「仅限内网」，生成邀请后私下发给同事，同一会话可同时使用两种邀请。
 3. 默认由你批准同事加入。对方用浏览器打开即可，无需安装，也无需登录 Codex。
 
-需要 DMG 或 Windows 版本？请从 [Releases](https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.7.5) 下载（macOS 包未经公证，Windows 包未签名，首次打开需确认）。连接、附件等细节见[使用指南](docs/guide.md)。
+需要 DMG 或 Windows 版本？请从 [Releases](https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.8.0) 下载（macOS 包未经公证，Windows 包未签名，首次打开需确认）。连接、附件等细节见[使用指南](docs/guide.md)。
 
 **如果 Co² 对你的团队有帮助，欢迎点一个 ⭐，让更多 Codex 用户发现它。**
 
@@ -82,7 +82,9 @@ flowchart LR
   H -. "或仅内网（HTTP）" .-> G
 ```
 
-Co² 接入你已经打开的 Codex Desktop，不会重启、修补或替换它；接口不兼容时直接停止接入。只共享你选中的那条会话，协作者的消息进入原会话，Agent 始终在你的电脑上运行。
+Co² 接入你已经打开的 Codex Desktop，不会重启、修补或替换它，接口不兼容时直接停止接入。正常分享时追问进入原会话，选用 [Fork 分享](docs/guide.md#fork-分享) 可把追问留在共享分支，Agent 始终在你的电脑上运行。
+
+内网工具可用[内网分享 API](docs/guide.md#内网分享-api) 按原生会话 ID 获取一次性邀请，从执行记录打开专属 Fork 并追问。
 
 ## 安全要点
 

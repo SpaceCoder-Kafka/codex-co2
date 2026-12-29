@@ -48,6 +48,10 @@ internal static class PlatformBridge
                     FindDesktopPackage(requireRunning: args[2] == "running"); return 0;
                 case "claude-resume" when args.Length == 4:
                     ResumeClaude(args[2], args[3]); WriteJson(new { ok = true }); return 0;
+                case "api-certificate" when args.Length == 3:
+                    // The parent reads this once over its private stdout pipe.
+                    var (cert, key) = Policy.CreateApiCertificate(args[2]);
+                    WriteJson(new { ok = true, cert, key }); return 0;
                 case "check-path" when args.Length == 4:
                     CheckPath(args[2], args[3]); WriteJson(new { ok = true }); return 0;
                 case "secure-directory" when args.Length == 3:

@@ -6,6 +6,7 @@ import vm from 'node:vm';
 import MarkdownIt from 'markdown-it';
 import { ensureWebAssets } from '../scripts/build-web.mjs';
 import { e2ee } from '../lib/e2ee.mjs';
+import { historyView } from '../lib/history-view.mjs';
 
 // Exercise the real browser script with synthetic UI/transport only. These tests
 // establish rendering decisions, not mobile browser layout or live transport.
@@ -36,6 +37,9 @@ class Element {
   get nodeType() { return this.tag === '#text' ? 3 : 1; }
   get parentElement() { return this.parentNode; }
   closest(selector) {
+    if (selector === 'a, button, input, video, audio, [draggable=true]') {
+      return selector.split(', ').includes(this.tag) || this.draggable ? this : this.parentNode?.closest(selector);
+    }
     assert.equal(selector, '.code-block > pre');
     return this.tag === 'pre' && this.parentNode?.className === 'code-block' ? this : this.parentNode?.closest(selector);
   }
@@ -90,7 +94,7 @@ function nodesByClass(node, name) {
   return [...(node.className?.split(' ').includes(name) ? [node] : []), ...node.children.flatMap(child => nodesByClass(child, name))];
 }
 
-function browser({ storage = new Map(), persistentStorage = new Map(), storageBlocked = false, sessionStorageBlocked = false, viewport = null, notification = null, focused = true, markdown = false, inlineScript, inviteRecovery = false, previewLoader = undefined, ResizeObserver,
+function browser({ prerendering = false, historyState = null, storage = new Map(), persistentStorage = new Map(), storageBlocked = false, sessionStorageBlocked = false, viewport = null, notification = null, focused = true, markdown = false, inlineScript, inviteRecovery = false, previewLoader = undefined, ResizeObserver,
   invitation: requestedInvitation = `#room=synthetic-room&invite=${'x'.repeat(43)}`, rawInvitation = false, e2eeLoaded = true } = {}) {
   const invitation = rawInvitation ? requestedInvitation : withKey(requestedInvitation);
   const urls = { created: [], revoked: [] };
@@ -159,7 +163,8 @@ function browser({ storage = new Map(), persistentStorage = new Map(), storageBl
   };
   const documentListeners = new Map();
   const selection = {
-    removeAllRanges() { this.rangeCount = 0; },
+    get isCollapsed() { return this.anchorNode === this.focusNode && this.anchorOffset === this.focusOffset; },
+    removeAllRanges() { this.rangeCount = 0; this.anchorNode = this.focusNode = null; },
     addRange(range) { this.setBaseAndExtent(range.node, 0, range.node, range.node.childNodes.length); },
     getRangeAt() { return { startContainer: this.backwards ? this.focusNode : this.anchorNode }; },
     setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
@@ -170,7 +175,7 @@ function browser({ storage = new Map(), persistentStorage = new Map(), storageBl
     getSelection: () => selection,
     createRange: () => ({ selectNodeContents(node) { this.node = node; } }),
     body: new Element('body'), documentElement: new Element('html'),
-    visibilityState: 'visible', hasFocus: () => focused,
+    prerendering, visibilityState: 'visible', hasFocus: () => focused,
     addEventListener(name, listener) { documentListeners.set(name, listener); },
     getElementById(id) { assert.ok(elements[id], `Missing HTML element: ${id}`); return elements[id]; },
     createElement: tag => new Element(tag),
@@ -188,6 +193,7 @@ function browser({ storage = new Map(), persistentStorage = new Map(), storageBl
   };
   class ClockDate extends Date { static now() { return clockNow; } }
   const context = { Date: ClockDate,
+    clearTimeout: id => timers.delete(id),
     URLSearchParams, URL: PreviewURL, WebSocket: Socket, crypto: webcrypto, Uint8Array, Blob, TextDecoder, atob, btoa,
     document,
     window: {
@@ -195,7 +201,8 @@ function browser({ storage = new Map(), persistentStorage = new Map(), storageBl
       ...(viewport ? { visualViewport: viewport } : {}),
       ...(notification ? { Notification: notification } : {}),
       location, focus() {}, co2PreviewLoader: previewLoader, ...(e2eeLoaded ? { Co2E2EE: e2ee } : {}),
-      history: { replaceState(_state, _title, url) {
+      history: { state: historyState, replaceState(state, _title, url) {
+        this.state = state;
         const next = new URL(url, location.href);
         location.href = next.href; location.hash = next.hash;
       } },
@@ -247,6 +254,7 @@ function browser({ storage = new Map(), persistentStorage = new Map(), storageBl
       return socket;
     },
     messages() { return elements.messages.children.map(article => article.children[1].textContent); },
+    activate() { document.prerendering = false; documentListeners.get('prerenderingchange')?.(); },
     visibility(state) { document.visibilityState = state; documentListeners.get('visibilitychange')?.(); },
     navigateHash(hash) { location.hash = hash; windowListeners.get('hashchange')?.(); },
     get reloadCount() { return reloadCount; },
@@ -876,6 +884,152 @@ test('the guest sees and clears the host approval indicator without submit contr
   assert.equal(status.dataset.approvalPending, 'false');
   update({ revision: 2, status: 'idle' });
   assert.equal(status.textContent, 'Agent 空闲', 'snapshots from an older host still render');
+});
+
+test('native notices explain a quota failure without an assistant message and keep missing reasons concise', () => {
+  const page = browser({ markdown: true }), socket = page.join(), { messages } = page.elements;
+  const turnId = 'a'.repeat(64), text = '已达到使用额度上限。\n请在 15:00 后重试。<b>原文</b>';
+  const update = (items, notices) => socket.receive({ type: 'data', payload: { type: 'snapshot', status: 'idle', items, notices } });
+  update([{ ...prompt, turnId, turnStatus: 'failed', turnDurationMs: 2050 }], [
+    { turnId, kind: 'failed', text }, { turnId, itemId: 'a', kind: 'tool', text: '工具详情不属于整轮' },
+    { turnId: 'b'.repeat(64), kind: 'failed', text: '未展示的另一轮' },
+  ]);
+  assert.equal(nodesByClass(messages, 'turn-duration')[0].textContent, '用时 2s · 失败');
+  assert.equal(nodesByClass(messages, 'turn-reason')[0].textContent, text);
+  assert.equal(nodesByClass(messages, 'turn-reason-toggle').length, 0);
+  assert.doesNotMatch(messages.textContent, /工具详情|另一轮/);
+  update([{ ...prompt, turnId, turnStatus: 'failed' }], [{ turnId, kind: 'failed' }]);
+  assert.equal(messages.children.at(-1).textContent, '失败');
+  assert.equal(nodesByClass(messages, 'turn-reason').length, 0);
+  update([{ ...prompt, turnId, turnStatus: 'interrupted' }]);
+  assert.equal(messages.children.at(-1).textContent, '已中断');
+  update([], [{ kind: 'failed', turnId, empty: true, text }]);
+  assert.equal(page.elements['empty-state'].hidden, true);
+  assert.equal(messages.textContent, '失败' + text);
+  update([], [{ kind: 'failed', turnId, empty: true, text, truncated: true }]);
+  assert.match(messages.textContent, /提示已截断/);
+  update([], []);
+  assert.equal(page.elements['empty-state'].hidden, false);
+  assert.equal(messages.textContent, '');
+});
+
+test('native pause overrides a generic failure outside collapsed work and retains its independent disclosure', () => {
+  const page = browser(), socket = page.join(), { messages } = page.elements;
+  const turnId = 'b'.repeat(64), first = '此操作可能会授予管理员权限。', text = first + '\n' + '请先核查权限。'.repeat(12);
+  const update = () => socket.receive({ type: 'data', payload: { type: 'snapshot', status: 'idle',
+    items: [{ ...prompt, turnId, turnStatus: 'failed' },
+      { id: 'work', turnId, role: 'assistant', phase: 'commentary', text: '执行过程说明' }],
+    notices: [{ turnId, kind: 'paused', text }] } });
+  update();
+  const toggle = () => nodesByClass(messages, 'turn-reason-toggle')[0];
+  assert.equal(nodesByClass(messages, 'work-summary')[0]['aria-expanded'], 'false');
+  assert.equal(nodesByClass(messages, 'turn-reason')[0].parentNode, messages);
+  assert.match(messages.textContent, /已暂停 · 待核查/);
+  assert.equal(page.elements['agent-status'].textContent, 'Codex 已暂停 · 待核查');
+  assert.doesNotMatch(messages.textContent, /失败|执行过程说明|请先核查权限/);
+  assert.equal(nodesByClass(messages, 'turn-reason')[0].firstElementChild.textContent, first);
+  assert.equal(toggle()['aria-expanded'], 'false');
+  toggle().click(); update();
+  assert.equal(toggle()['aria-expanded'], 'true');
+  assert.equal(nodesByClass(messages, 'turn-reason')[0].firstElementChild.textContent, text);
+  toggle().click();
+  assert.doesNotMatch(messages.textContent, /请先核查权限/);
+  assert.deepEqual(socket.sent.map(message => message.type), ['join', 'snapshot-request']);
+});
+
+test('native live notices disappear on recovery and disconnect without replacing connection or host approval status', () => {
+  const page = browser(), socket = page.join(), { messages, 'agent-status': status, 'connection-label': connection } = page.elements;
+  const turnId = 'b'.repeat(64), old = { turnId: 'a'.repeat(64), kind: 'failed', text: '历史异常', empty: true, beforeTurnId: turnId };
+  const retry = { kind: 'retrying', text: '原生重试提示', retryAt: '2026-12-25T15:00:00Z', turnId };
+  const update = (signal, extras) => socket.receive({ type: 'data', payload: { type: 'snapshot', status: 'running', revision: 1,
+    items: [{ ...prompt, turnId, turnStatus: 'running' }], notices: signal ? [old, signal] : [old], ...extras } });
+  update(retry);
+  assert.equal(connection.textContent, '已连接');
+  assert.equal(status.textContent, 'Codex 正在重试');
+  assert.match(messages.textContent, /^失败历史异常.*正在重试原生重试提示.*2026-12-25T15:00:00Z/s);
+  update();
+  assert.equal(status.textContent, 'Agent 执行中');
+  assert.doesNotMatch(messages.textContent, /重试|2026/);
+  update({ kind: 'waitingForInput' });
+  assert.equal(status.textContent, 'Codex 等待分享方答复');
+  update(null, { approvalPending: true });
+  assert.equal(status.textContent, 'Codex 等待工具审批');
+  update({ kind: 'paused', text: '人工核查提示' });
+  assert.match(status.textContent, /已暂停/);
+  socket.receive({ type: 'offline' });
+  assert.equal(status.textContent, '分享者离线');
+  assert.match(messages.textContent, /历史异常/);
+  assert.doesNotMatch(messages.textContent, /已暂停|核查/);
+  update(retry, { status: 'offline' });
+  assert.doesNotMatch(messages.textContent, /重试/);
+  update(retry); socket.close();
+  assert.equal(status.hidden, true);
+  assert.doesNotMatch(messages.textContent, /重试/);
+  assert.match(messages.textContent, /历史异常/);
+});
+
+test('native notice pages use sealed versioned UTF-16 offsets and discard stale or mismatched replies', () => {
+  const page = browser(), socket = page.join(), { messages } = page.elements;
+  const turnId = 'a'.repeat(64), ref = 'b'.repeat(64), version = 'c'.repeat(64);
+  const text = '原生提示🕰️', tail = '补'.repeat(20000) + '充', totalChars = text.length + tail.length;
+  const update = fields => socket.receive({ type: 'data', payload: { type: 'snapshot', status: 'idle', capabilities: ['notice-pages'],
+    items: [{ ...prompt, turnId }], notices: [{ kind: 'failed', turnId, text, ref, version, totalChars, ...fields }] } });
+  const read = () => nodesByClass(messages, 'turn-reason-toggle')[0].click();
+  const respond = (req, text, extra) => socket.receive({ type: 'data', payload: { ...req, type: 'notice-page', totalChars, text, ...extra } });
+  update();
+  assert.equal(socket.sent.some(frame => frame.type === 'notice-request'), false);
+  read();
+  const req = socket.sent.at(-1);
+  assert.deepEqual(req, { type: 'notice-request', requestId: req.requestId, ref, version, offset: text.length, limit: 20000 });
+  assert.equal(socket.frames.at(-1).type, 'sealed');
+  update();
+  respond(req, tail.slice(0, 20000));
+  const req2 = socket.sent.at(-1);
+  assert.equal(req2.offset, text.length + 20000);
+  assert.notEqual(req.requestId, req2.requestId);
+  respond(req2, tail.slice(20000));
+  assert.equal(nodesByClass(messages, 'turn-reason')[0].firstElementChild.textContent, text + tail);
+  read();
+  assert.doesNotMatch(messages.textContent, /补充/);
+  update({ version: 'd'.repeat(64) }); read();
+  const stale = socket.sent.at(-1);
+  update({ version: 'e'.repeat(64) }); read();
+  respond(stale, '旧内容');
+  respond(socket.sent.at(-1), '版本冲突', { version });
+  assert.doesNotMatch(messages.textContent, /旧内容|版本冲突/);
+  assert.match(messages.textContent, /暂时无法加载完整提示/);
+  read(); read();
+  socket.receive({ type: 'data', payload: { type: 'notice-unavailable', requestId: socket.sent.at(-1).requestId } });
+  assert.match(messages.textContent, /暂时无法加载完整提示/);
+  read(); read(); page.tick(15000);
+  assert.match(messages.textContent, /暂时无法加载完整提示/);
+  read(); read();
+  socket.receive({ type: 'revoked' });
+  page.tick(15000);
+  assert.equal(messages.textContent, '');
+});
+
+test('native notices from earlier history appear once and recovered transient signals stay gone', async () => {
+  const page = browser(), socket = page.join(), { messages } = page.elements;
+  page.window.Co2Export = { historyView, changed() {}, close() {} };
+  const earlier = { ...prompt, id: 'earlier', text: '较早问题', turnId: 'a'.repeat(64), turnStatus: 'failed' };
+  const latest = { ...prompt, turnId: 'b'.repeat(64), turnStatus: 'completed' };
+  const update = () => socket.receive({ type: 'data', payload: { type: 'snapshot', status: 'idle', historyAvailable: true,
+    historyTruncated: true, items: [latest], notices: [] } });
+  update();
+  const loading = page.elements['history-status'].children[0].onclick();
+  const { historyId } = socket.sent.at(-1);
+  const data = Buffer.from(JSON.stringify({ id: historyId, items: [earlier, latest], notices: [
+    { kind: 'failed', turnId: earlier.turnId, text: '较早失败原因' },
+    { kind: 'paused', turnId: 'c'.repeat(64), empty: true, beforeTurnId: latest.turnId, text: '无正文的历史暂停' },
+    { kind: 'retrying', turnId: latest.turnId, text: '过期重试' },
+  ] })).toString('base64');
+  socket.receive({ type: 'data', payload: { type: 'history-chunk', historyId, index: 0, total: 1, data } });
+  await loading; update();
+  assert.equal(nodesByClass(messages, 'turn-reason').length, 2);
+  assert.match(messages.textContent, /较早问题.*较早失败原因.*无正文的历史暂停.*只回复/s);
+  assert.equal(page.elements['agent-status'].textContent, 'Agent 空闲');
+  assert.doesNotMatch(messages.textContent, /过期重试/);
 });
 
 test('equal revisions still render; older revisions cannot replace a newer reply', () => {
@@ -2441,6 +2595,69 @@ test('overflowing code has a visible scrollbar before any scroll, and fitting co
   assert.equal(bar.hidden, true);
 });
 
+test('a drag survives snapshots before and after the first movement without following new replies', () => {
+  const page = browser({ markdown: true }), socket = page.join();
+  const { messages, conversation } = page.elements;
+  const selection = page.document.getSelection();
+  const text = '上一段\n\n包含截图和原理图。\n\n**检查**通过';
+  snapshot(socket, 1, [reply(text)]);
+  const paragraphs = () => nodesByClass(messages, 'markdown')[0].children;
+  const start = paragraphs()[1].firstElementChild;
+  Object.assign(conversation, { scrollTop: 790, scrollHeight: 1200, clientHeight: 400 });
+  messages.trigger('pointerdown', { isPrimary: true, button: 0, pointerId: 1, target: start.parentElement });
+  selection.setBaseAndExtent(start, 1, start, 1);
+  snapshot(socket, 2, [reply(text + '了')]);
+  assert.equal(paragraphs()[1].firstElementChild, start);
+  selection.setBaseAndExtent(start, 1, paragraphs()[2].children.at(-1), 2);
+  snapshot(socket, 3, [reply(text + '了。')], 'idle');
+  assert.equal(page.elements['agent-status'].textContent, 'Agent 空闲');
+  page.documentEvent('pointerup', { pointerId: 2 });
+  assert.equal(paragraphs()[1].firstElementChild, start);
+  page.documentEvent('pointerup', { pointerId: 1 });
+  assert.notEqual(paragraphs()[1].firstElementChild, start);
+  assert.equal(paragraphs()[2].textContent, '检查通过了。');
+  assert.equal(selection.anchorNode, paragraphs()[1].firstElementChild);
+  assert.equal(selection.focusNode, paragraphs()[2].children.at(-1));
+  assert.deepEqual([selection.anchorOffset, selection.focusOffset], [1, 2]);
+  assert.equal(conversation.scrollTop, 790);
+  assert.equal(page.elements['new-replies-button'].hidden, false);
+  selection.removeAllRanges();
+  snapshot(socket, 4, [reply(text + '了。下一句')]);
+  assert.equal(conversation.scrollTop, conversation.scrollHeight);
+});
+
+test('backward selections follow message IDs across snapshots and clear if an endpoint disappears', () => {
+  const page = browser({ markdown: true }), socket = page.join();
+  const selection = page.document.getSelection();
+  const items = [prompt, reply('开始\n\n**结束**')];
+  const bodies = () => nodesByClass(page.elements.messages, 'markdown');
+  const boldText = () => bodies().at(-1).children[1].children.find(node => node.tag === 'strong').firstElementChild;
+  snapshot(socket, 1, items);
+  selection.setBaseAndExtent(boldText(), 2, bodies()[0].firstElementChild.firstElementChild, 1);
+  snapshot(socket, 2, [{ ...prompt, id: 'earlier' }, ...items]);
+  assert.equal(selection.anchorNode, boldText());
+  assert.equal(selection.focusNode, bodies()[1].firstElementChild.firstElementChild);
+  assert.deepEqual([selection.anchorOffset, selection.focusOffset], [2, 1]);
+  snapshot(socket, 3, [{ ...prompt, id: 'earlier' }, items[1]]);
+  assert.equal(selection.rangeCount, 0);
+});
+
+test('pointer cancellation resumes painting and revocation discards a deferred transcript', () => {
+  const page = browser({ markdown: true }), socket = page.join();
+  const { messages } = page.elements;
+  const press = () => messages.trigger('pointerdown', { isPrimary: true, button: 0, pointerId: 1, target: messages });
+  snapshot(socket, 1, [reply('第一段')]);
+  press();
+  snapshot(socket, 2, [reply('第二段')]);
+  page.documentEvent('pointercancel', { pointerId: 1 });
+  assert.match(messages.textContent, /第二段/);
+  press();
+  snapshot(socket, 3, [reply('第三段')]);
+  socket.receive({ type: 'revoked' });
+  page.documentEvent('pointerup', { pointerId: 1 });
+  assert.equal(messages.textContent, '');
+});
+
 test('code blocks retain independent positions and selected nodes across snapshots and streaming appends', () => {
   const page = browser({ markdown: true }), socket = page.join();
   const text = '~~~\nfirst\n~~~\n\n~~~js\nconst a = 1;';
@@ -2811,4 +3028,42 @@ test('browser previews use no original, re-open with a new read, and remove visi
   update(3, false); assert.doesNotMatch(root.textContent, /only new line/);
   update(4, true); click(); update(5, false); result('late reply');
   assert.doesNotMatch(root.textContent, /late reply/);
+});
+
+test('API invitations open without a recovery probe, and send a separate one-tab proof only inside identity', () => {
+  const storage = new Map(), persistentStorage = new Map();
+  const visit = 'v'.repeat(43), invitation = '#room=api-room&invite=' + 'i'.repeat(43) + '&visit=' + visit;
+  const preview = browser({ invitation, prerendering: true, inviteRecovery: true });
+  assert.equal(preview.sockets.length, 0);
+  preview.activate();
+  assert.equal(preview.sockets.length, 1);
+  const open = (historyState, store = storage) => {
+    const page = browser({ storage: store, persistentStorage, invitation, inviteRecovery: true, historyState });
+    assert.equal(page.sockets.length, 1);
+    const guest = page.sockets[0]; guest.open(); guest.receive({ type: 'pending', guestId: 'api' });
+    assert.equal(guest.identity.visit, visit);
+    assert.equal(guest.identity.name, '访客');
+    assert.match(guest.identity.proof, /^[A-Za-z0-9_-]{43}$/);
+    assert.notEqual(guest.identity.proof, guest.join.sessionId);
+    assert.equal(JSON.stringify(guest.join).includes(visit), false);
+    assert.equal(JSON.stringify([...store.values()]).includes(visit), false);
+    assert.equal(persistentStorage.size, 0);
+    return { guest, page };
+  };
+  const first = open();
+  first.guest.receive({ type: 'admitted', guestId: 'api' });
+  assert.equal(first.page.elements['open-backup'].disabled, true);
+  assert.notEqual(first.page.window.history.state.co2Visit, first.guest.identity.proof);
+  const resumed = open(first.page.window.history.state);
+  assert.equal(resumed.guest.identity.proof, first.guest.identity.proof);
+  const copy = open(null, new Map(storage));
+  assert.notEqual(copy.guest.identity.proof, first.guest.identity.proof);
+  copy.guest.receive({ type: 'denied' });
+  assert.match(copy.page.elements.notice.textContent, /原工具/);
+  assert.equal(copy.page.sockets.length, 1);
+  resumed.guest.receive({ type: 'admitted', guestId: 'api' });
+  resumed.guest.receive({ type: 'data', payload: { type: 'share-paused' } });
+  assert.match(resumed.page.elements.notice.textContent, /原工具/);
+  assert.doesNotMatch(resumed.page.elements.notice.textContent, /备份|恢复/);
+  assert.equal(browser({ invitation: invitation + '&visit=' + visit }).sockets.length, 0);
 });

@@ -3,10 +3,13 @@
 // key `k` is read here and never sent to the relay.
 const fragment = new URLSearchParams(window.location.hash.slice(1));
 // The numeric fallback is a one-time landing route, not a different invitation.
-if (window.location.pathname === '/lan-ip') window.history.replaceState(null, '', '/' + window.location.hash);
+// Keep the IP fallback for a one-time visit. A reload must stay on this
+// origin and navigation entry, even if Bonjour availability changes.
+if (window.location.pathname === '/lan-ip' && !fragment.has('visit')) window.history.replaceState(null, '', '/' + window.location.hash);
 let roomId = fragment.get('room') || '';
 let inviteToken = fragment.get('invite') || '';
 let e2eeKey = fragment.get('k') || '';
+const visit = fragment.get('visit');
 const e2ee = window.Co2E2EE;
 let session = null, handshake = null;
 const validScope = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
@@ -68,6 +71,29 @@ const visitorKey = 'co2.visitor-identity';
 const identitiesKey = 'co2.visitor-identities';
 const validRecovery = value => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
 const newVisitorToken = () => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+// A one-time visit uses a separate, sealed tab proof. The generic visitor
+// ID in the relay join frame cannot be used to claim or resume this visit.
+let visitProof, visitProofKey;
+if (visit !== null) {
+  validInvitation &&= validRecovery(visit) && fragment.getAll('visit').length === 1;
+  if (validInvitation) {
+    visitProof = newVisitorToken();
+    try {
+      // Reload can be reported as a new navigation. Use a non-secret entry
+      // marker, so a fresh link (even with a copy of opener storage) has no
+      // way to select a previously issued proof. Never put the proof in history.
+      let entry = window.history.state?.co2Visit;
+      if (!validRecovery(entry)) {
+        entry = newVisitorToken();
+        window.history.replaceState({ co2Visit: entry }, '', window.location.href);
+      }
+      visitProofKey = 'co2.visit.' + roomId + '.' + entry;
+      const saved = window.sessionStorage?.getItem(visitProofKey);
+      if (validRecovery(saved)) visitProof = saved;
+      else window.sessionStorage?.setItem(visitProofKey, visitProof);
+    } catch { /* A storage-disabled tab can reconnect until it reloads. */ }
+  }
+}
 let visitorToken = newVisitorToken(), savedVisitor = false, joiningByLink = false;
 let recoveryRecord = null;
 let displayName = '';
@@ -81,9 +107,15 @@ let requireApproval = true; // Until the host reports its policy (compatible wit
 let assistantTexts = new Map();
 let contentCapabilities = [], markdownDisposers = [];
 const messageFolds = new Map(), workFolds = new Map();
+let noticeViews = new Map();
 let fitMessageFolds = [], presentationSerial = 0;
+let selectionDrag = null;
 const images = window.createThreadImages?.({ send, canRead: () => canPropose(), capabilities: () => contentCapabilities });
-function clearRichText() { for (const dispose of markdownDisposers) dispose?.(); markdownDisposers = []; fitMessageFolds = []; }
+function clearRichText() {
+  selectionDrag = null;
+  for (const dispose of markdownDisposers) dispose?.();
+  markdownDisposers = []; fitMessageFolds = [];
+}
 function enhanceRichText(node) {
   if (!node.querySelector?.('[data-math], [data-mermaid], code[class]')) return;
   let live = true, cleanup; markdownDisposers.push(() => { live = false; cleanup?.(); });
@@ -209,7 +241,7 @@ function forgetIdentity() {
   ui['manual-recovery'].open = false;
   ui['recovery-code'].type = 'password';
 }
-try {
+if (visit === null) try {
   let tab;
   try { tab = JSON.parse(window.sessionStorage?.getItem(visitorKey) || 'null'); } catch {}
   const saved = storedIdentities().find(sameIdentity)
@@ -340,6 +372,8 @@ function send(message) {
 }
 function endSession() {
   session?.close(); session = null; handshake = null;
+  pauseNotices();
+  noticeViews.clear();
   finishHistory('连接已断开。');
   historyFailure = ''; latestHistoryFrame = loadedHistory = null;
   exportSnapshot = preparedKey = null;
@@ -382,6 +416,7 @@ function disconnect(message) {
   connecting = false;
   admitted = false;
   hostOnline = false;
+  pauseNotices();
   images?.pause(); clearRichText();
   ui['agent-status'].hidden = true;
   ui['sync-label'].textContent = receivedSnapshot ? '已暂停 · 显示上次同步内容' : '尚未同步';
@@ -547,6 +582,10 @@ function setTerminal(message, label, { preserveIdentity = false } = {}) {
   connecting = false;
   admitted = false;
   hostOnline = false;
+  if (visitProofKey) {
+    try { window.sessionStorage?.removeItem(visitProofKey); } catch {}
+    visitProofKey = visitProof = undefined;
+  }
   inviteToken = '';
   roomId = '';
   e2eeKey = '';
@@ -768,6 +807,10 @@ function renderMessage(item, parent) {
   parent.append(article);
 }
 
+const nativeStatus = {
+  failed: '失败', interrupted: '已中断', paused: '已暂停 · 待核查',
+  retrying: '正在重试', waitingForInput: '等待分享方答复',
+};
 function finishedTurnLabel({ turnDurationMs, turnStatus }, fallback = '') {
   let label = fallback;
   if (Number.isFinite(turnDurationMs) && turnDurationMs >= 0) {
@@ -775,12 +818,126 @@ function finishedTurnLabel({ turnDurationMs, turnStatus }, fallback = '') {
     const time = seconds >= 60 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${seconds}s`;
     label = `用时 ${time}`;
   }
-  if (label && turnStatus === 'failed') return `${label} · 失败`;
-  if (label && turnStatus === 'interrupted') return `${label} · 已中断`;
+  if (Object.hasOwn(nativeStatus, turnStatus)) return [label, nativeStatus[turnStatus]].filter(Boolean).join(' · ');
   return label;
 }
 
-function renderTranscript(items, parent) {
+// Pages belong to one sealed snapshot reference and version. Keep only views
+// still present in the transcript. Never splice a late page into a new notice.
+function cancelNoticeRead(view) {
+  window.clearTimeout(view.timer);
+  view.request = null;
+}
+function pauseNotices() {
+  for (const [key, view] of noticeViews) {
+    if (view.request) view.unavailable = true;
+    cancelNoticeRead(view);
+    if (view.live) {
+      view.heading?.remove(); view.body?.remove(); noticeViews.delete(key);
+    } else view.draw?.();
+  }
+}
+function readNoticePage(view) {
+  const { ref, version } = view.notice;
+  view.request = requestId();
+  if (noticeViews.get(view.notice.turnId) === view && canPropose()
+      && send({ type: 'notice-request', requestId: view.request, ref, version, offset: view.text.length, limit: 20000 })) {
+    view.timer = window.setTimeout(() => {
+      cancelNoticeRead(view); view.unavailable = true; view.draw();
+    }, 15000);
+  } else {
+    cancelNoticeRead(view); view.unavailable = true;
+  }
+}
+function receiveNoticePage(page) {
+  if (!page.requestId || !canPropose()) return;
+  const view = [...noticeViews.values()].find(candidate => candidate.request === page.requestId);
+  if (!view) return;
+  cancelNoticeRead(view);
+  const { ref, version, totalChars } = view.notice;
+  if (page.type !== 'notice-page' || page.ref !== ref || page.version !== version || page.totalChars !== totalChars
+      || page.offset !== view.text.length || typeof page.text !== 'string' || !page.text.length
+      || page.text.length > 20000 || page.offset + page.text.length > totalChars) {
+    view.unavailable = true;
+  } else {
+    view.text += page.text;
+    if (view.text.length < totalChars) readNoticePage(view);
+  }
+  view.draw();
+}
+
+function noticePreview(text) {
+  if (text.length <= 80 && text.split('\n', 4).length <= 3) return text;
+  const prefix = text.slice(0, 80).replace(/[\ud800-\udbff]$/, '');
+  const sentence = prefix.match(/^.*?(?:[。！？]|[.!?](?=\s)|\n)/s);
+  return sentence?.[0].trim() || prefix + '…';
+}
+function renderNoticeBody(view) {
+  const { text, retryAt, ref, version, totalChars, truncated } = view.notice;
+  const preview = noticePreview(text);
+  const paged = Number.isSafeInteger(totalChars) && totalChars > text.length && totalChars <= 65536
+    && /^[a-f0-9]{64}$/.test(ref) && /^[a-f0-9]{64}$/.test(version) && contentCapabilities.includes('notice-pages');
+  const body = document.createElement('div'); body.className = 'turn-reason'; body.dataset.kind = view.notice.kind;
+  const message = document.createElement('div'); message.id = `turn-reason-${++presentationSerial}`;
+  const detail = document.createElement('div'); detail.className = 'turn-reason-detail'; detail.setAttribute('role', 'status');
+  const toggle = document.createElement('button'); toggle.type = 'button'; toggle.className = 'turn-reason-toggle';
+  toggle.setAttribute('aria-controls', message.id);
+  view.draw = () => {
+    message.textContent = view.expanded ? view.text : preview;
+    if (retryAt && !message.textContent.includes(retryAt)) message.textContent += (message.textContent ? '\n' : '') + '重试时间 · ' + retryAt;
+    const missing = paged && view.text.length < totalChars;
+    detail.textContent = view.request ? '正在加载…' : view.unavailable || (missing && !canPropose()) ? '暂时无法加载完整提示'
+      : truncated || !paged && totalChars > text.length ? '提示已截断' : '';
+    toggle.disabled = !view.expanded && missing && !canPropose() && preview === text;
+    toggle.setAttribute('aria-expanded', String(!!view.expanded));
+    toggle.textContent = view.expanded ? '收起提示' : '展开完整提示';
+  };
+  toggle.addEventListener('click', () => {
+    view.expanded = !view.expanded;
+    view.unavailable = false;
+    if (!view.expanded) cancelNoticeRead(view);
+    else if (paged && view.text.length < totalChars) readNoticePage(view);
+    view.draw();
+  });
+  body.append(message, detail);
+  if (paged || preview !== text) { view.toggle = toggle; body.append(toggle); }
+  view.draw();
+  return body;
+}
+
+function prepareNotices(notices, turnMetadata) {
+  const before = new Map(), views = new Map();
+  let current;
+  for (const signal of notices) {
+    if (!signal || signal.itemId || !Object.hasOwn(nativeStatus, signal.kind)) continue;
+    const { kind, turnId, beforeTurnId, ref, version, totalChars, truncated } = signal;
+    if (views.has(turnId) || turnId !== undefined && !/^[a-f0-9]{64}$/.test(turnId)) continue;
+    const metadata = turnMetadata.get(turnId);
+    if (turnId && !metadata && !signal.empty) continue;
+    if (beforeTurnId !== undefined && !turnMetadata.has(beforeTurnId)) continue;
+    const live = !turnId || ['waitingForInput', 'retrying'].includes(signal.kind)
+      || signal.kind === 'paused' && metadata?.turnStatus === 'running';
+    if (!hostOnline && live) continue;
+    if (live) current = signal.kind;
+    const notice = { kind, turnId, ref, version, totalChars, truncated, text: typeof signal.text === 'string' ? signal.text : '',
+      retryAt: typeof signal.retryAt === 'string' ? signal.retryAt : '' };
+    const previous = noticeViews.get(turnId);
+    const identity = JSON.stringify([notice, contentCapabilities.includes('notice-pages')]);
+    const view = previous?.identity === identity ? previous : { identity, notice, text: notice.text };
+    view.live = live;
+    views.set(turnId, view);
+    if (metadata) metadata.view = view;
+    else {
+      if (!before.has(beforeTurnId)) before.set(beforeTurnId, []);
+      before.get(beforeTurnId).push(view);
+    }
+  }
+  for (const [key, view] of noticeViews) if (views.get(key) !== view) cancelNoticeRead(view);
+  noticeViews = views;
+  return { current, before };
+}
+
+function renderTranscript(items, parent, notices, status) {
   const turnMetadata = new Map(), seenWork = new Set(), pendingReplies = new Set(), responses = new Set();
   for (const item of items) {
     if (!/^[a-f0-9]{64}$/.test(item.turnId ?? '')) continue;
@@ -806,20 +963,36 @@ function renderTranscript(items, parent) {
     if (!group) { group = { items: [], segments: [], toggle: null }; groups.set(item.turnId, group); }
     group.items.push(item);
   }
+  const { current, before } = prepareNotices(notices, turnMetadata);
+  function renderStatus(metadata, view) {
+    const label = finishedTurnLabel({ turnDurationMs: metadata?.turnDurationMs, turnStatus: view?.notice.kind ?? metadata?.turnStatus });
+    if (!label) return;
+    const heading = document.createElement('div'); heading.className = 'turn-duration';
+    heading.textContent = label; parent.append(heading);
+    if (!view) return;
+    view.heading = heading;
+    const { text, retryAt, ref } = view.notice;
+    if (text || retryAt || ref) {
+      view.body = renderNoticeBody(view); parent.append(view.body);
+    }
+  }
+  function renderTurnEnd(item) {
+    const metadata = turnMetadata.get(item.turnId);
+    if (metadata?.lastItem === item && (metadata.view || metadata.turnStatus !== 'running' && !groups.has(item.turnId))) {
+      renderStatus(metadata, metadata.view);
+    }
+  }
   let previousDay = null;
   for (let index = 0; index < items.length;) {
     const first = items[index];
+    if (first.turnId && before.has(first.turnId)) {
+      for (const view of before.get(first.turnId)) renderStatus(null, view);
+      before.delete(first.turnId);
+    }
     previousDay = appendDaySeparator(first, parent, previousDay);
     if (!foldable(first)) {
       renderMessage(first, parent);
-      const metadata = turnMetadata.get(first.turnId);
-      if (metadata?.lastItem === first && metadata.turnStatus !== 'running' && !groups.has(first.turnId)) {
-        const label = finishedTurnLabel(metadata);
-        if (label) {
-          const elapsed = document.createElement('div'); elapsed.className = 'turn-duration';
-          elapsed.textContent = label; parent.append(elapsed);
-        }
-      }
+      renderTurnEnd(first);
       index++;
       continue;
     }
@@ -834,7 +1007,7 @@ function renderTranscript(items, parent) {
       group.expanded = workFolds.has(key) ? workFolds.get(key) : running;
       const section = document.createElement('section'); section.className = 'work-group'; section.dataset.running = String(running);
       const toggle = document.createElement('button'); toggle.type = 'button'; toggle.className = 'work-summary'; group.toggle = toggle;
-      toggle.textContent = running ? '活动' : finishedTurnLabel(metadata, '执行过程');
+      toggle.textContent = running ? '活动' : metadata.view ? '执行过程' : finishedTurnLabel(metadata, '执行过程');
       const chevron = document.createElement('span'); chevron.className = 'work-chevron'; chevron.textContent = '›'; chevron.setAttribute('aria-hidden', 'true'); toggle.append(chevron);
       group.draw = () => {
         toggle.setAttribute('aria-expanded', String(!!group.expanded));
@@ -848,10 +1021,20 @@ function renderTranscript(items, parent) {
       section.append(toggle, body); parent.append(section);
     } else { body.className += ' work-continuation'; parent.append(body); }
     group.draw();
+    renderTurnEnd(segment.at(-1));
+  }
+  // A session-level signal is not a new turn. Its bare status is already
+  // in the header, while an explanation still belongs below the transcript.
+  let last = turnMetadata.get(items.at(-1)?.turnId)?.view;
+  for (const view of before.get(undefined) ?? []) {
+    const { turnId, text, retryAt, ref } = view.notice;
+    if (turnId) last = view;
+    if (turnId || text || retryAt || ref || !items.length && !last) renderStatus(null, view);
   }
   for (const key of workFolds.keys()) if (!groups.has(key)) workFolds.delete(key);
   const messageIds = new Set(items.filter(item => item.role === 'user').map(item => item.id));
   for (const id of messageFolds.keys()) if (!messageIds.has(id.startsWith('plan:') ? id.slice(5) : id)) messageFolds.delete(id);
+  return current ?? (status === 'idle' && last?.notice.kind === 'paused' ? 'paused' : undefined);
 }
 
 function transcriptBlocks(root) {
@@ -865,6 +1048,43 @@ function transcriptBlocks(root) {
   return blocks;
 }
 
+// Resolve each end independently so backward and cross-message selections
+// survive both streamed appends and rows moving in the history window.
+function captureTranscriptSelection() {
+  const selection = document.getSelection();
+  if (!selection?.rangeCount || selection.isCollapsed) return;
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+  if (!ui.messages.contains(anchorNode) || !ui.messages.contains(focusNode)) return;
+  function endpoint(node, offset) {
+    let row = node;
+    const path = [];
+    while (row !== ui.messages && !row.dataset?.messageId && !row.dataset?.planFor) {
+      path.push([...row.parentNode.childNodes].indexOf(row));
+      row = row.parentNode;
+    }
+    if (row === ui.messages) return;
+    return rows => {
+      if (ui.messages.contains(node)) return node;
+      let target = rows.find(next => next.dataset.messageId === row.dataset.messageId
+        && next.dataset.planFor === row.dataset.planFor && next.className === row.className);
+      for (let i = path.length - 1; i >= 0; i--) target = target?.childNodes[path[i]];
+      if (!target || target.nodeName !== node.nodeName || target.nodeType !== node.nodeType) return;
+      if (node.nodeType === 3) return target.textContent.startsWith(node.textContent) ? target : null;
+      if (target.childNodes.length >= offset && target.textContent === node.textContent) return target;
+    };
+  }
+  const anchor = endpoint(anchorNode, anchorOffset), focus = endpoint(focusNode, focusOffset);
+  if (!anchor || !focus) return;
+  const selectedText = selection.toString();
+  return () => {
+    const rows = [...ui.messages.querySelectorAll('[data-message-id], [data-plan-for]')];
+    const start = anchor(rows), end = focus(rows);
+    if (start && end) selection.setBaseAndExtent(start, anchorOffset, end, focusOffset);
+    // A rewrite between unchanged endpoints must not silently change a copy.
+    if (!start || !end || selection.toString() !== selectedText) selection.removeAllRanges();
+  };
+}
+
 function replaceTranscript(content) {
   pendingNodes = [];
   const previous = transcriptBlocks(ui.messages);
@@ -872,8 +1092,7 @@ function replaceTranscript(content) {
   if (!previous.size && !visuals.length) { ui.messages.replaceChildren(content); return; }
   const next = transcriptBlocks(content);
   const active = document.activeElement;
-  const selection = document.getSelection();
-  const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+  const { anchorNode, focusNode } = document.getSelection();
   const retained = [];
   for (const [key, block] of previous) {
     const target = next.get(key);
@@ -881,12 +1100,12 @@ function replaceTranscript(content) {
     const pre = block.firstElementChild, code = pre.firstElementChild;
     const { scrollLeft, scrollTop } = pre;
     const focused = block.contains(active);
-    const selected = pre.contains(anchorNode) && pre.contains(focusNode);
+    const selected = pre.contains(anchorNode) || pre.contains(focusNode);
     if (!scrollLeft && !scrollTop && !focused && !selected) continue;
     const nextCode = target.firstElementChild.firstElementChild;
     const before = code.textContent, after = nextCode.textContent;
     if (code.className !== nextCode.className || !after.startsWith(before)) continue;
-    retained.push({ block, target, pre, code, suffix: after.slice(before.length), focused, selected, scrollLeft, scrollTop });
+    retained.push({ block, target, pre, code, suffix: after.slice(before.length), focused, scrollLeft, scrollTop });
   }
   if (!retained.length && !visuals.length) { ui.messages.replaceChildren(content); return; }
   // Both trees must be connected for moveBefore to preserve native gestures.
@@ -905,9 +1124,8 @@ function replaceTranscript(content) {
   }
   for (const row of rows) row.remove();
   for (const body of pinned?.markdown ?? []) enhanceRichText(body);
-  for (const { pre, focused, selected, scrollLeft, scrollTop } of retained) {
+  for (const { pre, focused, scrollLeft, scrollTop } of retained) {
     if (focused && document.activeElement !== active) active.focus({ preventScroll: true });
-    if (selected) selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
     pre.scrollLeft = scrollLeft;
     pre.scrollTop = scrollTop;
   }
@@ -984,6 +1202,36 @@ function receiveHistory(frame) {
   }
 }
 
+function updateTranscript(visible, firstSnapshot, status) {
+  const { items } = visible;
+  const nearBottom = nearConversationBottom();
+  const previousScrollTop = ui.conversation.scrollTop;
+  const restoreSelection = captureTranscriptSelection();
+  clearRichText();
+  images?.retain(new Set(items.flatMap(item => [...(item.images ?? []), ...(item.files ?? []), ...(item.previews ?? []), ...(item.role === 'activity' ? [{ id: item.detailId }] : [])].map(file => file.id))));
+  const nextAssistantTexts = new Map(items.filter(item => item.role === 'assistant')
+    .map(item => [item.id, item.text]));
+  const hasNewReply = !firstSnapshot && [...nextAssistantTexts].some(([id, text]) =>
+    text.trim() && assistantTexts.get(id) !== text);
+  assistantTexts = nextAssistantTexts;
+  const content = document.createDocumentFragment();
+  const focused = [...noticeViews.values()].find(view => view.toggle && view.toggle === document.activeElement);
+  const activeNotice = renderTranscript(items, content, visible.notices ?? [], status);
+  replaceTranscript(content);
+  if (focused && noticeViews.get(focused.notice.turnId) === focused) focused.toggle.focus({ preventScroll: true });
+  renderPendingSends();
+  for (const fit of fitMessageFolds) fit();
+  images?.mounted();
+  restoreSelection?.();
+  if (firstSnapshot || (nearBottom && !restoreSelection)) {
+    viewLatestReply();
+  } else {
+    ui.conversation.scrollTop = previousScrollTop;
+    if (hasNewReply) ui['new-replies-button'].hidden = false;
+  }
+  return activeNotice;
+}
+
 function renderSnapshot(payload) {
   if (!admitted || !Array.isArray(payload.items)
       || !['idle', 'running', 'offline'].includes(payload.status)) return;
@@ -998,7 +1246,6 @@ function renderSnapshot(payload) {
     window.Co2Export?.close();
     if (ui['agent-import-dialog'].open) ui['agent-import-dialog'].close();
   }
-  clearRichText();
   const bridge = payload.desktopBridge === true;
   const acceptsUploads = bridge && payload.desktopUploads === true;
   if (desktopBridge !== bridge || desktopUploads !== acceptsUploads || payload.status === 'offline') {
@@ -1011,28 +1258,17 @@ function renderSnapshot(payload) {
   const reportedHost = typeof payload.host?.name === 'string' && payload.host.name.trim() && [...payload.host.name].length <= 60 ? payload.host.name : '';
   hostAgentName = reportedHost || (payload.hostAgent === 'claude-code' ? 'Claude Code' : 'Codex');
   proposalLabels.queued = `已提交到 ${hostAgentName} 队列`;
-  contentCapabilities = Array.isArray(payload.capabilities) ? payload.capabilities.filter(c => ['file-original', 'activity-details', 'transfer-ack', 'ack-lane', 'resource-lane'].includes(c)) : [];
-  const nearBottom = nearConversationBottom();
-  const previousScrollTop = ui.conversation.scrollTop;
+  contentCapabilities = Array.isArray(payload.capabilities) ? payload.capabilities.filter(c => ['file-original', 'activity-details', 'notice-pages', 'transfer-ack', 'ack-lane', 'resource-lane'].includes(c)) : [];
   const firstSnapshot = !receivedSnapshot;
   const allItems = payload.items.filter((item) => item && ['user', 'assistant', 'activity'].includes(item.role)
     && typeof item.text === 'string' && (item.role !== 'activity' || contentCapabilities.includes('activity-details')));
   latestHistoryFrame = payload;
-  const recent = { items: allItems.slice(-500), historyDetailsOmitted: payload.historyDetailsOmitted,
+  const recent = { items: allItems.slice(-500), omittedNotices: payload.omittedNotices, notices: Array.isArray(payload.notices) ? payload.notices : [], historyDetailsOmitted: payload.historyDetailsOmitted,
     historyTruncated: !!(payload.historyTruncated || payload.historyDetailsOmitted || allItems.length > 500) };
-  const visible = loadedHistory ? window.Co2Export.historyView(recent, loadedHistory) : recent;
+  const visible = loadedHistory ? window.Co2Export.historyView(recent, loadedHistory, { live: true }) : recent;
   if (!visible.historyId) loadedHistory = null;
   const items = visible.items;
   hostOnline = payload.status !== 'offline';
-  images?.retain(new Set(items.flatMap(item => [...(item.images ?? []), ...(item.files ?? []), ...(item.previews ?? []), ...(item.role === 'activity' ? [{ id: item.detailId }] : [])].map(file => file.id))));
-  const nextAssistantTexts = new Map(items.filter(item => item.role === 'assistant')
-    .map(item => [item.id, item.text]));
-  const hasNewReply = !firstSnapshot && [...nextAssistantTexts].some(([id, text]) =>
-    text.trim() && assistantTexts.get(id) !== text);
-  assistantTexts = nextAssistantTexts;
-  const content = document.createDocumentFragment();
-  renderTranscript(items, content);
-  replaceTranscript(content);
   const users = allItems.filter(item => item.role === 'user');
   knownUserIds = new Set(users.map(item => item.id));
   // A private receipt can arrive after its visible row. Keep row identities,
@@ -1041,10 +1277,16 @@ function renderSnapshot(payload) {
   desktopReceiptRows = desktopBridge ? users.filter(item => item.author?.kind === 'guest' && item.author.id)
     .map(({ id, text, author }) => ({ id, text: pendingTexts.has(text.trim()) ? text : '', author })) : [];
   markDelivered(desktopBridge ? desktopReceiptRows : users);
-  renderPendingSends();
-  for (const fit of fitMessageFolds) fit();
-  images?.mounted();
-  ui['empty-state'].hidden = items.length > 0 || pendingSends().length > 0;
+  // Replacing even a collapsed selection before the first mouse movement
+  // cancels the browser's drag. Only coalesce painting, never connection,
+  // receipt or permission updates.
+  let activeNotice;
+  if (selectionDrag && !firstSnapshot && hostOnline) {
+    selectionDrag.repaint = () => updateTranscript(visible, false, payload.status);
+    activeNotice = visible.notices?.findLast(n => !n.turnId || n.turnId === items.at(-1)?.turnId
+      && ['retrying', 'waitingForInput', 'paused'].includes(n.kind))?.kind;
+  } else activeNotice = updateTranscript(visible, firstSnapshot, payload.status);
+  ui['empty-state'].hidden = items.length > 0 || noticeViews.size > 0 || pendingSends().length > 0;
   emptyState('已加入，等待第一条消息', '分享者的对话内容会同步到这里。你也可以先提交一条建议。');
   ui['thread-title'].textContent = typeof payload.title === 'string' && payload.title.trim()
     ? payload.title.slice(0, 240) : '共享会话';
@@ -1085,10 +1327,12 @@ function renderSnapshot(payload) {
   const running = payload.status === 'running';
   const approvalPending = hostOnline && payload.approvalPending === true;
   let statusLabel = hostOnline ? (running ? 'Agent 执行中' : 'Agent 空闲') : '分享者离线';
+  if (activeNotice) statusLabel = `${hostAgentName} ${nativeStatus[activeNotice]}`;
   if (approvalPending) statusLabel = `${hostAgentName} 等待工具审批`;
   if (agentStatus.textContent !== statusLabel) agentStatus.textContent = statusLabel;
   agentStatus.dataset.running = String(running && hostOnline);
   agentStatus.dataset.approvalPending = String(approvalPending);
+  agentStatus.dataset.nativeStatus = activeNotice || '';
   if (hostOnline) {
     setStatus('已连接', 'connected');
     notice('');
@@ -1101,12 +1345,6 @@ function renderSnapshot(payload) {
   }
   updateControls();
   historyNotice();
-  if (nearBottom || firstSnapshot) {
-    viewLatestReply();
-  } else {
-    ui.conversation.scrollTop = previousScrollTop;
-    if (hasNewReply) ui['new-replies-button'].hidden = false;
-  }
   taskNotifications?.observe(payload.status);
 }
 
@@ -1254,7 +1492,7 @@ function handleMessage(message) {
       catch { e2eeFailed(); return; }
       clearConnectionTimer(); // Waiting for the owner's decision has no connection deadline.
       // The display name reaches the host only inside the sealed channel.
-      send({ type: 'identity', name: displayName });
+      send({ type: 'identity', name: displayName, ...(visitProof && { visit, proof: visitProof }) });
       break;
     case 'e2ee-failed':
       e2eeFailed();
@@ -1277,26 +1515,32 @@ function handleMessage(message) {
       updateControls();
       break;
     case 'denied':
+      if (visitProof) { setTerminal('这份邀请已使用或已失效，请从原工具重新打开。', '邀请不可用'); break; }
       invitationRecovery?.revoke();
       setTerminal('分享者未同意这次加入。请联系分享者，获取新的邀请后再试。', '未获准加入');
       break;
     case 'revoked':
+      if (visitProof) { setTerminal('请从原工具重新打开会话。', '访问已撤销'); break; }
       invitationRecovery?.revoke();
       setTerminal('分享者已结束你的访问。若要继续参与，请重新获取邀请。', '访问已撤销');
       break;
     case 'expired':
+      if (visitProof) { setTerminal('请从原工具重新打开会话。', '邀请已到期'); break; }
       setTerminal('邀请已到期。请让分享者重新分享，并发送新邀请。', '邀请已到期');
       invitationRecovery?.probe();
       break;
     case 'interrupted':
+      if (visitProof) { setTerminal('请从原工具重新打开会话。', '共享因故中断'); break; }
       setTerminal('共享因故中断，正在检查能否申请恢复邀请。', '共享因故中断', { preserveIdentity: true });
       invitationRecovery?.probe();
       break;
     case 'paused':
+      if (visitProof) { setTerminal('请从原工具重新打开会话。', '共享已暂停'); break; }
       setTerminal('共享已暂停，正在检查能否申请恢复邀请。', '共享已暂停', { preserveIdentity: true });
       invitationRecovery?.probe();
       break;
     case 'join-rejected':
+      if (visitProof) { setTerminal('这份邀请已使用或已失效，请从原工具重新打开。', '邀请不可用'); break; }
       detachSocket();
       disconnect('邀请当前不可用，正在尝试恢复。若持续失败，请让分享者检查共享状态或发送新邀请。');
       invitationRecovery?.probe();
@@ -1312,12 +1556,14 @@ function handleMessage(message) {
     case 'offline':
       taskNotifications?.reset();
       hostOnline = false;
+      pauseNotices();
       images?.pause(); clearRichText();
       setStatus('分享者离线', 'warning');
       notice('分享者当前离线，协作已暂停。建议不会在离线时发送或自动重发。', 'warning');
       ui['agent-status'].textContent = '分享者离线';
       ui['agent-status'].dataset.running = 'false';
       ui['agent-status'].dataset.approvalPending = 'false';
+      ui['agent-status'].dataset.nativeStatus = '';
       ui['agent-status'].hidden = !admitted;
       ui['sync-label'].textContent = receivedSnapshot ? '已暂停 · 显示上次同步内容' : '等待分享者上线';
       markPendingUnknown();
@@ -1353,11 +1599,13 @@ function handleMessage(message) {
       }
       if (payload.type === 'share-ended' && ['expired', 'interrupted', 'paused'].includes(payload.reason)) {
         const expired = payload.reason === 'expired';
+        if (visitProof) { setTerminal('请从原工具重新打开会话。', expired ? '邀请已到期' : '共享因故中断'); return; }
         setTerminal(expired ? '邀请已到期，正在检查能否申请恢复。' : '共享因故中断，正在检查能否申请恢复邀请。',
           expired ? '邀请已到期' : '共享因故中断', { preserveIdentity: !expired });
         invitationRecovery?.probe(); return;
       }
       if (payload.type === 'share-paused') {
+        if (visitProof) { setTerminal('请从原工具重新打开会话。', '共享已暂停'); return; }
         setTerminal('共享入口已暂停。同一网站的新邀请会自动恢复身份；如果更换域名，请从协作详情中备份身份。旧消息不会重发。', '共享已暂停', { preserveIdentity: true });
         invitationRecovery?.probe();
         return;
@@ -1369,7 +1617,7 @@ function handleMessage(message) {
           ui['member-avatar'].textContent = [...displayName][0];
         }
       }
-      if (payload.type === 'visitor-recovery' && Number.isSafeInteger(payload.expiresAt) && payload.expiresAt > Date.now()) {
+      if (!visitProof && payload.type === 'visitor-recovery' && Number.isSafeInteger(payload.expiresAt) && payload.expiresAt > Date.now()) {
         savedVisitor = true; joiningByLink = false;
         // Only the host-confirmed scope is persisted. A URL identifier alone
         // never grants admission or extends the host's original expiry.
@@ -1394,6 +1642,7 @@ function handleMessage(message) {
         refreshCollaboration();
       }
       if (['image-chunk', 'image-unavailable', 'file-chunk', 'file-unavailable', 'activity-chunk', 'activity-unavailable'].includes(payload.type)) images?.receive(payload);
+      if (payload.type === 'notice-page' || payload.type === 'notice-unavailable') receiveNoticePage(payload);
       if (payload.type === 'export-ready' && preparingExport && payload.request === preparingExport.request)
         preparingExport.finish(payload.error);
       if (payload.type === 'history-chunk' || payload.type === 'history-unavailable') receiveHistory(payload);
@@ -1688,6 +1937,20 @@ document.addEventListener('focusin', event => {
 
 ui['reconnect-button'].addEventListener('click', () => { reconnectAttempts = 0; connect(); });
 ui['new-replies-button'].addEventListener('click', viewLatestReply);
+ui.messages.addEventListener('pointerdown', event => {
+  if (!event.isPrimary || event.button !== 0 || event.defaultPrevented
+      || event.target.closest('a, button, input, video, audio, [draggable=true]')) return;
+  selectionDrag = { pointerId: event.pointerId };
+});
+function finishSelectionDrag(event) {
+  if (!selectionDrag || (event.type !== 'blur' && event.pointerId !== selectionDrag.pointerId)) return;
+  const { repaint } = selectionDrag;
+  selectionDrag = null;
+  if (repaint && admitted) repaint();
+}
+document.addEventListener('pointerup', finishSelectionDrag);
+document.addEventListener('pointercancel', finishSelectionDrag);
+window.addEventListener('blur', finishSelectionDrag);
 ui.conversation.addEventListener('scroll', () => {
   if (nearConversationBottom(8)) ui['new-replies-button'].hidden = true;
 }, { passive: true });
@@ -1777,7 +2040,7 @@ ui['proposal-form'].addEventListener('submit', (event) => {
 const returningVisitor = validInvitation && savedVisitor && Boolean(displayName);
 // A link without a usable end-to-end key never contacts the relay with its invitation,
 // not even for a recovery status probe. Receipts from an earlier request in this tab still work.
-invitationRecovery = window.createInviteRecovery?.({ invitation: validInvitation ? { roomId, inviteToken } : {}, e2ee, returningVisitor,
+if (visit === null) invitationRecovery = window.createInviteRecovery?.({ invitation: validInvitation ? { roomId, inviteToken } : {}, e2ee, returningVisitor,
   getName: () => displayName || ui['display-name'].value, newToken: newVisitorToken, newRequestId: requestId,
   onRecoverable: reason => {
     setTerminal(reason === 'expired' ? '邀请已到期，可以向分享者申请恢复。' : '共享因故中断，可以向分享者申请恢复。',
@@ -1814,7 +2077,14 @@ updateControls();
 resizeComposer();
 window.addEventListener('resize', () => { resizeComposer(); for (const fit of fitMessageFolds) fit(); });
 // Let the saved identity try the original LAN invitation before offering manual recovery.
-if (returningVisitor) connect();
+if (visitProof) {
+  joiningByLink = true;
+  displayName = '访客';
+  ui['join-panel'].hidden = true;
+  // Loading a speculative preview must not spend a one-use invitation.
+  if (document.prerendering) document.addEventListener('prerenderingchange', connect, { once: true });
+  else connect();
+} else if (returningVisitor) connect();
 else invitationRecovery?.start();
 
 // Keep the composer above the software keyboard without changing transcript scroll.

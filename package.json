@@ -1,6 +1,6 @@
 {
   "name": "codex-co2",
-  "version": "0.7.5",
+  "version": "0.8.0",
   "private": true,
   "type": "module",
   "description": "Real-time collaboration for Codex",
@@ -42,6 +42,7 @@
     "test:browser:previews": "node --test test/inline-previews.browser.mjs"
   },
   "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.357",
     "markdown-it": "15.0.3",
     "ws": "8.22.0"
   },

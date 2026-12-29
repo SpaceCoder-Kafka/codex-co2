@@ -6,11 +6,13 @@ import { fileURLToPath } from 'node:url';
 const projectRoot = fileURLToPath(new URL('..', import.meta.url));
 
 export const BROWSER_BUILD_DEPENDENCIES = Object.freeze(['@jitl/quickjs-singlefile-browser-release-sync', '@observablehq/plot', 'linkedom', 'quickjs-emscripten-core', '@noble/ciphers', '@noble/curves', '@noble/hashes', 'dompurify', 'exceljs', 'fflate', 'highlight.js', 'katex', 'mermaid', 'papaparse', 'pdfjs-dist']);
-const runtimeRoots = ['markdown-it', 'ws'];
+const claudeSdk = '@anthropic-ai/claude-agent-sdk';
+const runtimeRoots = [claudeSdk, 'markdown-it', 'ws'];
 // Reviewed published runtime files, bound to exact locked package versions.
 // Keep the Node import/require exports and the separately served Markdown
 // browser entry. No source trees, type declarations, maps or CLI shims ship.
 const runtimeProfiles = Object.freeze({
+  [claudeSdk]: { version: '0.3.357', files: ['LICENSE.md', 'README.md', 'package.json', 'sdk.mjs'] },
   'ws': { version: '8.22.0', files: ['LICENSE', 'package.json', 'browser.js', 'index.js', 'wrapper.mjs', ...['buffer-util', 'constants', 'event-target', 'extension', 'limiter', 'permessage-deflate', 'receiver', 'sender', 'stream', 'subprotocol', 'validation', 'websocket-server', 'websocket'].map(name => `lib/${name}.js`)] },
   'markdown-it': { version: '15.0.3', files: ['LICENSE', 'package.json', 'dist/markdown-it.mjs', 'dist/markdown-it.cjs.js', 'dist/browser/markdown-it.umd.min.js', 'dist/browser/markdown-it.esm.min.mjs'] },
   'argparse': { version: '3.0.3', files: ['LICENSE', 'package.json', ...['_colorize', 'argparse', 'difflib', 'sub', 'textwrap'].map(name => `lib/${name}.js`)] },
@@ -21,6 +23,7 @@ const runtimeProfiles = Object.freeze({
   'uc.micro': { version: '3.0.0', files: ['LICENSE.txt', 'package.json', 'build/index.cjs.js', 'build/index.mjs'] },
 });
 const runtimeSources = Object.freeze({
+  [claudeSdk]: { license: 'SEE LICENSE IN README.md', integrity: 'sha512-ToJ7vOvah9x9ZklHULF+sAVbiNWy9pMh7k5eAatQN2L/3Twbic3J6/CQT0C4K+EFWI0HOO312r1O9u849uOHYA==' },
   'ws': { license: 'MIT', integrity: 'sha512-Ydggc987+RO0AnWtZ/7Wq9FtNvcrL1b/RO0ud9mWjUPgDrsAAwQSF51sm2hm1XofbU/4jkpGEsLFsZZxU+1DOg==' },
   'markdown-it': { license: 'MIT', integrity: 'sha512-+Az7Ojz3iRGu8KYMvJ6xVhvrxP3eE+vEtJX75Ow88XBpcQNV/0lGX5ZynIIBftREo4DC2jsveAMDaeltmm8QvQ==' },
   'argparse': { license: 'PSF-2.0', integrity: 'sha512-Sn98ftV3KfsO8xfLPHG6oT8y+b0yvbrLgZjgPDXsharNY15tTAjqIsIju4S32nl6/iEUNNE4v+yL2Zhm8ooP3w==' },
@@ -57,7 +60,10 @@ function lockedClosure(lock, roots, { optionalPeers = true } = {}) {
     if (seen.has(relative) || pkg.optional) continue;
     if (!relative.startsWith('node_modules/') || relative.split('/').includes('..') || pkg.link) throw new Error('Unsupported locked package path');
     seen.add(relative);
-    for (const name of new Set([...Object.keys(pkg.dependencies ?? {}), ...Object.keys(pkg.peerDependencies ?? {})])) {
+    // The root SDK module inlines its peers. We only ship that entry, never
+    // /core, its external peers or any bundled platform CLI.
+    const peers = relative === 'node_modules/' + claudeSdk ? [] : Object.keys(pkg.peerDependencies ?? {});
+    for (const name of new Set([...Object.keys(pkg.dependencies ?? {}), ...peers])) {
       if (!optionalPeers && pkg.peerDependenciesMeta?.[name]?.optional && !Object.hasOwn(pkg.dependencies ?? {}, name)) continue;
       const target = resolveLocked(lock, relative, name);
       if (!target && Object.hasOwn(pkg.dependencies ?? {}, name)) throw new Error('Missing locked dependency: ' + name);

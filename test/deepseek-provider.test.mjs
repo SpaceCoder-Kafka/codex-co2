@@ -9,6 +9,7 @@ import { createDeepseekProvider, deepseekView, DEEPSEEK_CAPABILITIES } from '../
 import { createHostHub } from '../lib/host-hub.mjs';
 import { normalizeView } from '../lib/host-protocol.mjs';
 import { hostProviderContract } from './helpers/host-contract.mjs';
+import { withProviderApi, untilApi } from './helpers/share-api.mjs';
 import { harnessNode, subscribeHarness } from '../plugins/deepseek-harness/index.mjs';
 
 test('native hot unload cancels polling before Cordis services become inactive', t => {
@@ -58,7 +59,7 @@ async function setup(t) {
   t.after(async () => { provider.stop(); await hub.close(); await fs.rm(dir, { recursive: true, force: true }); });
   for (let i = 0; i < 100 && !hub.providers().length; i++) await delay(10);
   const connection = hub.providers()[0]; assert.ok(connection);
-  return { hub, provider, connection, session, agent, agents, events, append, readCount: () => readCount,
+  return { dir, hub, provider, connection, session, agent, agents, runtime, events, append, readCount: () => readCount,
     close() { agents.delete('main'); listener('closed', 'main'); },
     approval(value) { pending = value; listener('changed', 'main'); } };
 }
@@ -137,4 +138,109 @@ test('session disposal actively closes the share', async t => {
   const notice = new Promise(resolve => s.connection.on('notification', (method, params) => { if (method === 'session/closed') resolve(params); }));
   s.close(); assert.equal((await notice).sessionId, 'main');
   await assert.rejects(s.connection.request('session/read', { sessionId: 'main' }), { code: 'session_not_open' });
+});
+
+test('native Harness fork uses an inclusive frozen boundary, preserves the workspace and delivers only to the seeded child', async t => {
+  const s = await setup(t), { connection, runtime, agent, session } = s;
+  s.events[1].data.content.push({ type: 'file', attachment: { attachmentId: 'inherited', name: 'fixture.txt', bytes: 7 } });
+  assert.deepEqual(await connection.request('sessions/project', { sessionId: 'main' }), { sessionId: 'main', cwd: session.header.cwd });
+  assert.deepEqual(await connection.request('sessions/project', { sessionId: 'missing' }), { sessionId: 'missing', cwd: null });
+  const query = () => connection.request('sessions/forkStatus', { sessionId: 'main' });
+  const fork = () => connection.request('sessions/fork', { sessionId: 'main', operationId: randomUUID() });
+  assert.deepEqual(await query(), { status: 'unavailable', reason: 'version' });
+  runtime.canFork = () => true;
+  let calls = 0;
+  const copied = [];
+  runtime.fork = (id, atSeq) => {
+    calls++;
+    assert.equal(id, 'main'); assert.equal(atSeq, s.events.length - 1);
+    copied.push(...structuredClone(s.events.slice(0, atSeq + 1)));
+    // This source message arrives after the explicit boundary.
+    s.append('user/message', { role: 'user', content: [{ type: 'text', text: 'only-A' }], source: { kind: 'user' } });
+    const sessionId = 'session-' + randomUUID();
+    const child = { id: sessionId, header: { ...session.header, isSeeded: true }, inheritedEventCount: copied.length,
+      get seq() { return copied.length; }, snapshotEvents: from => copied.slice(from) };
+    s.agents.set(sessionId, { id: sessionId, status: 'idle', session: child, followup(message) {
+      copied.push({ type: 'turn/start', data: { turn: 2 }, seq: copied.length, time: 4100 });
+      copied.push({ type: 'user/message', data: message, seq: copied.length, time: 4200 });
+    } });
+    return { sessionId };
+  };
+  agent.status = 'running'; await assert.rejects(fork(), { outcome: 'notSubmitted' });
+  agent.status = 'idle'; s.approval(true); await assert.rejects(fork(), { outcome: 'notSubmitted' }); s.approval(false);
+  assert.deepEqual(await query(), { status: 'native' }); assert.equal(s.readCount(), 0);
+  assert.equal(calls, 0);
+  const { sessionId } = await fork();
+  assert.equal(calls, 1); assert.equal(s.readCount(), 0);
+  await connection.request('session/open', { sessionId });
+  s.hub.handle('delivery/confirm', () => ({ allowed: true }));
+  await connection.request('session/deliver', { sessionId, deliveryId: randomUUID(), text: 'only-B', author: { role: 'agent', name: 'Test' } });
+  const history = JSON.stringify(await connection.request('session/read', { sessionId }));
+  assert.match(history, /Question/); assert.match(history, /Answer/);
+  assert.match(history, /only-B/); assert.doesNotMatch(history, /only-A|PRIVATE REASONING/);
+  assert.doesNotMatch(JSON.stringify(s.events), /only-B/);
+  await connection.request('session/close', { sessionId });
+  await connection.request('session/open', { sessionId });
+  const reopened = await connection.request('session/read', { sessionId });
+  const [file] = reopened.turns.flatMap(t => t.items).flatMap(i => i.attachments ?? []);
+  assert.equal(file.name, 'fixture.txt');
+  const chunk = await connection.request('session/readAttachment', { sessionId, ref: file.ref, offset: 0, length: 7 });
+  assert.equal(Buffer.from(chunk.data, 'base64').toString(), 'fixture');
+});
+
+test('Harness refuses subagents and any child with a wrong cut, missing channel or different workspace', async t => {
+  const s = await setup(t);
+  s.runtime.canFork = () => true;
+  for (const bad of ['same', 'no-agent', 'cut', 'cwd', 'delivery']) {
+    s.runtime.fork = () => {
+      if (bad === 'same') return { sessionId: 'main' };
+      const id = randomUUID();
+      if (bad !== 'no-agent') s.agents.set(id, { id, followup: bad === 'delivery' ? undefined : () => {},
+        session: { ...s.session, id, header: { cwd: bad === 'cwd' ? '/other' : '/synthetic', isSeeded: true },
+          inheritedEventCount: s.session.seq + Number(bad === 'cut') } });
+      return { sessionId: id };
+    };
+    await assert.rejects(s.connection.request('sessions/fork', { sessionId: 'main', operationId: randomUUID() }),
+      { code: 'fork_unconfirmed', outcome: 'unknown' });
+  }
+  await assert.rejects(s.connection.request('sessions/fork', { sessionId: 'child', operationId: randomUUID() }), { outcome: 'notSubmitted' });
+});
+
+test('the Harness provider handles a share API invite, then reuses its seeded branch and live replies', async t => {
+  const s = await setup(t), { runtime, hub, dir, session } = s;
+  const runtimeDir = path.join(dir, '.coop'), cwd = path.join(dir, 'project');
+  session.header.cwd = cwd;
+  await fs.mkdir(cwd);
+  const childId = 'api-' + randomUUID();
+  let forks = 0;
+  runtime.listAgents = () => assert.fail('API selection must be by ID');
+  runtime.canFork = () => true;
+  runtime.fork = (id, atSeq) => {
+    forks++;
+    assert.equal(id, 'main');
+    assert.equal(atSeq, session.seq - 1);
+    const events = structuredClone(s.events);
+    const append = (type, data) => events.push({ type, data, seq: events.length, time: events.length * 1000 });
+    const child = { id: childId, header: { ...session.header, isSeeded: true }, inheritedEventCount: events.length,
+      get seq() { return events.length; }, snapshotEvents: from => events.slice(from) };
+    s.agents.set(childId, { id: childId, status: 'idle', session: child, followup(message) {
+      append('turn/start', { turn: 2 }); append('user/message', message);
+      append('assistant/message', { message: { content: [{ type: 'text', text: 'Synthetic branch reply' }] } });
+      append('turn/end', { turn: 2, reason: { kind: 'completed' } });
+    } });
+    return { sessionId: childId };
+  };
+  await withProviderApi(t, { hub, runtimeDir, cwd, sessionId: 'main', agent: 'deepseek-harness' },
+    async ({ guest, room, rejoin }) => {
+      assert.equal(room.threadId, 'deepseek-harness:' + childId);
+      assert.ok(guest.snapshot().items.some(item => item.text === 'Answer'));
+      assert.doesNotMatch(JSON.stringify(guest.snapshot()), /PRIVATE REASONING/);
+      guest.send({ type: 'proposal', requestId: randomUUID(), text: 'Follow up on Harness API fork' });
+      const answered = visitor => visitor.snapshot()?.items.some(item => item.text === 'Synthetic branch reply');
+      await untilApi(() => answered(guest), 'Harness follow-up');
+      assert.ok(answered(await rejoin()));
+      assert.equal(forks, 1);
+      assert.equal(s.readCount(), 0);
+      assert.doesNotMatch(JSON.stringify(s.events), /Follow up on Harness API fork/);
+    });
 });

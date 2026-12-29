@@ -28,7 +28,7 @@ test('diagnostics export only allowlisted structural data and known errors', asy
   store.record({ event: 'operation-failure', code: secret, operation: secret, method: secret, phase: secret, elapsedMs: -1 });
   store.record({ event: secret, code: 'DESKTOP_NO_OWNER' });
   const result = await store.collect({ phase: 'ready', rooms: 1, pending: 0, public: false,
-    connection: 'unavailable', desktop: { state: 'connected', transport: 'desktop-app-tools', connected: true, secret },
+    connection: 'unavailable', desktop: { state: 'connected', transport: 'desktop-app-tools', connected: true, forkSupport: 'legacy', secret },
     network: { intranetOnly: true, lanAddress: secret }, ownerUrl: secret, hostname: secret });
   assert.match(result.fileName, /^Codex-Co2-diagnostics-\d{8}T\d{6}Z-[a-f0-9]{8}\.json$/);
   assert.equal(path.dirname(result.path), path.join(runtimeDir, 'diagnostics', 'exports'));
@@ -38,7 +38,7 @@ test('diagnostics export only allowlisted structural data and known errors', asy
   assert.doesNotMatch(await fs.readFile(journal, 'utf8'), new RegExp(secret));
   assert.deepEqual(exported.app, { name: 'Codex Co²', version: '0.6.3', build: 37003, channel: 'public' });
   assert.deepEqual(exported.status, { phase: 'ready', rooms: 1, pending: 0, public: false, intranetOnly: true,
-    connectionState: 'unavailable', desktopState: 'connected', desktopConnected: true, transport: 'desktop-app-tools' });
+    connectionState: 'unavailable', desktopState: 'connected', desktopConnected: true, desktopForkSupport: 'legacy', transport: 'desktop-app-tools' });
   assert.deepEqual(exported.counts.byCode, { DESKTOP_NO_OWNER: 1, DESKTOP_APP_ASSISTANT_BODY_UNSUPPORTED: 1, UNKNOWN_ERROR: 1 });
   assert.equal(exported.events[1].itemCount, 1);
   assert.equal(exported.events[1].items, undefined);
@@ -179,7 +179,7 @@ test('invalid paths, arbitrary metadata and hostile input do not break recording
   t.after(() => store.close());
   store.record({ event: 'connection-state', state: 'unavailable', failures: 2 });
   const context = { connection: 'NEVER_EXPORT_METADATA', transport: 'NEVER_EXPORT_METADATA',
-    desktopConnected: true, intranetOnly: false, rooms: Infinity, pending: -1 };
+    desktopConnected: true, desktopForkSupport: 'NEVER_EXPORT_METADATA', intranetOnly: false, rooms: Infinity, pending: -1 };
   context.self = context;
   const raw = await fs.readFile((await store.collect(context)).path, 'utf8'), report = JSON.parse(raw);
   assert.doesNotMatch(raw, /NEVER_EXPORT_METADATA/);

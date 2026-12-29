@@ -456,17 +456,36 @@ test('Desktop status, retry and queued proposals are translated without claiming
   }
 });
 
+test('bridge clicks distinguish a manual Codex selection from an automatic first row', () => {
+  for (const pick of ['default', 'first', 'second', 'removed']) {
+    const page = browser(), e = page.elements;
+    const threads = [{ id: 'first', name: 'First' }, { id: 'second', name: 'Second' }];
+    page.receive(lanState({ desktop: { transport: 'desktop-app-tools', connected: false, state: 'connect-required' } }));
+    page.receive({ type: 'threads', threads });
+    if (pick !== 'default') page.threadRows()[pick === 'first' ? 0 : 1].firstElementChild.onclick();
+    if (pick === 'removed') {
+      e.refresh.onclick();
+      page.receive({ type: 'threads', threads: threads.slice(0, 1) });
+    }
+    const explicit = ['first', 'second'].includes(pick);
+    assert.equal(e['desktop-status'].textContent, explicit ? '连接 Codex 后，将尝试打开你选中的会话。' : '连接 Codex 后，将尝试打开最近更新的会话。');
+    e['open-bridge'].onclick();
+    assert.deepEqual(page.sent.at(-1), { type: 'reconnect-desktop', openBridge: true, ...(explicit && { returnThreadId: pick }) });
+  }
+});
+
 test('passive Desktop states present localized user actions without opening or retrying automatically', () => {
   const page = browser(), e = page.elements;
   const cases = [
     ['install-required', '分享 Codex 会话需要安装桥接插件', '安装插件', false],
     ['update-required', 'Co² 桥接插件需要更新', '更新插件', false],
-    ['connect-required', 'Codex 未连接，点击连接后继续', '连接 Codex', false],
+    ['connect-required', '连接 Codex 后，将尝试打开最近更新的会话。', '打开桥接页', false],
+    ['retry-required', '插件仍保留连接信息。请稍后在后台重试。', '后台重试', false],
     ['disabled', 'Co² 桥接插件已停用，请在 Codex 中启用后检查连接', '检查连接', false],
     ['unavailable', '无法检查 Codex 连接，请重试', '重试', false],
     ['checking', '正在检查 Codex 连接…', '重试', true],
     ['recovering', '正在后台恢复 Codex 连接…', '重试', true],
-    ['retrying', '正在后台恢复 Codex 连接…', '连接 Codex', false],
+    ['retrying', '正在后台恢复 Codex 连接…', '后台重试', true],
     ['installing', '请在 Codex 中完成插件安装或更新', '重试', true],
   ];
   for (const [state, label, action, busy] of cases) {
@@ -474,15 +493,32 @@ test('passive Desktop states present localized user actions without opening or r
     for (const language of ['zh-CN', 'zh-TW', 'en']) {
       e.language.value = language; e.language.onchange();
       assert.equal(e['desktop-status'].textContent, messages[language][label]);
-      assert.equal(e['reconnect-desktop'].textContent, messages[language][action]);
-      assert.equal(e['reconnect-desktop'].disabled, busy);
-      assert.equal(e['reconnect-desktop'].hidden, false);
+      const needsPage = state === 'connect-required';
+      const button = e[needsPage ? 'open-bridge' : 'reconnect-desktop'];
+      assert.equal(button.textContent, messages[language][action]);
+      assert.equal(button.disabled, busy);
+      assert.equal(e['reconnect-desktop'].hidden, needsPage || busy);
+      assert.equal(e['open-bridge'].hidden, !needsPage);
+      assert.equal(e['open-bridge'].disabled, !needsPage);
     }
   }
   assert.equal(page.sent.some(m => m.type === 'reconnect-desktop'), false);
-  page.receive(lanState({ desktop: { transport: 'desktop-app-tools', connected: false, state: 'connect-required' } }));
+  page.receive(lanState({ desktop: { transport: 'desktop-app-tools', connected: false, state: 'retry-required' } }));
+  e['open-bridge'].onclick();
   e['reconnect-desktop'].onclick(); e['reconnect-desktop'].onclick();
+  assert.deepEqual(page.sent.filter(m => m.type === 'reconnect-desktop'), [{ type: 'reconnect-desktop' }]);
+  page.receive(lanState({ desktop: { transport: 'desktop-app-tools', connected: false, state: 'retrying' } }));
+  page.receive({ type: 'desktop-result', connected: false });
+  e['open-bridge'].onclick();
   assert.equal(page.sent.filter(m => m.type === 'reconnect-desktop').length, 1);
+  assert.equal(e.notice.textContent, messages.en['正在后台恢复 Codex 连接…']);
+  page.receive(lanState({ desktop: { transport: 'desktop-app-tools', connected: false, state: 'connect-required' } }));
+  assert.equal(e.notice.textContent, messages.en['Codex 未连接，共享已暂停']);
+  e['reconnect-desktop'].onclick();
+  e['open-bridge'].onclick(); e['open-bridge'].onclick();
+  assert.deepEqual(page.sent.filter(m => m.type === 'reconnect-desktop'), [
+    { type: 'reconnect-desktop' }, { type: 'reconnect-desktop', openBridge: true },
+  ]);
   page.receive(lanState({ desktop: { transport: 'desktop-app-tools', connected: true, state: 'connected' } }));
   page.receive({ type: 'desktop-result', connected: true });
   assert.equal(e.notice.textContent, messages.en['Codex 已连接；已停止的共享需重新分享，已发送的消息不会重发。']);
@@ -2365,4 +2401,335 @@ test('source policy is independent per shared address and changes only after a h
   assert.equal(toggles()[1].disabled, false, 'source access can still be revoked offline');
   page.receive(lanState({ rooms: [room()] }));
   assert.equal(toggles().length, 0);
+});
+
+function forkPage(overrides = {}) {
+  const page = browser(), e = page.elements;
+  const state = { type: 'state', rooms: [], forks: [], settings: { forkByDefault: false },
+    network: network({ lanAddress: '192.168.40.20' }), ...overrides };
+  page.receive(state);
+  page.receive({ type: 'threads', threads: ['A', 'B', 'C'].map(id => ({ id, name: 'Conversation ' + id })) });
+  e['owner-name'].value = 'Owner';
+  const choose = id => { e[id].checked = true; e[id].onchange(); };
+  const status = (status, reason) => {
+    const query = page.sent.findLast(request => request.type === 'fork-status');
+    assert.ok(query); page.receive({ ...query, status, reason });
+  };
+  const shares = () => page.sent.filter(m => ['share', 'share-fork', 'reshare'].includes(m.type));
+  return { ...page, e, state, choose, status, shares };
+}
+
+test('a DNS retry keeps Fork selected, labels the network step and only retries the verified target on request', () => {
+  const { e, state, choose, status, shares, receive, copies } = forkPage();
+  choose('mode-fork'); status('native'); e.share.onclick();
+  assert.match(e['mode-note'].textContent, /验证分支/);
+  const saved = { ...state, forks: [{ sourceId: 'A', threadId: 'B', previous: [] }] };
+  const connecting = (stage, extra) => receive({ ...saved, networkBusy: true, connections: {
+    public: { state: 'connecting', stage, timeoutMs: 30000, ...extra },
+  } });
+  connecting('health');
+  assert.match(e['mode-note'].textContent, /分支已就绪/);
+  connecting('dns-check');
+  assert.ok(e.share.disabled && e['mode-fork'].checked);
+  assert.match(e.share.textContent, /复查公网域名/);
+  assert.match(e.notice.textContent, /Cloudflare/);
+  assert.equal(shares().length, 1);
+  connecting('dns-retry');
+  assert.ok(e.share.disabled && e['mode-fork'].checked);
+  assert.match(e.share.textContent, /更换公网入口/);
+  assert.match(e.notice.textContent, /域名解析失败/);
+  connecting('health', { dnsRetry: true });
+  assert.match(e.notice.textContent, /新入口.*30 秒/);
+  assert.equal(shares().length, 1); assert.equal(copies.length, 0);
+  receive({ ...saved, connections: { public: { state: 'unavailable', reason: 'dns' } } });
+  receive({ type: 'error', operation: 'share-fork', code: 'PUBLIC_HEALTH_TIMEOUT',
+    message: '公网域名解析失败，邀请未生成。分支已保留，检查连接后可直接重试。' });
+  assert.match(e.notice.textContent, /分支已保留/);
+  assert.match(e['public-status'].textContent, /DNS/);
+  assert.ok(!e.share.disabled && e['mode-fork'].checked);
+  e.language.value = 'en'; e.language.onchange();
+  assert.match(e.notice.textContent, /fork is saved/);
+  assert.match(e['public-status'].textContent, /DNS/);
+  assert.equal(shares().length, 1);
+  e.share.onclick();
+  assert.deepEqual(shares().at(-1), { type: 'share-fork', threadId: 'A', expectedBranch: 'B', ownerName: 'Owner', intranetOnly: false });
+  assert.equal(copies.length, 0);
+});
+
+test('fork default and explicit one-off choices never retarget a submitted share or a selected managed fork', () => {
+  const { e, state, choose, status, sent, shares, receive, threadRows } = forkPage();
+  assert.ok(e['mode-direct'].checked && !e['fork-default'].checked);
+  assert.equal(sent.some(m => m.type === 'fork-status'), false);
+  choose('fork-default');
+  assert.deepEqual(sent.at(-1), { type: 'set-fork-default', enabled: true });
+  const enabled = { ...state, settings: { forkByDefault: true } };
+  receive(enabled); receive({ type: 'fork-default-result', enabled: true });
+  assert.ok(e['mode-fork'].checked && e.share.disabled);
+  status('native');
+  choose('mode-direct'); e.share.onclick();
+  assert.deepEqual(shares(), [{ type: 'share', threadId: 'A', ownerName: 'Owner', intranetOnly: false }]);
+  receive({ type: 'share-result', threadId: 'A' });
+  assert.equal(e['mode-fork'].checked, true);
+  choose('mode-direct'); threadRows()[0].firstElementChild.onclick();
+  assert.ok(e['mode-fork'].checked);
+  status('native'); choose('scope-lan'); e.share.onclick();
+  assert.ok(e['invite-lifetime-dialog'].open);
+  receive(state);
+  assert.ok(e['mode-fork'].checked && e['mode-direct'].disabled);
+  e['invite-lifetime-confirm'].onclick();
+  assert.deepEqual(shares()[1], { type: 'share-fork', threadId: 'A', ownerName: 'Owner', intranetOnly: true,
+    inviteLifetime: '1h', lanAddress: '192.168.40.20' });
+  receive({ ...enabled, forks: [{ sourceId: 'A', threadId: 'B', previous: [] }] });
+  receive({ type: 'share-result', threadId: 'B', sourceId: 'A' });
+  assert.match(threadRows()[1].firstElementChild.getAttribute('aria-label'), /Fork 分支/);
+  threadRows()[1].firstElementChild.onclick();
+  assert.equal(e['mode-direct'].checked, true);
+  e.share.onclick();
+  assert.deepEqual(shares()[2], { type: 'share', threadId: 'B', ownerName: 'Owner', intranetOnly: false });
+});
+
+test('fork detection is selection-bound, stays closed on errors and never falls through to ordinary sharing', () => {
+  const { e, state, sent, choose, status, shares, receive, threadRows } = forkPage();
+  choose('mode-fork');
+  const first = sent.at(-1);
+  assert.deepEqual(first, { type: 'fork-status', requestId: 1, threadId: 'A' });
+  threadRows()[2].firstElementChild.onclick();
+  assert.ok(e['mode-direct'].checked);
+  choose('mode-fork');
+  receive({ ...first, status: 'native' });
+  assert.ok(e.share.disabled);
+  for (const unavailable of ['unknown', 'unavailable', 'unsupported']) {
+    status(unavailable, 'busy');
+    assert.match(e['mode-note'].textContent, /本轮结束/);
+    assert.ok(e.share.disabled && !e['fork-retry'].hidden);
+    e.share.onclick(); assert.deepEqual(shares(), []);
+    e['fork-retry'].onclick();
+  }
+  receive({ type: 'error', requestId: sent.at(-1).requestId, operation: 'fork-status' });
+  assert.equal(e.share.disabled, true);
+  e['fork-retry'].onclick(); status('native');
+  assert.equal(e.share.disabled, false);
+  choose('scope-lan'); e.share.onclick(); e['invite-lifetime-cancel'].onclick();
+  assert.ok(e['mode-direct'].checked);
+  assert.deepEqual(shares(), []);
+  receive({ ...state, forkStoreFailed: true, settings: { forkByDefault: true } });
+  assert.ok(e.share.disabled); assert.match(e['mode-note'].textContent, /分支记录/);
+  choose('mode-direct'); assert.equal(e.share.disabled, false);
+});
+
+test('a stale Codex bridge offers a real reconnect and rechecks the same selection after a live upgrade', () => {
+  const desktop = { transport: 'desktop-app-tools', connected: true, state: 'connected', forkSupport: 'legacy' };
+  const { e, state, choose, status, sent, shares, receive } = forkPage({ desktop });
+  choose('mode-fork'); status('unavailable', 'bridge');
+  const stale = sent.at(-1);
+  assert.ok(e.share.disabled);
+  assert.match(e['mode-note'].textContent, /旧版桥接/);
+  assert.match(e['mode-note'].textContent, /重启 ChatGPT Desktop/);
+  assert.equal(e['desktop-status'].textContent, 'Codex 已连接（旧版桥接）');
+  assert.equal(e['fork-retry'].textContent, '重新打开桥接插件');
+  assert.ok(!sent.some(m => m.type === 'reconnect-desktop'));
+  e['fork-retry'].onclick(); e['fork-retry'].onclick();
+  assert.deepEqual(sent.at(-1), { type: 'reconnect-desktop' });
+  assert.equal(sent.filter(m => m.type === 'reconnect-desktop').length, 1);
+  receive({ type: 'desktop-result', connected: true });
+  assert.ok(e.share.disabled, 'launching a plugin is not proof of fork support');
+  assert.equal(e.notice.textContent, '已请求打开新版桥接插件。');
+  assert.equal(e['fork-retry'].textContent, '重新打开桥接插件', 'empty room translations must preserve the actual retry action');
+  assert.equal(e['fork-retry'].disabled, false);
+  const current = { ...state, desktop: { ...desktop, forkSupport: 'native' } };
+  receive(current);
+  assert.deepEqual(sent.at(-1), { type: 'fork-status', requestId: stale.requestId + 1, threadId: 'A' });
+  assert.equal(e['desktop-status'].textContent, 'Codex 已连接');
+  assert.equal(e.notice.textContent, 'Codex 已连接');
+  assert.ok(e.share.disabled);
+  status('native'); receive({ ...stale, status: 'unavailable', reason: 'bridge' }); receive(current);
+  assert.ok(e['mode-fork'].checked && !e.share.disabled && e['fork-retry'].hidden);
+  assert.deepEqual(shares(), []);
+  receive(state);
+  assert.ok(e.share.disabled, 'a ready probe cannot survive the loss of an upgraded bridge');
+  status('unavailable', 'bridge'); e['fork-retry'].onclick();
+  receive({ type: 'error', operation: 'reconnect-desktop', message: 'synthetic launch failure' });
+  assert.ok(e.share.disabled && !e['fork-retry'].disabled);
+  choose('mode-direct'); assert.ok(!e.share.disabled);
+  assert.deepEqual(shares(), []);
+});
+
+test('a disconnected Desktop or a missing native tool is distinct from a stale plugin', () => {
+  const desktop = { transport: 'desktop-app-tools', connected: false, state: 'connect-required' };
+  const { e, state, choose, status, receive, sent, shares } = forkPage({ desktop });
+  choose('mode-fork'); status('unavailable', 'bridge');
+  assert.match(e['mode-note'].textContent, /先在上方连接/);
+  receive({ ...state, desktop: { ...desktop, state: 'connected', connected: true, forkSupport: 'unavailable' } });
+  status('unavailable', 'bridge');
+  assert.match(e['mode-note'].textContent, /未提供同目录 Fork/);
+  assert.equal(e['fork-retry'].textContent, '重新检测');
+  assert.ok(e.share.disabled);
+  assert.deepEqual(shares(), []);
+  assert.ok(!sent.some(m => m.type === 'reconnect-desktop'));
+});
+
+test('direct and fork links may coexist, menus view the actual target, existing discussion and rebuild limits are visible', () => {
+  const direct = { ...room(), threadId: 'A', roomId: 'a', intranetOnly: false };
+  const fork = { ...room(), threadId: 'B', roomId: 'b', intranetOnly: false };
+  const { e, state, nodes, shares, receive, threadRows, sent } = forkPage({
+    forks: [{ sourceId: 'A', threadId: 'B', previous: ['C'] }], rooms: [direct, fork] });
+  assert.ok(nodes().some(node => node.textContent === 'Fork 分支'));
+  assert.ok(nodes().some(node => node.textContent === '原会话'));
+  assert.match(threadRows()[2].firstElementChild.getAttribute('aria-label'), /旧分支/);
+  threadRows()[0].oncontextmenu({ preventDefault() {} });
+  e['menu-mode'].onclick();
+  assert.match(e['mode-note'].textContent, /已有的讨论/);
+  assert.match(e['fork-warning'].textContent, /正常邀请仍有效/);
+  assert.ok(e['fork-rebuild'].disabled);
+  assert.equal(e['menu-share-label'].textContent, '查看公网邀请');
+  e['menu-share'].onclick();
+  assert.equal(nodes().filter(node => node.className === 'room').at(-1).scrolledIntoView, true);
+  assert.equal(shares().length, 0);
+  receive({ ...state, rooms: [direct] });
+  threadRows()[0].oncontextmenu({ preventDefault() {} }); e['menu-mode'].onclick();
+  assert.equal(e['menu-share-label'].textContent, '生成公网邀请');
+  e['menu-share'].onclick();
+  assert.deepEqual(shares()[0], { type: 'share-fork', expectedBranch: 'B', threadId: 'A', intranetOnly: false, ownerName: 'Owner' });
+  assert.equal(sent.some(m => m.type === 'fork-status'), false, 'reuse does not ask A to fork');
+  receive({ type: 'error', operation: 'share-fork', message: 'synthetic error' });
+  assert.ok(e['mode-fork'].checked && !e.share.disabled);
+  assert.equal(e['mode-note'].title, 'B');
+  e.share.onclick();
+  assert.deepEqual(shares()[1], shares()[0], 'retry must still address B');
+  receive({ type: 'error', operation: 'share-fork', message: 'synthetic error' });
+  threadRows()[0].firstElementChild.onclick();
+  assert.ok(e['mode-direct'].checked && !e.share.disabled);
+});
+
+test('rebuild needs an explicit decision about the current branch and cannot race another window', () => {
+  const { e, state, choose, shares, receive } = forkPage({ forks: [{ sourceId: 'A', threadId: 'B', previous: [] }] });
+  choose('mode-fork'); e['fork-rebuild'].onclick();
+  assert.ok(e['fork-dialog'].open);
+  e['fork-cancel'].onclick();
+  assert.equal(e['mode-direct'].checked, true);
+  choose('mode-fork'); e['fork-rebuild'].onclick();
+  receive({ ...state, forks: [{ sourceId: 'A', threadId: 'C', previous: ['B'] }] });
+  e['fork-confirm'].onclick();
+  assert.equal(shares().length, 0);
+  e['fork-rebuild'].onclick(); e['fork-confirm'].onclick();
+  assert.deepEqual(shares(), [{ type: 'share-fork', threadId: 'A', intranetOnly: false, ownerName: 'Owner',
+    expectedBranch: 'C', rebuildFrom: 'C' }]);
+});
+
+test('pending forks expose the precise retry and a separate confirmed dismissal without deleting the host session', () => {
+  const pending = { operationId: 'op', threadId: 'C' };
+  const { e, choose, sent, shares, receive, state, threadRows } = forkPage({ forks: [{ sourceId: 'A', pending }] });
+  choose('mode-fork');
+  assert.match(e['fork-warning'].textContent, /C/);
+  e.share.onclick(); assert.equal(shares()[0].resumeOperation, 'op');
+  receive({ type: 'error', operation: 'share-fork', message: 'failed' });
+  threadRows()[2].firstElementChild.onclick(); assert.ok(e.share.disabled);
+  threadRows()[0].firstElementChild.onclick(); choose('mode-fork');
+  e['fork-discard'].onclick(); assert.ok(e['fork-dialog'].open);
+  e['fork-confirm'].onclick();
+  assert.deepEqual(sent.at(-1), { type: 'discard-fork-check', threadId: 'A', operationId: 'op', confirmed: true });
+  receive({ ...state, forks: [] }); receive({ type: 'fork-check-cleared' });
+  assert.ok(e['mode-direct'].checked);
+});
+
+test('old services never advertise fork actions and failed default changes restore the saved setting', () => {
+  const { e, state, choose, receive, sent } = forkPage();
+  choose('fork-default');
+  receive({ type: 'error', operation: 'set-fork-default', message: 'synthetic' });
+  assert.ok(!e['fork-default'].disabled && !e['fork-default'].checked);
+  receive({ ...state, forks: undefined });
+  assert.ok(e['share-mode'].hidden && e['fork-setting'].hidden && e['menu-mode'].hidden);
+  assert.equal(sent.some(item => item.type === 'share-fork'), false);
+});
+
+test('opening the optional LAN API takes one directory, sends no defaults by accident and never saves the key in preferences', () => {
+  const storage = new Map(), page = browser({ storage }), e = page.elements;
+  const api = { enabled: false, online: false, keys: [], origins: [], port: 47831 };
+  const state = { type: 'state', rooms: [], settings: { shareLimit: 10 },
+    network: { perShare: true, interfaces: [{ address: '192.168.42.2', name: 'synthetic' }] } };
+  page.receive(state);
+  assert.ok(e['api-setting'].hidden);
+  page.receive({ ...state, shareApi: api });
+  e['tab-settings'].onclick();
+  assert.equal(e['api-enabled'].checked, false);
+  e['api-enabled'].checked = true; e['api-enabled'].onchange();
+  assert.equal(e['api-editor'].hidden, false);
+  const rootsHint = e['api-roots-hint'];
+  assert.equal(e['api-roots'].getAttribute('aria-describedby'), rootsHint.id);
+  assert.equal(e['api-choose'].getAttribute('aria-describedby'), rootsHint.id);
+  assert.match(rootsHint.textContent, /工作目录（cwd）.*子目录.*JSONL/);
+  assert.equal(e['api-address-row'].hidden, true);
+  e['api-save-key'].onclick();
+  assert.match(e['api-status'].textContent, /路径/);
+  page.window.co2ApiProjects(['/synthetic/job']);
+  e['api-save-key'].onclick();
+  assert.deepEqual(page.sent.at(-1), { type: 'share-api', action: 'add', data: { roots: ['/synthetic/job'],
+    enabled: true, port: 47831, origins: [], address: '192.168.42.2' } });
+  const endpoint = 'https://192.168.42.2:47831/api/v1/shares';
+  const key = { id: 'one', name: '<svg>unsafe</svg>', enabled: true, roots: ['/synthetic/job'] };
+  page.receive({ ...state, shareApi: { ...api, enabled: true, online: true, endpoint, keys: [key] } });
+  const value = 'synthetic-secret-value';
+  page.receive({ type: 'share-api-result', action: 'add', secret: value });
+  assert.equal(e['api-key'].value, value);
+  assert.equal(e['api-url'].value, endpoint);
+  assert.equal(e['api-url'].getAttribute('aria-describedby'), e['api-request-hint'].id);
+  assert.equal(e['api-key'].getAttribute('aria-describedby'), e['api-request-hint'].id);
+  const hint = html.match(/<dl id="api-request-hint"[^>]*>(.*?)<\/dl>/s)[1];
+  assert.match(hint, /Authorization: Bearer &lt;API_KEY&gt;/);
+  assert.match(hint, /Content-Type: application\/json/);
+  assert.match(hint, /"sessionId":"&lt;SESSION_ID&gt;"/);
+  assert.equal(e['api-keys'].children[0].children[0].children[0].textContent, key.name);
+  assert.equal(JSON.stringify([...storage]).includes(value), false);
+  e['tab-sessions'].onclick();
+  assert.equal(e['api-key'].value, '');
+  assert.equal(e['api-created'].hidden, true);
+  e['api-keys'].children[0].children[2].onclick();
+  assert.deepEqual(page.sent.at(-1), { type: 'share-api', action: 'edit', data: { id: key.id, enabled: false } });
+});
+
+test('API rooms expose a stop action with no reusable link, public entrance or persistent admission promise', () => {
+  const page = browser(), active = { ...room(), apiShare: true, intranetOnly: true, inviteUrl: null,
+    inviteExpiresAt: null, threadId: 'synthetic-api-branch', guests: [], proposals: [] };
+  page.receive({ type: 'state', rooms: [active], settings: { shareLimit: 10, autoAdmitVisitors: true },
+    connections: { lan: { state: 'local' } }, network: { perShare: true, lanAddress: '192.168.42.2', interfaces: [{ address: '192.168.42.2' }] } });
+  const text = page.nodes().map(e => e.textContent).join(' ');
+  assert.match(text, /API 专属 Fork/); assert.match(text, /30 分钟/);
+  assert.doesNotMatch(text, /复制邀请|选择内网地址|重启恢复|不设固定到期时间|添加公网/);
+  page.click('停止共享');
+  assert.deepEqual(page.sent.at(-1), { type: 'revoke', roomId: active.roomId });
+});
+
+test('the picker labels API branches and owner review only discards the exact pending API operation', () => {
+  const shareApi = { enabled: true, online: true, origins: [], keys: [], port: 47831 };
+  const apiForks = [{ sourceId: 'A', threadId: 'B' }, { sourceId: 'C', pending: { operationId: 'op' } }];
+  const { e, sent, threadRows, shares } = forkPage({ shareApi, apiForks, settings: { forkByDefault: true } });
+  threadRows()[1].firstElementChild.onclick();
+  assert.match(e['mode-note'].textContent, /接口专属分支/);
+  assert.ok(e.share.disabled && e['mode-fork'].disabled && e['menu-share-lan'].disabled && e['menu-share'].disabled);
+  assert.match(e.share.textContent, /API 专属分支/);
+  e.share.onclick();
+  assert.deepEqual(shares(), []);
+  e['tab-settings'].onclick();
+  const review = e['api-checks'].children[0].children[1];
+  review.onclick(); assert.equal(e['fork-source'].textContent, 'C');
+  e['fork-cancel'].onclick();
+  assert.ok(!sent.some(m => m.type === 'discard-fork-check'));
+  review.onclick(); e['fork-confirm'].onclick();
+  assert.deepEqual(sent.at(-1), { type: 'discard-fork-check', threadId: 'C', operationId: 'op', api: true, confirmed: true });
+});
+
+test('API toggle reflects the pending switch and restores the committed value on failure', () => {
+  const { elements: e, receive, sent } = browser();
+  const state = { type: 'state', rooms: [], settings: {}, network: network({}),
+    shareApi: { enabled: true, online: true, keys: [{ id: 'x', name: 'example', roots: ['/job'], enabled: true }],
+      origins: [], port: 47831 } };
+  receive(state);
+  e['api-enabled'].checked = false; e['api-enabled'].onchange();
+  assert.deepEqual(sent.at(-1), { type: 'share-api', action: 'configure', data: { enabled: false } });
+  receive(state);
+  assert.equal(e['api-enabled'].checked, false);
+  assert.equal(e['api-enabled'].disabled, true);
+  receive({ type: 'error', operation: 'share-api', message: 'write failed' });
+  assert.equal(e['api-enabled'].checked, true);
+  assert.equal(e['api-enabled'].disabled, false);
 });

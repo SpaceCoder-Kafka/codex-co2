@@ -6,11 +6,12 @@ import path from 'node:path';
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { CAPABILITIES, CAPABILITY_IDS, PROTOCOL, validateHello, normalizeView, validateSessionList, capabilityMatrix } from '../lib/host-protocol.mjs';
+import { CAPABILITIES, CAPABILITY_IDS, PROTOCOL, validateHello, normalizeView, validateSessionList, capabilityMatrix,
+  validateForkStatus, validateForkResult } from '../lib/host-protocol.mjs';
 import { createHostHub } from '../lib/host-hub.mjs';
 import { createHostProvider, readHubDescriptor } from '../lib/host-provider-sdk.mjs';
 import { HostedThread } from '../lib/hosted-thread.mjs';
-import { openHostSession } from '../lib/host-session.mjs';
+import { openHostSession, providerFork } from '../lib/host-session.mjs';
 import { withHostProviders, hostSources, providerThread } from '../lib/host-sources.mjs';
 import { hostProviderContract } from './helpers/host-contract.mjs';
 import { SharedRoom, secret } from '../lib/host.mjs';
@@ -337,4 +338,130 @@ test('a file-only legacy provider cannot offer assistant source as originals, bu
   assert.equal(thread.sourceAvailable, false);
   assert.deepEqual(snapshot.items.flatMap(item => item.files?.map(f => [item.role, f.name]) ?? []),
     [['user', 'app.mjs'], ['assistant', 'README.md'], ['assistant', 'report.pdf']]);
+});
+
+test('native fork statuses and receipts accept no content, never alias their source, and bind the operation', () => {
+  const request = { sessionId: 'main', operationId: randomUUID() };
+  const receipt = { sessionId: 'new', sourceId: 'main', operationId: request.operationId };
+  for (const status of ['unknown', 'unavailable', 'unsupported', 'native']) assert.deepEqual(validateForkStatus({ status }), { status });
+  for (const value of [{ status: 'copy' }, { status: 'native', reason: 'busy' }, { status: 'unknown', preview: 'secret' },
+    { status: 'unavailable', reason: 'arbitrary' }]) assert.throws(() => validateForkStatus(value), { code: 'invalid_fork_status' });
+  assert.deepEqual(validateForkResult(receipt, request), receipt);
+  for (const changes of [{ sessionId: 'MAIN' }, { sessionId: 'a/b' }, { operationId: randomUUID() }, { sourceId: 'irrelevant' },
+    { invite: 'secret' }, { messages: [] }]) {
+    assert.throws(() => validateForkResult({ ...receipt, ...changes }, request), { code: 'invalid_fork_result' });
+  }
+});
+
+test('a negotiated fork is selected, rechecked, non-replayable and recoverable across a host reconnect', async t => {
+  const { connection, desktop, provider, hub } = await setup(t);
+  const handle = providerFork(connection, 's1');
+  const op = randomUUID(), params = { operationId: op, sessionId: 's1' };
+  let busy = true, mutations = 0, reads = 0;
+  desktop.handlers.readSession = () => { reads++; throw Error('no body read'); };
+  desktop.handlers.forkStatus = id => id === 's1' && !busy ? { status: 'native' } : { status: 'unavailable', reason: 'busy' };
+  desktop.handlers.forkSession = (id, opts) => {
+    assert.equal(id, 's1'); assert.equal(opts.operationId, op); assert.ok(opts.canContinue());
+    mutations++; return 'fork1';
+  };
+  assert.deepEqual(await handle.status(), { status: 'unavailable', reason: 'busy' });
+  await assert.rejects(handle.create(op), { outcome: 'notSubmitted' });
+  busy = false;
+  assert.deepEqual(await handle.status(), { status: 'native' }); assert.equal(reads, 0);
+  for (const invalid of [{ ...params, cwd: '/other' }, { ...params, operationId: 'invalid' }, { ...params, messages: [] }]) {
+    await assert.rejects(connection.request('sessions/fork', invalid), { code: 'invalid_fork', outcome: 'notSubmitted' });
+  }
+  await assert.rejects(connection.request('sessions/forkStatus', params), { code: 'invalid_fork' });
+  await assert.rejects(handle.create(op, { reconcile: true }), { code: 'fork_unconfirmed' });
+  assert.equal(mutations, 0);
+  assert.equal(await handle.create(op), 'fork1');
+  await assert.rejects(handle.create(op), { code: 'fork_unconfirmed' });
+  await assert.rejects(connection.request('sessions/forkResult', { ...params, sessionId: 's2' }), { code: 'fork_unconfirmed' });
+  await assert.rejects(connection.request('session/read', { sessionId: 'fork1' }), { code: 'session_not_open' });
+  assert.equal(mutations, 1); assert.equal(reads, 0);
+  provider.stop(); await until(() => connection.closed);
+  provider.start();
+  const fresh = await until(() => hub.providers().find(p => p !== connection));
+  await assert.rejects(handle.create(randomUUID()), { outcome: 'notSubmitted' });
+  assert.equal(await providerFork(fresh, 's1').create(op, { reconcile: true }), 'fork1');
+  assert.equal(mutations, 1);
+});
+
+test('an older hub cannot invoke a newer provider fork extension it never negotiated', async t => {
+  const { connection, desktop, provider, hub, runtimeDir } = await setup(t);
+  provider.stop(); await until(() => connection.closed);
+  const file = path.join(runtimeDir, 'host-hub.json'), descriptor = JSON.parse(fs.readFileSync(file));
+  descriptor.extensions = descriptor.extensions.filter(key => key !== 'sessions.fork');
+  fs.writeFileSync(file, JSON.stringify(descriptor));
+  let called = false;
+  desktop.handlers.forkStatus = () => { called = true; return { status: 'native' }; };
+  desktop.handlers.forkSession = () => { called = true; return 'child'; };
+  provider.start();
+  const old = await until(() => hub.providers().find(c => c !== connection));
+  assert.equal(old.capabilities['sessions.fork'], 'none');
+  assert.deepEqual(await providerFork(old, 's1').status(), { status: 'unknown' });
+  await assert.rejects(old.request('sessions/fork', { sessionId: 's1', operationId: randomUUID() }), { code: 'fork_unavailable' });
+  assert.equal(called, false);
+  const live = await openHostSession(old, 's1'); assert.ok((await live.read()).turns.length); await live.close();
+});
+
+test('project metadata is an independently negotiated exact-ID lookup without open, list or body', async t => {
+  const { connection, desktop } = await setup(t);
+  const handle = providerFork(connection, 's1');
+  for (const method of ['openSession', 'listSessions', 'readSession']) desktop.handlers[method] = () => assert.fail(method);
+  desktop.handlers.projectFor = id => id === 's1' ? '/synthetic/project' : null;
+  assert.equal(await handle.project(), '/synthetic/project');
+  assert.equal(await providerFork(connection, 's2').project(), null);
+  await assert.rejects(connection.request('sessions/project', { sessionId: 's1', cwd: '/elsewhere' }), { code: 'invalid_project' });
+  await assert.rejects(connection.request('session/read', { sessionId: 's1' }), { code: 'session_not_open' });
+  for (const bad of ['a'.repeat(4097), '/root\0secret', { cwd: '/root', title: 'private' }]) {
+    desktop.handlers.projectFor = () => bad;
+    await assert.rejects(handle.project(), { code: 'invalid_project' });
+  }
+  const legacy = await setup(t, { capabilities: { ...allCaps(), 'sessions.project': 'none' } });
+  legacy.desktop.handlers.projectFor = () => assert.fail('old providers cannot authorize projects');
+  await assert.rejects(providerFork(legacy.connection, 's1').project(), { code: 'project_unavailable' });
+});
+
+test('notices are optional, scoped, status-checked and never opaque error objects', () => {
+  const caps = allCaps('full');
+  const { 'read.notices': ignored, ...legacy } = caps;
+  const hello = validateHello({ type: 'hello', protocol: PROTOCOL, generation: 'g', provider: { id: 'x-desktop', name: 'X', version: '1' },
+    instance: { id: 'i' }, capabilities: legacy }, 'g');
+  assert.equal(hello.capabilities['read.notices'], 'none');
+  const failure = { kind: 'failed', text: 'Limit', retryAt: '2026-12-25T01:00:00Z' };
+  const tool = { id: 'm', type: 'activity', activity: 'tool', title: 'test', status: 'failed', tool: { name: 'test', output: 'result', error: 'tool reason' } };
+  const view = (notice, status = 'failed', items = [tool]) => ({ title: 'T', status: 'idle', turns: [{ id: 't', status, items, notice }] });
+  assert.deepEqual(normalizeView(view(failure), caps), view(failure));
+  assert.throws(() => normalizeView(view(failure, 'failed', []), legacy), { code: 'invalid_view' });
+  assert.throws(() => normalizeView(view(undefined), legacy), { code: 'invalid_view' });
+  assert.equal(normalizeView(view(failure), { ...caps, 'read.tools': 'none' }).turns[0].notice, undefined);
+  for (const notice of [{ ...failure, turnId: 'other' }, { ...failure, retryAt: 'tomorrow' }, { ...failure, text: 'a'.repeat(65537) },
+    { ...failure, details: {} }, { ...failure, text: {} }, { kind: 'retrying' }, { kind: 'unknown' }, null]) {
+    assert.throws(() => normalizeView(view(notice), caps), { code: 'invalid_view' });
+  }
+  assert.throws(() => normalizeView(view(failure, 'completed'), caps), { code: 'invalid_view' });
+  assert.throws(() => normalizeView(view(failure, 'failed', [{ ...tool, status: 'completed' }]), caps), { code: 'invalid_view' });
+  assert.equal(normalizeView(view({ kind: 'paused' }, 'running'), caps).turns[0].notice.kind, 'paused');
+});
+
+test('the same extensions are negotiated for reads and paged history on an older hub', async t => {
+  const { connection, desktop, provider, hub, runtimeDir } = await setup(t);
+  provider.stop(); await until(() => connection.closed);
+  const file = path.join(runtimeDir, 'host-hub.json'), descriptor = JSON.parse(fs.readFileSync(file));
+  descriptor.extensions = descriptor.extensions.filter(key => key !== 'read.notices');
+  fs.writeFileSync(file, JSON.stringify(descriptor));
+  const seen = [];
+  desktop.handlers.exportSession = desktop.handlers.readSession = (id, caps) => {
+    seen.push(caps);
+    return { title: 'T', status: 'idle', turns: [], ...(caps?.['read.notices'] && { notice: { kind: 'failed' } }) };
+  };
+  provider.start();
+  const old = await until(() => hub.providers().find(c => c !== connection));
+  const live = await openHostSession(old, 's1');
+  assert.equal((await live.read()).notice, undefined);
+  assert.equal((await live.readExport()).notice, undefined);
+  assert.equal(seen.length, 2);
+  for (const caps of seen) assert.ok(caps && !Object.hasOwn(caps, 'read.notices'));
+  await live.close();
 });

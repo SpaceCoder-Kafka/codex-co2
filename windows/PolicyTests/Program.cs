@@ -1,9 +1,22 @@
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using CodexCo2;
 
 void Check(bool value) { if (!value) throw new Exception("Synthetic Windows policy test failed"); }
+var pair = Policy.CreateApiCertificate("192.168.44.14");
+using (var leaf = X509Certificate2.CreateFromPem(pair.Cert, pair.Key))
+{
+    Check(leaf.HasPrivateKey && leaf.MatchesHostname("192.168.44.14", allowCommonName: false));
+    Check(!leaf.MatchesHostname("192.168.44.15") && !leaf.MatchesHostname("localhost"));
+    Check(!pair.Cert.Contains("PRIVATE KEY") && leaf.NotAfter.ToUniversalTime() > DateTime.UtcNow.AddDays(364));
+}
+foreach (var invalidAddress in new[] { "127.0.0.1", "203.0.113.1", "192.168.044.14", "::1" })
+{
+    try { Policy.CreateApiCertificate(invalidAddress); Check(false); }
+    catch (ArgumentException) { }
+}
 var token = new string('A', 43);
 var fragment = "#room=synthetic-room&invite=" + token + "&k=" + token;
 foreach (var host in new[] { "https://synthetic.example/", "http://10.1.2.3:8080/", "http://172.16.2.3:8080/", "http://192.168.1.2:8090/",

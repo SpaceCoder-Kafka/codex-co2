@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 
 const MAX_FRAME = 8 * 1024 * 1024;
 const MAX_SELECTED = 256;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const RESOURCE_URI = 'ui://co2-desktop-bridge/status.html';
 const run = promisify(execFile);
 const failure = code => Object.assign(new Error(code), { code });
@@ -53,8 +54,7 @@ function startResult(error) {
   return {
     content: [{ type: 'text', text: waiting ? '正在等待此电脑上的 Codex Co² 启动或重新连接。' : 'Codex Co² 桥接暂不可用，请在 Co² 中检查连接状态。' }],
     structuredContent: waiting ? { status: 'waiting', reason } : { status: 'unavailable', errorCode: reason },
-    // The status request succeeded. An unavailable bridge remains disconnected;
-    // protocol-level errors would prevent Desktop from rendering this status App.
+    // The App renders unavailable and waiting statuses itself.
     isError: false,
   };
 }
@@ -159,6 +159,13 @@ export async function startDesktopBridge({ runtimeDir, sourceThreadId, nativeReq
   if (typeof sourceThreadId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$/.test(sourceThreadId)) throw failure('desktop_source_thread_required');
   const catalog = await nativeRequest('tools/list', { threadStartKind: 'all' });
   if (!Array.isArray(catalog?.tools) || !catalog.tools.some(tool => tool.name === 'read_thread')) throw failure('desktop_read_interface_unavailable');
+  const fork = catalog.tools.find(tool => tool.name === 'fork_thread')?.inputSchema?.properties;
+  const environments = fork?.environment?.anyOf;
+  const canFork = fork?.threadId?.type === 'string' && Array.isArray(environments)
+    && environments.some(value => {
+      const type = value?.properties?.type;
+      return type?.const === 'same-directory' || Array.isArray(type?.enum) && type.enum.includes('same-directory');
+    });
   const descriptor = await readBridgeDescriptor(runtimeDir);
   const selected = new Set();
   const pendingIds = new Set();
@@ -213,11 +220,32 @@ export async function startDesktopBridge({ runtimeDir, sourceThreadId, nativeReq
       selected.add(message.threadId);
       return;
     }
-    if (message?.type !== 'read_page' || typeof message.id !== 'string' || message.id.length > 100
+    if (!['read_page', 'fork_thread'].includes(message?.type) || typeof message.id !== 'string' || message.id.length > 100
       || pendingIds.has(message.id) || pendingIds.size >= 32) throw failure('unexpected_manager_message');
     pendingIds.add(message.id);
     try {
       if (!selected.has(message.threadId)) throw failure('thread_not_selected');
+      if (message.type === 'fork_thread') {
+        if (!canFork || !UUID.test(message.threadId) || !UUID.test(message.id)
+          || Object.keys(message).some(k => !['type', 'threadId', 'id'].includes(k))) throw failure('desktop_fork_unavailable');
+        // The caller cannot choose a worktree, prompt, host, tool, or a target
+        // for subsequent messages. Desktop assigns the new identity.
+        const result = await nativeRequest('tools/call', {
+          arguments: { threadId: message.threadId, environment: { type: 'same-directory' } },
+          callerSource: 'codex', callId: `co2-fork-${message.id}`, hostId: 'local', namespace: 'codex_app',
+          threadId: sourceThreadId, tool: 'fork_thread', turnId: `mcp-turn-${message.id}`,
+        });
+        if (result?.success === false) throw failure('desktop_fork_rejected');
+        const parts = result?.contentItems;
+        if (result?.success !== true || !Array.isArray(parts) || parts.length !== 1 || parts[0]?.type !== 'inputText') throw failure('desktop_fork_unknown');
+        const value = JSON.parse(parts[0].text);
+        if (value?.status !== 'created' || value.environment?.type !== 'same-directory'
+          || value.sourceThreadId !== message.threadId || typeof value.threadId !== 'string' || !UUID.test(value.threadId)
+          || value.threadId.toLowerCase() === message.threadId.toLowerCase()
+          || value.synchronization?.status !== 'complete') throw failure('desktop_fork_unknown');
+        send({ type: 'reply', id: message.id, result: { sourceThreadId: message.threadId, threadId: value.threadId } });
+        return;
+      }
       const { turnId: expectedTurnId, ...options } = normalizeReadOptions(message.options);
       const result = await nativeRequest('tools/call', {
         arguments: { ...options, threadId: message.threadId, hostId: 'local' },
@@ -268,9 +296,20 @@ export async function startDesktopBridge({ runtimeDir, sourceThreadId, nativeReq
       }
     });
   });
-  send({ type: 'hello', protocol: 1, generation: descriptor.generation, sourceThreadId, itemPaging: true });
+  send({ type: 'hello', protocol: 1, generation: descriptor.generation, sourceThreadId, itemPaging: true, forkThread: canFork });
   await ready;
   return { get connected() { return connected; }, generation: descriptor.generation, sourceThreadId, close };
+}
+
+// A plugin retaining its caller can retry even if the native tool catalog
+// stalls. Report that fact without exposing the caller or claiming a connection.
+function announceRecovery(descriptor) {
+  const request = http.request({ hostname: '127.0.0.1', port: descriptor.port, method: 'POST', path: '/bridge/recovering',
+    agent: false, headers: { Authorization: `Bearer ${descriptor.token}`, 'X-Co2-Generation': descriptor.generation,
+      'Content-Length': 0 } }, response => response.resume());
+  request.on('error', () => {});
+  request.setTimeout(2000, () => request.destroy());
+  request.end();
 }
 
 /** Keep the genuine Desktop source context across manager credential rotations. */
@@ -295,6 +334,7 @@ export function createDesktopBridgeController({ runtimeDir, nativeRequest, pollM
   async function connect(descriptor) {
     if (bridge?.connected && bridge.generation === descriptor.generation && bridge.sourceThreadId === sourceThreadId) return;
     lastAttemptGeneration = descriptor.generation;
+    announceRecovery(descriptor);
     bridge?.close();
     // An old stream's close callback may schedule a check, but cannot clear a newer stream.
     const next = await startDesktopBridge({ runtimeDir, sourceThreadId, nativeRequest, onClose: schedule });
@@ -311,12 +351,12 @@ export function createDesktopBridgeController({ runtimeDir, nativeRequest, pollM
         await serialize(async () => {
           if (bridge?.connected) return;
           const descriptor = await readBridgeDescriptor(runtimeDir);
-          // The App can open after a timed-out manager removed its descriptor.
+          // The tool can be called after a timed-out manager removed its descriptor.
           // Genuine source metadata permits the next safe descriptor's first attempt;
           // a failed stream never competes for the same generation indefinitely.
           if (descriptor.generation !== lastAttemptGeneration) await connect(descriptor);
         });
-      } catch { /* Only explicit new manager generations or a new App call trigger retries. */ }
+      } catch { /* Only explicit new manager generations or a new tool call trigger retries. */ }
       finally { schedule(); }
     }, pollMs);
     timer.unref();
@@ -344,10 +384,18 @@ export function createDesktopBridgeController({ runtimeDir, nativeRequest, pollM
 }
 
 const statusHtml = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Codex Co²</title>
-<style>body{font:16px system-ui;padding:32px;color:#222}pre{white-space:pre-wrap}</style>
-<h1>Codex Co²</h1><p>连接此电脑上的 Co²，读取你明确选择共享的会话。</p><pre id="status">正在连接…</pre><button id="reconnect" type="button">重新连接</button>
+<style>
+:root{color-scheme:light dark;font:15px/1.6 system-ui}
+body{margin:0;padding:clamp(20px,5vw,52px)}
+h1{font-size:22px;margin:0}
+p{margin:6px 0 16px}
+button{font:inherit;cursor:pointer;padding:6px 16px;border-radius:9px;background:CanvasText;color:Canvas;border:0}
+</style>
+<h1>Codex Co²</h1><p id="status" role="status">正在连接此电脑上的 Co²…</p>
+<button id="reconnect" type="button" hidden>重新连接</button>
 <script>(()=>{
-let sequence=0,initialized=false,lastDeepLink;
+const status=document.getElementById('status'),retry=document.getElementById('reconnect');
+let sequence=0,initialized=false,lastDeepLink,pending,timeout,closing,disposed=false;
 const send=m=>parent.postMessage(m,'*');
 const changedDeepLink=context=>{
   const url=context?.['openai/deepLink']?.url;
@@ -355,30 +403,91 @@ const changedDeepLink=context=>{
   lastDeepLink=url;
   return true;
 };
-const connect=()=>{
-  if(!initialized)return;
-  document.getElementById('status').textContent='正在连接…';
-  send({jsonrpc:'2.0',id:'co2-connect-'+(++sequence),method:'tools/call',params:{name:'start_bridge',arguments:{}}});
+const fail=message=>{
+  pending=undefined;
+  status.textContent=message;
+  retry.hidden=false;
 };
-document.getElementById('reconnect').onclick=connect;
+const failureMessage=result=>{
+  if(result?.status==='waiting')return '未找到本机的 Co² 服务。请打开 Co² 后重试。';
+  switch(result?.errorCode){
+    case 'desktop_source_thread_required':return 'Codex 未提供连接信息。请确认 Codex 已启动，然后重试。';
+    case 'desktop_read_interface_unavailable':return '当前 Codex 未提供会话读取接口。请检查 Codex 版本。';
+    case 'desktop_request_timeout':return 'Codex 响应超时，请稍后重试。';
+    case 'desktop_pipe_unavailable':case 'desktop_ipc_unavailable':case 'desktop_ipc_closed':
+      return '暂时无法连接 Codex 的本机接口，请稍后重试。';
+    case 'manager_connection_rejected':return 'Co² 未接受本次连接。请在 Co² 中检查连接状态。';
+    case 'unsafe_runtime_directory':case 'unsafe_bridge_descriptor':case 'EACCES':case 'EPERM':case 'ELOOP':
+      return '无法安全访问本机连接文件，请检查 Co² 运行目录的权限。';
+    default:return '连接失败。请确认此电脑上的 Co² 正在运行，然后重试。';
+  }
+};
+const connect=()=>{
+  if(!initialized||disposed)return;
+  clearTimeout(timeout);
+  clearTimeout(closing);
+  retry.hidden=true;
+  status.textContent='正在连接此电脑上的 Co²…';
+  pending='co2-connect-'+(++sequence);
+  timeout=setTimeout(()=>fail('连接超时。请检查 Co² 的连接状态后重试。'),30000);
+  send({jsonrpc:'2.0',id:pending,method:'tools/call',params:{name:'start_bridge',arguments:{}}});
+};
+retry.onclick=connect;
 addEventListener('message',e=>{
-  if(e.source!==parent||e.data?.jsonrpc!=='2.0')return;
+  if(e.source!==parent||e.data?.jsonrpc!=='2.0'||disposed)return;
   const m=e.data;
+  if(m.method==='ui/resource-teardown'){
+    disposed=true;
+    clearTimeout(timeout);
+    clearTimeout(closing);
+    if(m.id!=null)send({jsonrpc:'2.0',id:m.id,result:{}});
+    return;
+  }
   if(m.id==='co2-init'&&m.result&&!initialized){
     changedDeepLink(m.result.hostContext);
     initialized=true;
     send({jsonrpc:'2.0',method:'ui/notifications/initialized'});
     connect();
+    return;
   }
   if(m.method==='ui/notifications/host-context-changed'){
     const changed=changedDeepLink(m.params);
     if(initialized&&changed)connect();
+    return;
   }
-  if(typeof m.id==='string'&&m.id.startsWith('co2-connect-'))document.getElementById('status').textContent=JSON.stringify(m.result?.structuredContent??m.result??m.error,null,2);
-  if(m.method==='ui/notifications/tool-result')document.getElementById('status').textContent=JSON.stringify(m.params?.structuredContent??m.params,null,2);
+  // Only the latest request can dismiss this view. Tool notifications
+  // have no request ID and may describe an earlier launch.
+  if(!pending||m.id!==pending||m.method!==undefined)return;
+  clearTimeout(timeout);
+  pending=undefined;
+  const result=m.result?.structuredContent;
+  if(m.error||m.result?.isError||result?.status!=='connected'){
+    fail(failureMessage(result));
+    return;
+  }
+  status.textContent='已连接。可以返回原会话。';
+  send({jsonrpc:'2.0',method:'ui/notifications/request-teardown',params:{}});
+  // Older hosts may expose only the optional OpenAI close API.
+  closing=setTimeout(()=>{
+    if(disposed||document.hidden)return;
+    try{Promise.resolve(globalThis.openai?.requestClose?.()).catch(()=>{});}catch{}
+  },500);
 });
-send({jsonrpc:'2.0',id:'co2-init',method:'ui/initialize',params:{protocolVersion:'2025-11-21',appInfo:{name:'co2-desktop-bridge',version:'0.1.0'},appCapabilities:{}}});
+send({jsonrpc:'2.0',id:'co2-init',method:'ui/initialize',params:{protocolVersion:'2025-11-21',appInfo:{name:'co2-desktop-bridge',version:'0.1.1'},appCapabilities:{}}});
 })();</script></html>`;
+
+// Only the Desktop executor supplies the caller context. Never infer a caller
+// from a selected chat, tool arguments, or an earlier plugin process.
+function executorThreadId(metadata) {
+  for (const key of ['openai/threadId', 'openai/thread_id', 'codexThreadId', 'codex_thread_id', 'threadId', 'thread_id']) {
+    if (metadata[key] != null) return metadata[key];
+  }
+  let turn = metadata['x-codex-turn-metadata'];
+  if (typeof turn === 'string') {
+    try { turn = JSON.parse(turn); } catch { return; }
+  }
+  return turn?.thread_id ?? metadata.thread?.id;
+}
 
 export function serveBridgeMcp({ runtimeDir = process.env.CO2_BRIDGE_RUNTIME_DIR, pipePath = process.env.CODEX_APP_TOOLS_PIPE_PATH } = {}) {
   const nativeRequest = createNativeDesktopClient(pipePath);
@@ -388,17 +497,19 @@ export function serveBridgeMcp({ runtimeDir = process.env.CO2_BRIDGE_RUNTIME_DIR
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     _meta: { ui: { resourceUri: RESOURCE_URI, visibility: ['app'] }, 'openai/ui': { entrypoints: [{ type: 'global' }] } } };
   async function handle(request) {
-    if (request.method === 'initialize') return { protocolVersion: request.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: {}, resources: {} }, serverInfo: { name: 'co2-desktop-bridge', version: '0.1.0' } };
+    if (request.method === 'initialize') return { protocolVersion: request.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: {}, resources: {} }, serverInfo: { name: 'co2-desktop-bridge', version: '0.1.1' } };
     if (request.method === 'ping') return {};
     if (request.method === 'tools/list') return { tools: [tool] };
     if (request.method === 'resources/list') return { resources: [{ uri: RESOURCE_URI, name: 'Codex Co² connection', mimeType: 'text/html;profile=mcp-app' }] };
     if (request.method === 'resources/templates/list') return { resourceTemplates: [] };
     if (request.method === 'resources/read' && request.params?.uri === RESOURCE_URI) return { contents: [{ uri: RESOURCE_URI, mimeType: 'text/html;profile=mcp-app', text: statusHtml }] };
-    if (request.method !== 'tools/call' || request.params?.name !== 'start_bridge') throw failure('unsupported_mcp_method');
-    const metadata = request.params._meta ?? {};
-    const sourceThreadId = metadata.threadId ?? metadata.thread_id ?? metadata['openai/threadId'] ?? metadata['openai/thread_id'];
-    try { await controller.start(sourceThreadId); return startResult(); }
-    catch (error) { return startResult(error); }
+    if (request.method !== 'tools/call' || request.params?.name !== tool.name) throw failure('unsupported_mcp_method');
+    const { arguments: args = {}, _meta = {} } = request.params;
+    if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length) throw failure('invalid_bridge_arguments');
+    try {
+      await controller.start(executorThreadId(_meta ?? {}));
+      return startResult();
+    } catch (error) { return startResult(error); }
   }
   const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   input.on('line', line => {

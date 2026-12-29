@@ -27,9 +27,9 @@ async function fixture(t, options = {}) {
   const launcher = {
     checkInstallation: async () => { state.checks++; if (state.error) throw state.error; return state.installation; },
     ensureInstalled: async () => { state.installs++; state.installation = 'ready'; },
-    openBridge: async () => { state.opens++; if (!state.noHandshake) await plugin.start('synthetic-source'); },
+    openBridge: async () => { state.opens++; assert.fail('connection must never navigate to an App'); },
   };
-  const connection = createDesktopAppConnection({ bridge, launcher, recoveryWaitMs: 20, connectWaitMs: 40, ...options });
+  const connection = createDesktopAppConnection({ bridge, launcher, recoveryWaitMs: 20, ...options });
   t.after(async () => { await connection.close(); await plugin.close(); await fs.rm(runtimeDir, { recursive: true, force: true }); });
   return { runtimeDir, bridge, plugin, connection, launcher, state };
 }
@@ -47,11 +47,50 @@ test('healthy and concurrently checked bridges reuse the connection without any 
   assert.deepEqual([state.opens, state.installs, state.rotations, disconnects], [0, 0, 0, 0]);
 });
 
+test('an explicit legacy refresh reopens the plugin, preserves reads, and publishes the negotiated capability', async t => {
+  const { runtimeDir, bridge, connection, launcher, state } = await fixture(t);
+  const descriptor = await readBridgeDescriptor(runtimeDir);
+  const request = http.request({ hostname: '127.0.0.1', port: descriptor.port, method: 'POST', path: '/bridge/connect', headers: {
+    Authorization: 'Bearer ' + descriptor.token, 'X-Co2-Generation': descriptor.generation, 'Content-Type': 'application/x-ndjson',
+  } });
+  request.on('error', () => {});
+  t.after(() => request.destroy());
+  request.write(JSON.stringify({ protocol: 1, type: 'hello', itemPaging: true, generation: descriptor.generation,
+    sourceThreadId: 'previous-process' }) + '\n');
+  await bridge.waitConnected({ timeoutMs: 1000 });
+  await connection.check(); await connection.check();
+  assert.equal(connection.getInfo().forkSupport, 'legacy');
+  assert.equal(connection.connected, true);
+  assert.equal(state.opens, 0);
+  const changes = []; connection.on('state-changed', () => changes.push(connection.getInfo().forkSupport));
+  launcher.openBridge = async () => { state.opens++; throw new Error('synthetic open failure'); };
+  await assert.rejects(connection.reconnect(), /synthetic open failure/);
+  assert.equal(connection.connected, true);
+  assert.equal(bridge.sourceThreadId, 'previous-process');
+  const plugin = createDesktopBridgeController({ runtimeDir, nativeRequest: async method => {
+    assert.equal(method, 'tools/list');
+    return { tools: [{ name: 'read_thread' }, { name: 'fork_thread', inputSchema: { properties: {
+      threadId: { type: 'string' }, environment: { anyOf: [{ properties: { type: { const: 'same-directory' } } }] },
+    } } }] };
+  } });
+  t.after(() => plugin.close());
+  launcher.openBridge = async () => { state.opens++; await plugin.start('new-process'); };
+  await Promise.all([connection.reconnect(), connection.reconnect()]);
+  assert.equal(connection.supportsFork, true);
+  assert.equal(connection.getInfo().forkSupport, 'native');
+  assert.deepEqual(changes, ['native']);
+  assert.equal(bridge.sourceThreadId, 'new-process');
+  await connection.reconnect();
+  assert.deepEqual([state.opens, state.rotations, state.installs], [2, 0, 0]);
+  await connection.close();
+  assert.equal(bridge.eventEmitter.listenerCount('capabilities-changed'), 0);
+});
+
 test('a passive timeout keeps its descriptor and accepts a late authenticated plugin without navigation', async t => {
   const { runtimeDir, bridge, connection, plugin, state } = await fixture(t);
   const before = await readBridgeDescriptor(runtimeDir);
   await connection.check();
-  assert.equal(connection.getInfo().state, 'retrying');
+  assert.equal(connection.getInfo().state, 'connect-required');
   assert.deepEqual(await readBridgeDescriptor(runtimeDir), before);
   const ready = once(connection, 'connected');
   await plugin.start('synthetic-source'); await ready;
@@ -77,20 +116,45 @@ test('temporary Desktop IPC failures recover with fresh generations and no manag
   assert.equal(connection.getInfo().state, 'closed', 'a finishing handshake cannot override shutdown');
 });
 
-test('passive retries stop at the limit and retain the last descriptor for a late plugin', { timeout: 3000 }, async t => {
+test('a fresh plugin with no caller skips futile rotations and still accepts a late App', { timeout: 3000 }, async t => {
   const { connection, plugin, state } = await fixture(t, { retryDelaysMs: [5, 10] });
   await connection.check();
-  assert.equal(connection.getInfo().state, 'retrying');
-  await once(connection, 'state-changed');
   assert.equal(connection.getInfo().state, 'connect-required');
-  assert.deepEqual([state.rotations, state.opens, state.installs], [2, 0, 0]);
+  await delay(80);
+  assert.deepEqual([state.checks, state.rotations, state.opens, state.installs], [1, 0, 0, 0]);
+  // A late caller starts the retry clock. Let the real loopback handshake
+  // finish before advancing past the fixture's 5 ms retry deadline.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   await plugin.start('synthetic-source');
+  t.mock.timers.tick(80);
   assert.equal(connection.connected, true);
+  assert.equal(state.rotations, 0);
 });
 
-test('passive retries recheck installation and stop before rotating a disabled plugin', { timeout: 3000 }, async t => {
-  const { connection, state } = await fixture(t, { retryDelaysMs: [10, 20] });
+test('a late caller resumes the remaining retry budget when the initial native request fails', { timeout: 3000 }, async t => {
+  const { connection, plugin, state } = await fixture(t, { recoveryWaitMs: 60, retryDelaysMs: [10] });
   await connection.check();
+  assert.equal(connection.getInfo().state, 'connect-required');
+  state.failChecks = 1;
+  const ready = once(connection, 'connected');
+  await assert.rejects(plugin.start('synthetic-source'), { code: 'desktop_ipc_unavailable' });
+  await ready;
+  assert.deepEqual([state.reads, state.rotations, state.opens], [2, 1, 0]);
+});
+
+async function recoveringFixture(t, options) {
+  const result = await fixture(t, { recoveryWaitMs: 60, ...options });
+  result.state.failChecks = 1;
+  const hint = once(result.bridge.eventEmitter, 'source-context');
+  await assert.rejects(result.plugin.start('synthetic-source'), { code: 'desktop_ipc_unavailable' });
+  await hint;
+  await result.connection.check();
+  assert.equal(result.connection.getInfo().state, 'retrying');
+  return result;
+}
+
+test('passive retries recheck installation and stop before rotating a disabled plugin', async t => {
+  const { connection, state } = await recoveringFixture(t, { retryDelaysMs: [10, 20] });
   state.installation = 'disabled';
   await once(connection, 'state-changed');
   assert.equal(connection.getInfo().state, 'disabled');
@@ -99,60 +163,60 @@ test('passive retries recheck installation and stop before rotating a disabled p
 });
 
 test('a click during backoff takes over and cancels subsequent passive checks', async t => {
-  const { connection, state } = await fixture(t, { retryDelaysMs: [50], connectWaitMs: 1000 });
-  await connection.check();
+  const { connection, state } = await recoveringFixture(t, { retryDelaysMs: [50] });
+  await connection.reconnect({ openBridge: true });
   assert.equal(connection.getInfo().state, 'retrying');
   const click = connection.reconnect();
   assert.equal(connection.reconnect(), click);
   await click;
   await delay(80);
   assert.equal(connection.connected, true);
-  assert.deepEqual([state.checks, state.rotations, state.opens], [2, 1, 1]);
+  assert.deepEqual([state.checks, state.rotations, state.opens], [2, 1, 0]);
 });
 
 test('service shutdown during backoff cancels pending passive checks', async t => {
   const abort = new AbortController();
-  const { connection, state } = await fixture(t, { signal: abort.signal, retryDelaysMs: [10] });
-  await connection.check();
-  assert.equal(connection.getInfo().state, 'retrying');
+  const { state } = await recoveringFixture(t, { signal: abort.signal, retryDelaysMs: [10] });
   abort.abort();
   await delay(50);
   assert.deepEqual([state.checks, state.rotations, state.opens], [1, 0, 0]);
 });
 
-test('an explicit click during passive startup is retained and concurrent clicks open exactly one page', async t => {
+test('concurrent clicks during passive startup trigger one silent retry', async t => {
   const { connection, state } = await fixture(t);
   const passive = connection.check(), first = connection.reconnect();
   assert.equal(connection.reconnect(), first);
   await Promise.all([passive, first]);
-  assert.equal(connection.connected, true);
-  assert.equal(state.opens, 1);
-  await connection.reconnect(); assert.equal(state.opens, 1);
+  assert.equal(connection.getInfo().state, 'connect-required');
+  assert.deepEqual([state.checks, state.rotations, state.opens], [2, 1, 0]);
 });
 
 test('a simultaneous manager refresh cannot consume an earlier connection click', async t => {
   const { connection, state } = await fixture(t);
   const click = connection.reconnect(), refresh = connection.check();
   await Promise.all([click, refresh]);
-  assert.equal(connection.connected, true);
-  assert.equal(state.opens, 1);
+  assert.equal(connection.getInfo().state, 'connect-required');
+  assert.deepEqual([state.checks, state.rotations, state.opens], [2, 1, 0]);
 });
 
 for (const status of ['install-required', 'update-required']) {
   test(`${status} is reported without opening UI until the local manager connects`, async t => {
-    const { connection, state } = await fixture(t);
+    const { connection, state, plugin } = await fixture(t);
     state.installation = status;
     await connection.check();
     assert.equal(connection.getInfo().state, status);
     assert.deepEqual([state.installs, state.opens], [0, 0]);
     await connection.reconnect();
+    assert.equal(connection.getInfo().state, 'connect-required');
+    assert.deepEqual([state.installs, state.opens], [1, 0]);
+    await plugin.start('synthetic-source');
     assert.equal(connection.connected, true);
-    assert.deepEqual([state.installs, state.opens], [1, 1]);
+    assert.deepEqual([state.installs, state.opens], [1, 0]);
   });
 }
 
 test('disabled or unverifiable plugins revoke existing reads and never open an installation or connection page', async t => {
-  const { connection, state, plugin } = await fixture(t);
+  const { connection, state, plugin } = await fixture(t, { recoveryWaitMs: 1000 });
   await plugin.start('synthetic-source'); await connection.check();
   let disconnected = 0; connection.on('disconnected', () => disconnected++);
   state.installation = 'disabled';
@@ -184,14 +248,15 @@ test('updating a plugin already connected at startup requires a fresh handshake 
   assert.deepEqual([state.installs, state.rotations, state.opens], [1, 1, 0]);
 });
 
-test('a connection page timeout retains the listener for a late native handshake', async t => {
-  const { connection, state, plugin } = await fixture(t);
-  state.noHandshake = true;
-  await assert.rejects(connection.reconnect(), { code: 'desktop_bridge_connect_timeout' });
+test('a premature page request is ignored and a late native handshake is accepted', async t => {
+  const { connection, state, plugin } = await fixture(t, { retryDelaysMs: [] });
+  await connection.reconnect({ openBridge: true });
+  assert.equal(state.checks, 0);
+  await connection.check();
   assert.equal(connection.getInfo().state, 'connect-required');
   await plugin.start('synthetic-source');
   assert.equal(connection.connected, true);
-  assert.equal(state.opens, 1);
+  assert.equal(state.opens, 0);
 });
 
 test('closing during passive recovery cancels a queued interactive request and removes its waiters', async t => {
@@ -271,9 +336,9 @@ test('failed bridge upgrades preserve their update action and structural failure
   assert.doesNotMatch(JSON.stringify(diagnostics), /private installation output/);
   launcher.ensureInstalled = async () => { state.installs++; state.installation = 'ready'; };
   await connection.reconnect();
-  assert.equal(connection.connected, true);
+  assert.equal(connection.getInfo().state, 'connect-required');
   assert.equal(state.installs, 2);
-  assert.equal(state.opens, 1);
+  assert.equal(state.opens, 0);
 });
 
 test('a pending first installation retains the install action while an unverified source remains unavailable', async t => {
@@ -287,3 +352,132 @@ test('a pending first installation retains the install action while an unverifie
   assert.equal(connection.getInfo().state, 'unavailable');
   assert.equal(state.opens, 0);
 });
+
+test('a restart loses the caller, while a manager retry alone never opens a page', { timeout: 3000 }, async t => {
+  const { connection, plugin, bridge, state } = await fixture(t, { recoveryWaitMs: 60, retryDelaysMs: [5, 10] });
+  await plugin.start('synthetic-source');
+  await connection.check();
+  assert.equal(connection.connected, true);
+  const needsPage = new Promise(resolve => connection.on('state-changed', () => {
+    if (connection.getInfo().state === 'connect-required') resolve();
+  }));
+  await plugin.close();
+  await needsPage;
+  assert.equal(bridge.hasSourceContext, false);
+  assert.deepEqual([state.rotations, state.opens, state.installs], [1, 0, 0]);
+  await connection.reconnect();
+  await delay(50);
+  assert.equal(connection.getInfo().state, 'connect-required');
+  assert.deepEqual([state.rotations, state.opens, state.installs], [2, 0, 0]);
+});
+
+test('only a separate click after the silent probe opens one page for a missing caller', { timeout: 3000 }, async t => {
+  const { connection, state, launcher, plugin } = await fixture(t, { retryDelaysMs: [10], connectWaitMs: 1000 });
+  launcher.openBridge = async () => { state.opens++; await plugin.start('synthetic-new-source'); };
+  await connection.check();
+  assert.equal(state.opens, 0);
+  assert.equal(connection.getInfo().state, 'connect-required');
+  const first = connection.reconnect({ openBridge: true });
+  assert.equal(connection.reconnect({ openBridge: true }), first);
+  await first;
+  await connection.reconnect({ openBridge: true });
+  assert.equal(connection.connected, true);
+  assert.deepEqual([state.opens, state.rotations, state.installs], [1, 1, 0]);
+});
+
+test('a live plugin with unavailable native IPC blocks the page until the plugin really exits', { timeout: 3000 }, async t => {
+  const { connection, plugin, state, bridge } = await fixture(t, { retryDelaysMs: [10], recoveryWaitMs: 80 });
+  state.failChecks = 10;
+  await assert.rejects(plugin.start('synthetic-source'), { code: 'desktop_ipc_unavailable' });
+  await connection.check();
+  await once(connection, 'state-changed');
+  assert.equal(bridge.hasSourceContext, true);
+  assert.equal(connection.getInfo().state, 'retry-required');
+  await connection.reconnect({ openBridge: true });
+  assert.equal(state.opens, 0);
+  await plugin.close();
+  await connection.reconnect();
+  assert.equal(bridge.hasSourceContext, false);
+  assert.equal(connection.getInfo().state, 'connect-required');
+  state.installation = 'install-required';
+  await connection.reconnect({ openBridge: true });
+  assert.equal(connection.getInfo().state, 'install-required');
+  assert.deepEqual([state.opens, state.installs], [0, 0]);
+});
+
+for (const succeeds of [true, false]) {
+  test('the last probe cancels navigation when a caller returns, native IPC succeeds: ' + succeeds, async t => {
+    const { connection, bridge, plugin, state } = await fixture(t, { retryDelaysMs: [] });
+    await connection.check();
+    assert.equal(connection.getInfo().state, 'connect-required');
+    const rotate = bridge.reconnect;
+    bridge.reconnect = async () => {
+      await rotate();
+      const hint = once(bridge.eventEmitter, 'source-context');
+      state.failChecks = succeeds ? 0 : 1;
+      const resumed = plugin.start('synthetic-source');
+      if (succeeds) await resumed;
+      else await assert.rejects(resumed, { code: 'desktop_ipc_unavailable' });
+      await hint;
+    };
+    await connection.reconnect({ openBridge: true });
+    assert.equal(connection.getInfo().state, succeeds ? 'connected' : 'retry-required');
+    assert.equal(state.opens, 0);
+  });
+}
+
+for (const returnThreadId of [undefined, 'selected']) {
+  test('manual bridge snapshots the target before opening and returns once: ' + (returnThreadId ?? 'latest'), async t => {
+    const calls = [];
+    let latest = 'recent';
+    const catalog = { async returnTarget(id) { calls.push(['lookup', id]); return id ?? latest; } };
+    const { connection, launcher, plugin } = await fixture(t, { catalog,
+      openThread: async id => { calls.push(['return', id, connection.connected]); } });
+    launcher.openBridge = async () => {
+      calls.push(['page']);
+      latest = 'new-background-turn';
+      await plugin.start('synthetic-source');
+    };
+    await connection.check();
+    await connection.reconnect();
+    assert.deepEqual(calls, []);
+    const click = connection.reconnect({ openBridge: true, returnThreadId });
+    assert.equal(connection.reconnect({ openBridge: true, returnThreadId: 'other' }), click);
+    await click;
+    await connection.check();
+    await connection.reconnect({ openBridge: true });
+    const target = returnThreadId ?? 'recent';
+    assert.deepEqual(calls, [['lookup', returnThreadId], ['page'], ['lookup', target], ['return', target, true]]);
+  });
+}
+
+for (const scenario of ['archived', 'index-error', 'navigation-error', 'late', 'resumed', 'timeout']) {
+  test('bridge return is optional and scoped to a timely page handshake: ' + scenario, async t => {
+    const opened = [];
+    const catalog = { async returnTarget(id) {
+      if (scenario === 'index-error') throw new Error('no index');
+      if (scenario === 'resumed') await plugin.start('synthetic-source');
+      return id && scenario === 'archived' ? null : 'recent';
+    } };
+    const { connection, launcher, plugin, state } = await fixture(t, { catalog, connectWaitMs: 40,
+      openThread: async id => { opened.push(id); throw new Error('link rejected'); } });
+    launcher.openBridge = async () => {
+      state.opens++;
+      if (scenario === 'timeout') return;
+      await plugin.start('synthetic-source');
+      if (scenario === 'late') {
+        const now = Date.now();
+        t.mock.method(Date, 'now', () => now + 11000);
+      }
+    };
+    await connection.check();
+    const click = connection.reconnect({ openBridge: true });
+    if (scenario === 'timeout') {
+      await assert.rejects(click, { code: 'desktop_bridge_connect_timeout' });
+      await plugin.start('synthetic-source');
+    } else await click;
+    assert.equal(connection.connected, true);
+    assert.equal(state.opens, scenario === 'resumed' ? 0 : 1);
+    assert.deepEqual(opened, scenario === 'navigation-error' ? ['recent'] : []);
+  });
+}

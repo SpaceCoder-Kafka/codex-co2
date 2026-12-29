@@ -211,7 +211,8 @@ test('receiver credential, generation, sealed requests, Origin check and fresh-s
   assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
   assert.notEqual(d.token, hub.token);
   const host = await readHubDescriptor(runtimeDir);
-  assert.deepEqual(host.extensions, ['sessions.import', 'read.source', 'read.visual']);
+  assert.deepEqual(host.extensions, ['sessions.import', 'sessions.project', 'sessions.fork', 'read.source', 'read.visual', 'read.notices']);
+  assert.equal(d.extensions, undefined);
   assert.equal(host.key, undefined);
   const post = async headers => {
     const res = await fetch('http://127.0.0.1:' + hub.port + RECEIVER_PATH, { method: 'POST', body: '{"method":"targets"}',
@@ -227,6 +228,9 @@ test('receiver credential, generation, sealed requests, Origin check and fresh-s
   assert.equal(plugin.id, 'sample');
   assert.equal((await plugin.request('sessions/importStatus')).available, true);
   const data = input();
+  await assert.rejects(plugin.request('sessions/forkStatus', { sessionId: 'existing' }));
+  await assert.rejects(plugin.request('sessions/fork', { sessionId: 'existing', operationId: randomUUID() }));
+  await assert.rejects(plugin.request('sessions/forkResult', { sessionId: 'existing', operationId: randomUUID() }));
   await assert.rejects(plugin.request('session/deliver', data));
   await assert.rejects(plugin.request('sessions/import', { ...data, cwd: '/bad' }));
   await assert.rejects(plugin.request('sessions/revealImported', { importId: data.importId, sessionId: 'new-id' }));

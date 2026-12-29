@@ -398,7 +398,7 @@ test('connection waiting can be cancelled without leaving listeners', async t =>
   assert.equal(manager.eventEmitter.listenerCount('connected'), 0);
 });
 
-test('an authenticated MCP process follows a new manager generation without another App call', async t => {
+test('an authenticated MCP process follows a new manager generation without another tool call', async t => {
   const { runtimeDir, manager } = await fixture(t);
   const calls = [];
   const controller = createDesktopBridgeController({ runtimeDir, nativeRequest: catalogOrRead(calls), pollMs: 5 });
@@ -419,7 +419,7 @@ test('an authenticated MCP process follows a new manager generation without anot
   await assert.rejects(manager.waitConnected({ timeoutMs: 30 }), { code: 'desktop_bridge_connect_timeout' });
 });
 
-test('a new genuine App caller replaces the same-generation stream and preserves only selected targets', async t => {
+test('a new genuine tool caller replaces the same-generation stream and preserves only selected targets', async t => {
   const { runtimeDir, manager, descriptor } = await fixture(t);
   const calls = [];
   const controller = createDesktopBridgeController({ runtimeDir, nativeRequest: catalogOrRead(calls), pollMs: 5 });
@@ -462,7 +462,7 @@ test('automatic recovery requires genuine source metadata and never retries a fa
   assert.equal(manager.sourceThreadId, 'synthetic-source');
 });
 
-test('a genuine App call made after manager timeout connects when a new descriptor appears', async t => {
+test('a genuine tool call made after manager timeout connects when a new descriptor appears', async t => {
   const runtimeDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'co2-late-manager-test-')));
   const calls = [];
   const controller = createDesktopBridgeController({ runtimeDir, nativeRequest: catalogOrRead(calls), pollMs: 5 });
@@ -483,11 +483,12 @@ test('a genuine App call made after manager timeout connects when a new descript
   assert.equal(calls.filter(call => call.method === 'tools/list').length, 2);
 });
 
-test('MCP start reports waiting without breaking its App and later reports a real connection', async t => {
+test('only the bridge App exposes start and reports waiting before a real connection', async t => {
   const runtimeDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'co2-mcp-status-test-')));
   const pipePath = path.join(runtimeDir, 'native.sock');
   let manager, nativeCalls = 0;
-  const native = net.createServer(socket => socket.once('data', () => {
+  const native = net.createServer(socket => socket.once('data', bytes => {
+    assert.equal(JSON.parse(bytes.subarray(4)).method, 'tools/list');
     nativeCalls += 1;
     const body = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [{ name: 'read_thread' }] } }));
     const frame = Buffer.alloc(4 + body.length); frame.writeUInt32LE(body.length); body.copy(frame, 4); socket.end(frame);
@@ -496,8 +497,10 @@ test('MCP start reports waiting without breaking its App and later reports a rea
   t.after(async () => { await manager?.close(); await new Promise(resolve => native.close(resolve)); await fs.rm(runtimeDir, { recursive: true, force: true }); });
   const request = mcpProcess(t, { runtimeDir, pipePath });
   const params = { name: 'start_bridge', arguments: {}, _meta: { threadId: 'synthetic-status-source' } };
-  await request('initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'synthetic', version: '1' }, capabilities: {} });
+  const initialized = await request('initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'synthetic', version: '1' }, capabilities: {} });
   const catalog = await request('tools/list');
+  assert.deepEqual(initialized.result.capabilities, { tools: {}, resources: {} });
+  assert.deepEqual(catalog.result.tools.map(tool => tool.name), ['start_bridge']);
   assert.deepEqual(catalog.result.tools[0]._meta.ui, { resourceUri: 'ui://co2-desktop-bridge/status.html', visibility: ['app'] });
   assert.deepEqual(catalog.result.tools[0]._meta['openai/ui'].entrypoints, [{ type: 'global' }]);
   const waiting = await request('tools/call', params);
@@ -505,18 +508,26 @@ test('MCP start reports waiting without breaking its App and later reports a rea
   assert.deepEqual(waiting.result.structuredContent, { status: 'waiting', reason: 'manager_not_ready' });
   assert.equal(waiting.result.isError, false);
   assert.equal(nativeCalls, 0);
-  const resource = await request('resources/read', { uri: 'ui://co2-desktop-bridge/status.html' });
-  assert.match(resource.result.contents[0].text, /ui\/initialize/);
   manager = createDesktopAppBridge({ runtimeDir });
   await manager.ready;
   await manager.waitConnected({ timeoutMs: 2000 });
+  for (const meta of [
+    { 'x-codex-turn-metadata': { thread_id: 'synthetic-status-source' } },
+    { 'x-codex-turn-metadata': JSON.stringify({ thread_id: 'synthetic-status-source' }) },
+    { thread: { id: 'synthetic-status-source' } },
+    { codexThreadId: 'synthetic-status-source' },
+  ]) {
+    const retry = await request('tools/call', { ...params, _meta: meta });
+    assert.deepEqual(retry.result.structuredContent, { status: 'connected' });
+    assert.doesNotMatch(JSON.stringify(retry.result), /synthetic-status-source|ui:\/\//);
+  }
   const connected = await request('tools/call', params);
   assert.deepEqual(connected.result.structuredContent, { status: 'connected' });
   assert.equal(manager.sourceThreadId, 'synthetic-status-source');
   assert.equal(nativeCalls, 1);
 });
 
-test('MCP unavailable status stays renderable without claiming a connection or allowing invalid methods', async t => {
+test('MCP connection errors fail closed without allowing arguments or invalid methods', async t => {
   const { runtimeDir, manager } = await fixture(t);
   const request = mcpProcess(t, { runtimeDir });
   await request('initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'synthetic', version: '1' }, capabilities: {} });
@@ -531,14 +542,21 @@ test('MCP unavailable status stays renderable without claiming a connection or a
   assert.deepEqual(unsafe.result.structuredContent, { status: 'unavailable', errorCode: 'unsafe_runtime_directory' });
   assert.equal(unsafe.result.isError, false);
   await fs.chmod(runtimeDir, 0o700);
-  const resource = await request('resources/read', { uri: 'ui://co2-desktop-bridge/status.html' });
-  assert.equal(resource.result.contents[0].mimeType, 'text/html;profile=mcp-app');
+  for (const args of [{ threadId: 'synthetic-id' }, { thread_id: 'synthetic-id' }, [], null]) {
+    const bad = await request('tools/call', { name: 'start_bridge', arguments: args, _meta: { threadId: 'synthetic-source' } });
+    assert.equal(bad.error.message, 'invalid_bridge_arguments');
+  }
+  for (const meta of [{ 'x-codex-turn-metadata': '{' }, { 'x-codex-turn-metadata': { session_id: 'synthetic-id' } }, { threadId: '../bad' }]) {
+    const bad = await request('tools/call', { name: 'start_bridge', arguments: {}, _meta: meta });
+    assert.equal(bad.result.structuredContent.errorCode, 'desktop_source_thread_required');
+  }
   const invalid = await request('not/a/method');
   assert.equal(invalid.result, undefined);
   assert.equal(typeof invalid.error.code, 'number');
 });
 
-test('the App reconnects only for new parent deep links after initialization', async t => {
+async function bridgeView(t, openai) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const { runtimeDir } = await fixture(t);
   const request = mcpProcess(t, { runtimeDir });
   const resource = await request('resources/read', { uri: 'ui://co2-desktop-bridge/status.html' });
@@ -548,7 +566,7 @@ test('the App reconnects only for new parent deep links after initialization', a
   const parent = { postMessage(message, target) { assert.equal(target, '*'); sent.push(JSON.parse(JSON.stringify(message))); } };
   let receive;
   runInNewContext(script, {
-    parent,
+    parent, openai, setTimeout, clearTimeout,
     document: { getElementById(id) { assert.ok(Object.hasOwn(elements, id)); return elements[id]; } },
     addEventListener(name, handler) { assert.equal(name, 'message'); receive = handler; },
   }, { timeout: 1000 });
@@ -556,6 +574,11 @@ test('the App reconnects only for new parent deep links after initialization', a
   const deliver = (data, source = parent) => receive({ source, data: { jsonrpc: '2.0', ...data } });
   const context = url => ({ 'openai/deepLink': { url } });
   const changed = (params, source) => deliver({ method: 'ui/notifications/host-context-changed', params }, source);
+  return { sent, elements, calls, deliver, context, changed };
+}
+
+test('the App reconnects only for new parent deep links after initialization', async t => {
+  const { sent, elements, calls, deliver, context, changed } = await bridgeView(t);
   assert.equal(sent.length, 1);
   assert.equal(sent[0].method, 'ui/initialize');
   changed(context('/?nonce=initial'));
@@ -585,4 +608,200 @@ test('the App reconnects only for new parent deep links after initialization', a
   elements.reconnect.onclick();
   assert.equal(calls().length, 4);
   for (const call of calls()) assert.deepEqual(call.params, { name: 'start_bridge', arguments: {} });
+});
+
+const forkSourceId = '11111111-1111-4111-8111-111111111111', forkTargetId = '22222222-2222-4222-8222-222222222222';
+const forkTool = { name: 'fork_thread', inputSchema: { properties: {
+  threadId: { type: 'string' }, environment: { anyOf: [{ properties: { type: { enum: ['same-directory'] } } }] },
+} } };
+test('a live pre-fork plugin cannot monopolize a manager upgraded in place', async t => {
+  const { runtimeDir, manager, descriptor } = await fixture(t);
+  const legacy = await connectRaw(descriptor);
+  t.after(() => legacy.request.destroy());
+  assert.equal(manager.forkSupport, 'legacy');
+  assert.equal(manager.supportsFork, false);
+  manager.selectThread(forkSourceId);
+  const events = [];
+  for (const event of ['connected', 'disconnected', 'capabilities-changed']) manager.on(event, () => events.push(event));
+  const attempt = async (fields, headers = {}) => {
+    const peer = await connectRaw(descriptor, headers, JSON.stringify({ type: 'hello', protocol: 1,
+      generation: descriptor.generation, sourceThreadId: 'other', itemPaging: true, ...fields }) + '\n');
+    peer.request.destroy();
+    return peer.response.statusCode;
+  };
+  assert.equal(await attempt({ forkThread: true }, { Authorization: 'Bearer invalid' }), 403);
+  assert.equal(await attempt({ forkThread: true }, { Origin: 'http://invalid' }), 403);
+  for (const forkThread of [undefined, false, 'true']) assert.equal(await attempt({ forkThread }), 409);
+  assert.equal(manager.sourceThreadId, 'synthetic-source');
+  const calls = [];
+  const plugin = await startDesktopBridge({ runtimeDir, sourceThreadId: 'updated-plugin',
+    nativeRequest: async (method, params) => method === 'tools/list'
+      ? { tools: [{ name: 'read_thread' }, forkTool] } : catalogOrRead(calls)(method, params) });
+  t.after(() => plugin.close());
+  assert.equal(manager.forkSupport, 'native');
+  assert.equal(manager.sourceThreadId, 'updated-plugin');
+  assert.deepEqual(events, ['capabilities-changed']);
+  assert.deepEqual(calls, [], 'negotiation never reads a conversation');
+  assert.equal((await manager.readPage(forkSourceId, {})).thread.id, forkSourceId);
+  await assert.rejects(manager.readPage(forkTargetId, {}), { code: 'thread_not_selected' });
+  assert.equal(await attempt({ forkThread: true }), 409);
+  assert.equal(manager.sourceThreadId, 'updated-plugin');
+});
+
+test('a competing plugin cannot interrupt an in-flight read or reduce paging support', async t => {
+  const { runtimeDir, manager, descriptor } = await fixture(t);
+  const old = await connectRaw(descriptor, {}, JSON.stringify({ type: 'hello', protocol: 1, generation: descriptor.generation,
+    sourceThreadId: 'legacy', itemPaging: true }) + '\n');
+  t.after(() => old.request.destroy());
+  const peer = await connectRaw(descriptor, {}, JSON.stringify({ type: 'hello', protocol: 1, generation: descriptor.generation,
+    sourceThreadId: 'reduced', forkThread: true }) + '\n');
+  assert.equal(peer.response.statusCode, 409); peer.request.destroy();
+  manager.selectThread(forkSourceId);
+  const reading = manager.readPage(forkSourceId, {});
+  await assert.rejects(startDesktopBridge({ runtimeDir, sourceThreadId: 'new-plugin',
+    nativeRequest: async () => ({ tools: [{ name: 'read_thread' }, forkTool] }) }), { code: 'manager_connection_rejected' });
+  assert.equal(manager.sourceThreadId, 'legacy');
+  assert.equal(manager.connected, true);
+  const rejected = assert.rejects(reading, { code: 'desktop_bridge_reconnecting' });
+  await manager.reconnect();
+  await rejected;
+});
+
+test('the native bridge sends only a selected source and same-directory to fork_thread, never a prompt or a worktree', async t => {
+  const { runtimeDir, manager } = await fixture(t), calls = [];
+  const valid = { status: 'created', synchronization: { status: 'complete' }, environment: { type: 'same-directory' },
+    sourceThreadId: forkSourceId, threadId: forkTargetId, continuation: 'Private host detail' };
+  let reply = valid;
+  const bridge = await startDesktopBridge({ runtimeDir, sourceThreadId: 'fixture-bridge', nativeRequest: async (method, request) => {
+    if (method === 'tools/list') return { tools: [{ name: 'read_thread' }, forkTool] };
+    calls.push({ method, request });
+    return reply === false ? { success: false } : { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(reply) }] };
+  } });
+  t.after(() => bridge.close()); await manager.waitConnected();
+  assert.equal(manager.supportsFork, true);
+  await assert.rejects(manager.forkThread(forkSourceId), { code: 'thread_not_selected' });
+  manager.selectThread(forkSourceId);
+  assert.deepEqual(calls, []);
+  assert.equal(await manager.forkThread(forkSourceId), forkTargetId);
+  assert.equal(calls.length, 1);
+  const { method, request } = calls[0];
+  assert.equal(method, 'tools/call'); assert.equal(request.tool, 'fork_thread');
+  assert.equal(request.threadId, 'fixture-bridge'); assert.equal(request.hostId, 'local');
+  assert.deepEqual(request.arguments, { threadId: forkSourceId, environment: { type: 'same-directory' } });
+  await assert.rejects(manager.readPage(forkTargetId, {}), { code: 'thread_not_selected' });
+  for (const bad of [{ threadId: forkSourceId }, { threadId: 'not-an-id' }, { sourceThreadId: forkTargetId }, { status: 'pending' },
+    { environment: { type: 'worktree' } }, { synchronization: { status: 'failed' } }, { synchronization: null }]) {
+    reply = { ...valid, ...bad };
+    await assert.rejects(manager.forkThread(forkSourceId), { code: 'desktop_fork_unknown' });
+  }
+  reply = false;
+  await assert.rejects(manager.forkThread(forkSourceId), { code: 'desktop_fork_rejected', outcome: 'rejected' });
+  assert.ok(calls.every(call => call.request.tool === 'fork_thread'));
+});
+
+test('an incompatible native fork schema disables only forking and preserves ordinary Desktop reads', async t => {
+  const { runtimeDir, manager } = await fixture(t), calls = [];
+  const bridge = await startDesktopBridge({ runtimeDir, sourceThreadId: 'synthetic', nativeRequest: async (method, params) =>
+    method === 'tools/list' ? { tools: [{ name: 'read_thread' }, { name: 'fork_thread', inputSchema: { properties: {
+      threadId: { type: 'string' }, environment: { anyOf: [null, { properties: { type: { enum: 'same-directory' } } }] },
+    } } }] } : catalogOrRead(calls)(method, params) });
+  t.after(() => bridge.close()); await manager.waitConnected();
+  manager.selectThread(forkSourceId); assert.equal(manager.supportsFork, false);
+  await assert.rejects(manager.forkThread(forkSourceId), { outcome: 'notSubmitted' });
+  assert.equal((await manager.readPage(forkSourceId, {})).thread.id, forkSourceId);
+  assert.deepEqual(calls.map(c => c.params.tool), ['read_thread']);
+});
+
+const connectedResult = { structuredContent: { status: 'connected' } };
+const dismissals = sent => sent.filter(message => message.method === 'ui/notifications/request-teardown');
+
+test('only a fresh authenticated result requests dismissal and teardown leaves no timers or new calls', async t => {
+  let closes = 0;
+  const { sent, elements, calls, deliver, context, changed } = await bridgeView(t, { requestClose() { closes++; } });
+  deliver({ id: 'co2-init', result: { hostContext: context('/?nonce=one') } });
+  changed(context('/?nonce=two'));
+  const [old, current] = calls();
+  deliver({ id: old.id, result: connectedResult });
+  deliver({ id: current.id, result: connectedResult }, {});
+  deliver({ method: 'ui/notifications/tool-result', params: connectedResult });
+  assert.equal(dismissals(sent).length, 0);
+  assert.equal(elements.reconnect.hidden, true);
+  deliver({ id: current.id, result: connectedResult });
+  deliver({ id: current.id, result: connectedResult });
+  assert.deepEqual(dismissals(sent), [{ jsonrpc: '2.0', method: 'ui/notifications/request-teardown', params: {} }]);
+  assert.match(elements.status.textContent, /已连接/);
+  assert.equal(elements.reconnect.hidden, true);
+  deliver({ id: 7, method: 'ui/resource-teardown', params: {} });
+  assert.deepEqual(sent.at(-1), { jsonrpc: '2.0', id: 7, result: {} });
+  changed(context('/?nonce=three'));
+  t.mock.timers.tick(60000);
+  assert.equal(closes, 0);
+  assert.equal(calls().length, 2);
+});
+
+test('failures offer a safe retry and never dismiss, including a late success after timeout', async t => {
+  const { sent, elements, calls, deliver } = await bridgeView(t);
+  deliver({ id: 'co2-init', result: {} });
+  for (const [reply, text] of [
+    [{ result: { structuredContent: { status: 'waiting' } } }, /请打开 Co²/],
+    [{ result: { structuredContent: { status: 'unavailable', errorCode: 'desktop_request_timeout' } } }, /响应超时/],
+    [{ result: { ...connectedResult, isError: true } }, /连接失败/],
+    [{ error: { message: 'private' } }, /连接失败/],
+    [{ result: { structuredContent: { status: 'unavailable', errorCode: 'private' } } }, /连接失败/],
+  ]) {
+    deliver({ id: calls().at(-1).id, ...reply });
+    assert.match(elements.status.textContent, text);
+    assert.doesNotMatch(elements.status.textContent, /private/);
+    assert.equal(elements.reconnect.hidden, false);
+    elements.reconnect.onclick();
+  }
+  t.mock.timers.tick(30000);
+  deliver({ id: calls().at(-1).id, result: connectedResult });
+  assert.match(elements.status.textContent, /连接超时/);
+  assert.equal(elements.reconnect.hidden, false);
+  assert.equal(dismissals(sent).length, 0);
+  elements.reconnect.onclick();
+  deliver({ id: calls().at(-1).id, result: connectedResult });
+  t.mock.timers.tick(60000);
+  assert.equal(dismissals(sent).length, 1);
+  assert.match(elements.status.textContent, /返回原会话/);
+});
+
+test('an older host can close a successful view, but a new deep link cancels the prior fallback', async t => {
+  let closes = 0;
+  const { calls, deliver, context, changed } = await bridgeView(t, { requestClose() { closes++; } });
+  deliver({ id: 'co2-init', result: {} });
+  deliver({ id: calls().at(-1).id, result: connectedResult });
+  changed(context('/?nonce=next'));
+  t.mock.timers.tick(1000);
+  assert.equal(closes, 0);
+  deliver({ id: calls().at(-1).id, result: connectedResult });
+  t.mock.timers.tick(1000);
+  assert.equal(closes, 1);
+});
+
+test('a recovery hint is authenticated, scoped to one generation and grants no read access', async t => {
+  const { manager, descriptor } = await fixture(t);
+  function hint(headers = {}) {
+    return new Promise((resolve, reject) => {
+      const req = http.request({ hostname: '127.0.0.1', port: descriptor.port, path: '/bridge/recovering', method: 'POST',
+        headers: { Authorization: `Bearer ${descriptor.token}`, 'X-Co2-Generation': descriptor.generation,
+          'Content-Length': 0, ...headers } }, res => { res.resume(); resolve(res.statusCode); });
+      req.on('error', reject);
+      req.end();
+    });
+  }
+  assert.equal(await hint({ Authorization: 'Bearer invalid' }), 403);
+  assert.equal(await hint({ Origin: 'http://example.invalid' }), 403);
+  assert.equal(await hint({ Host: 'example.invalid' }), 403);
+  assert.equal(manager.hasSourceContext, false);
+  assert.equal(await hint(), 204);
+  assert.equal(manager.hasSourceContext, true);
+  assert.equal(manager.connected, false);
+  assert.equal(manager.sourceThreadId, null);
+  manager.selectThread('synthetic-selected');
+  await assert.rejects(manager.readPage('synthetic-selected', {}), { code: 'desktop_bridge_disconnected' });
+  await manager.reconnect();
+  assert.equal(await hint(), 403);
+  assert.equal(manager.hasSourceContext, false);
 });

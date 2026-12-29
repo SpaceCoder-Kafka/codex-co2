@@ -1,3 +1,4 @@
+import { historyView } from '../lib/history-view.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -350,4 +351,126 @@ test('Codex hub negotiates fresh preview-only reads and fails closed when the fu
   project = root;
   assert.equal((await session.read()).sourceAvailable, undefined);
   await assert.rejects(read());
+});
+
+test('native reasons cross the hub once per turn and never become dialogue or arbitrary tool output', { skip: !posix }, async t => {
+  const { connection, codex } = await setup(t);
+  const tool = { id: 'x', type: 'mcpToolCall', server: 'local', tool: 'inspect', status: 'failed',
+    error: { message: 'Cannot inspect\nAuthorization: Bearer SYNTHETIC_SECRET' },
+    result: { content: [{ type: 'text', text: 'Only in the card' }] } };
+  const question = { id: 'ask', type: 'userMessage', content: [{ type: 'text', text: 'Try once' }] };
+  codex.turns = [
+    { id: 'prior', status: 'completed', items: [tool] },
+    { id: 'empty', status: 'failed', items: [], error: { codexErrorInfo: 'usageLimitExceeded' } },
+    { id: 'filtered', status: 'failed', items: [{ type: 'reasoning', id: 'internal' }], error: { message: 'HIDDEN' } },
+    { id: 'latest', status: 'failed', items: [question], error: { message: 'Service busy', additionalDetails: 'PRIVATE' } },
+  ];
+  const session = await openHostSession(connection, THREAD);
+  const thread = new HostedThread({ session, threadId: THREAD });
+  t.after(() => { thread.close(); return session.close(); });
+  const snapshot = await thread.start();
+  assert.deepEqual(snapshot.items.map(item => item.id), ['x', 'ask']);
+  assert.equal(snapshot.items[0].turnStatus, 'completed');
+  assert.equal(snapshot.items[1].turnStatus, 'failed');
+  assert.deepEqual(snapshot.notices.map(n => n.kind), ['tool', 'failed', 'failed']);
+  const [call, empty, last] = snapshot.notices;
+  assert.equal(call.itemId, 'x');
+  assert.equal(call.turnId, snapshot.items[0].turnId);
+  assert.match(call.text, /Cannot inspect/);
+  assert.equal(empty.empty, true);
+  assert.equal(empty.beforeTurnId, last.turnId);
+  assert.match(empty.text, /额度/);
+  assert.deepEqual(last, { kind: 'failed', text: 'Service busy', turnId: snapshot.items[1].turnId });
+  assert.doesNotMatch(JSON.stringify(snapshot), /HIDDEN|PRIVATE|SYNTHETIC_SECRET|Only in the card|latest/);
+  const detail = JSON.parse((await thread.readActivity(snapshot.items[0].detailId)).bytes);
+  assert.match(detail.text, /Only in the card/);
+  assert.equal(detail.text.split('Cannot inspect').length, 2);
+  assert.doesNotMatch(detail.text, /SYNTHETIC_SECRET/);
+  const owner = new HostedThread({ session, threadId: THREAD }).exportSnapshot(await session.readExport());
+  assert.doesNotMatch(JSON.stringify(owner), /Service busy|额度|Cannot inspect|notices/);
+});
+
+test('long notice previews respect the snapshot budget and pages expire with version, room or session', { skip: !posix }, async t => {
+  const { connection, codex } = await setup(t);
+  const message = '额度提示🙂'.repeat(9500);
+  const items = Array.from({ length: 505 }, (_, i) => ({ id: 'q' + i, type: 'userMessage', content: [{ type: 'text', text: '消息 ' + i }] }));
+  codex.turns = [{ id: 'native-id', status: 'failed', items, error: { message } }];
+  const session = await openHostSession(connection, THREAD);
+  const thread = new HostedThread({ session, threadId: THREAD });
+  const second = new HostedThread({ session, threadId: THREAD });
+  t.after(() => { thread.close(); second.close(); return session.close(); });
+  const snapshot = await thread.start();
+  assert.ok(Buffer.byteLength(JSON.stringify(snapshot)) < 48 * 1024);
+  assert.equal(snapshot.items.at(-1).id, 'q504');
+  assert.equal(snapshot.notices.length, 1);
+  const n = snapshot.notices[0];
+  assert.equal(n.turnId, snapshot.items.at(-1).turnId);
+  assert.equal(n.totalChars, message.length);
+  const request = { ref: n.ref, version: n.version, offset: n.text.length, limit: 1001 };
+  const history = await thread.sharedHistory();
+  assert.equal(history.historyItems.items.length, 505);
+  assert.deepEqual(history.historyItems.notices, [n]);
+  assert.deepEqual(history.noticePage(request), thread.noticePage(request));
+  let read = n.text;
+  while (read.length < message.length) {
+    const page = thread.noticePage({ ...request, offset: read.length });
+    assert.ok(page.text.length && page.text.isWellFormed());
+    read += page.text;
+  }
+  assert.equal(read, message);
+  for (const change of [{ version: '0'.repeat(64) }, { offset: -1 }, { offset: 5 }, { limit: 1 }, { limit: 20001 }])
+    assert.equal(thread.noticePage({ ...request, ...change }), null);
+  await second.start();
+  assert.equal(second.noticePage(request), null);
+  codex.turns[0].error.message = message + '!';
+  codex.emit('notification', { method: 'thread/status/changed', params: { threadId: THREAD } });
+  await until(async () => (await thread.refresh()).notices[0].version !== n.version, 'reason-only update');
+  assert.equal(thread.noticePage(request), null);
+  const updated = thread.snapshot.notices[0];
+  assert.equal(updated.ref, n.ref);
+  assert.ok(thread.noticePage({ ...request, version: updated.version }));
+  thread.close();
+  assert.equal(thread.noticePage({ ...request, version: updated.version }), null);
+});
+
+test('a notice-only history is anchored to a native empty turn without manufacturing messages', { skip: !posix }, async t => {
+  const { connection, codex } = await setup(t);
+  codex.turns = Array.from({ length: 14 }, (_, i) => ({ id: 'empty-' + i, status: 'failed', items: [],
+    error: { message: String(i).padStart(2, '0') + '合成原因'.repeat(150) } }));
+  const session = await openHostSession(connection, THREAD);
+  const thread = new HostedThread({ session, threadId: THREAD });
+  t.after(() => { thread.close(); return session.close(); });
+  const snapshot = await thread.start();
+  assert.deepEqual(snapshot.items, []);
+  assert.equal(snapshot.historyTruncated, true);
+  assert.match(snapshot.notices.at(-1).text, /^13/);
+  const history = (await thread.sharedHistory()).historyItems;
+  const expanded = historyView(snapshot, { ...history, id: 'history' }, { live: true });
+  assert.equal(expanded.historyId, 'history');
+  assert.equal(expanded.notices.length, 14);
+  assert.match(expanded.notices[0].text, /^00/);
+  assert.equal(expanded.items.length, 0);
+});
+
+test('turn reasons outrank tool previews and a live review signal keeps its known turn', { skip: !posix }, async t => {
+  const { connection, codex } = await setup(t);
+  const ask = id => ({ id, type: 'userMessage', content: [{ type: 'text', text: 'A question' }] });
+  const tools = Array.from({ length: 12 }, (_, n) => ({ id: 'tool-' + n, type: 'mcpToolCall', tool: 'lookup', status: 'failed',
+    error: { message: '详情'.repeat(500) } }));
+  codex.turns = [
+    { id: 'earlier', status: 'failed', items: [ask('previous')], error: { message: 'Already known' } },
+    { id: 'in-flight', status: 'inProgress', items: [ask('latest'), ...tools] },
+  ];
+  const session = await openHostSession(connection, THREAD);
+  const thread = new HostedThread({ session, threadId: THREAD });
+  t.after(() => { thread.close(); return session.close(); });
+  const snapshot = await thread.start();
+  assert.equal(snapshot.notices[0].text, 'Already known');
+  assert.ok(snapshot.notices.length < tools.length);
+  const turnId = snapshot.items.find(i => i.id === 'latest').turnId;
+  codex.emit('notification', { method: 'error', params: { threadId: THREAD, turnId: 'in-flight', willRetry: false,
+    error: { codexErrorInfo: 'misalignmentPolicyViolation', message: 'Review before continuing.' } } });
+  const paused = await until(async () => (await thread.refresh()).notices.find(n => n.kind === 'paused'), 'live pause');
+  assert.deepEqual(paused, { kind: 'paused', turnId, text: 'Review before continuing.' });
+  assert.equal((await thread.sharedHistory()).historyItems.notices.some(n => n.kind === 'paused'), false);
 });

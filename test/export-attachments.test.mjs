@@ -11,9 +11,10 @@ import { strFromU8, unzipSync } from 'fflate';
 import { installPreviewMarkup } from '../lib/preview-markup.mjs';
 import { ownerExporter, selectedManifest } from '../lib/conversation-export.mjs';
 import { openCodexRpcSession } from '../lib/codex-provider.mjs';
+import { activityDetail, activityItem } from '../lib/thread-activities.mjs';
 import { attachmentType, DEFAULT_EXPORT_POLICY, exportPolicy } from '../lib/export-policy.mjs';
 import { importManifestFromGuestView } from '../lib/import-handoff.mjs';
-import { htmlFile, markdownFile, resources } from '../public/export.mjs';
+import { choose, htmlFile, markdownFile, resources } from '../public/export.mjs';
 
 const original = Uint8Array.of(0, 1, 254, 255);
 const ref = { id: 'a'.repeat(64), kind: 'download', name: 'report.zip' };
@@ -60,12 +61,16 @@ test('file-only Markdown archives keep original bytes, names, links and fragment
   assert.doesNotMatch(text, /\.coop|#attachment|\/synthetic\/missing/);
 });
 
-test('HTML contains download-only data links, readable omissions and no external fetches or executable file markup', async t => {
+async function installExportDOM(t) {
   const { document } = parseHTML('<!doctype html><html><body></body></html>');
   const window = { markdownit: MarkdownIt, Co2Previews: { installPreviewMarkup } };
   vm.runInNewContext(await fs.readFile(new URL('../public/markdown.js', import.meta.url), 'utf8'), { window, document, URL });
   Object.assign(globalThis, { window, document });
   t.after(() => { delete globalThis.window; delete globalThis.document; });
+}
+
+test('HTML contains download-only data links, readable omissions and no external fetches or executable file markup', async t => {
+  await installExportDOM(t);
   const items = [item, unique, { role: 'user', text: '', files: [{ ...ref, id: 'unsafe', name: '../<img onerror="bad">.html' }] }];
   const assets = await resources(items, source, {});
   const file = await htmlFile({ title: 'Test', items, assets }, async (_, options) => {
@@ -89,6 +94,57 @@ test('HTML contains download-only data links, readable omissions and no external
   assert.match(page.querySelector('section').textContent, /受保护的本机文件，未导出/);
   assert.equal(page.querySelectorAll('script').length, 1);
   assert.match(file.data, /default-src 'none'/);
+});
+
+test('HTML, Markdown and Agent import include only explicitly selected tool errors, never native notices or their handles', async t => {
+  await installExportDOM(t);
+  const makeTool = (id, message) => activityItem({ id, type: 'mcpToolCall', server: 'synthetic', tool: 'lookup',
+    status: 'failed', error: { message, stack: 'private-stack' } }, Buffer.alloc(32, 7));
+  const selected = makeTool('one', 'Selected tool failure'), omitted = makeTool('two', 'Other tool failure');
+  const stub = tool => ({ ...JSON.parse(JSON.stringify(tool)), turnId: 'first' });
+  const handles = { ref: 'd'.repeat(64), version: 'e'.repeat(64), totalChars: 4455 };
+  const snapshot = { type: 'snapshot', status: 'idle', title: 'Synthetic export', items: [
+    { id: 'q', role: 'user', text: 'First question', turnId: 'first', turnStatus: 'failed' },
+    stub(selected), stub(omitted),
+    { id: 'next', role: 'user', text: 'Next question', turnId: 'next', turnStatus: 'interrupted' },
+  ], notices: [
+    { kind: 'failed', turnId: 'first', text: 'Native quota failure', retryAt: '2026-12-25T12:00:00Z', ...handles },
+    { kind: 'paused', turnId: 'next', text: 'Native pause' },
+    { kind: 'tool', turnId: 'first', itemId: selected.id, text: 'Tool preview only' },
+  ] };
+  const view = choose(snapshot);
+  assert.deepEqual([...view.checked], [0, 3]);
+  const check = async (view, include) => {
+    const indices = [...view.checked].sort((a, b) => a - b), items = indices.map(i => view.items[i]);
+    const reads = [];
+    const detail = item => {
+      reads.push(item.detailId);
+      return JSON.parse(activityDetail(item.id === selected.id ? selected : omitted).bytes);
+    };
+    const args = async format => ({ title: view.title, items,
+      assets: await resources(items, { detail }, view, undefined, undefined, format) });
+    const html = await htmlFile(await args('html'), async () => () => {});
+    const md = markdownFile(await args('md'));
+    const manifest = await selectedManifest(snapshot, { title: view.title, indices }, detail);
+    assert.deepEqual(reads, include ? Array(3).fill(selected.detailId) : []);
+    for (const text of [html.data, strFromU8(md.data), JSON.stringify(manifest)]) {
+      assert.match(text, /First question/);
+      assert.equal(text.match(/Selected tool failure/g)?.length ?? 0, include ? 1 : 0);
+      assert.doesNotMatch(text, /Other tool failure|private-stack|Native quota failure|2026-12-25|Native pause|Tool preview only/);
+      for (const id of [handles.ref, handles.version, selected.detailId, omitted.detailId]) assert.ok(!text.includes(id));
+    }
+    if (include) {
+      assert.match(parseHTML(html.data).document.querySelector('details code').textContent, /Selected tool failure/);
+      assert.match(manifest.messages[1].text, /历史执行记录.*tool/);
+    }
+  };
+  await check(view, false);
+  view.checked.add(1);
+  await check(view, true);
+  const changed = choose({ ...snapshot, items: snapshot.items.with(1, stub(makeTool('one', 'Changed error'))) }, view);
+  assert.equal(changed.checked.has(1), false, 'a changed tool detail needs a fresh selection');
+  view.checked.delete(1);
+  await check(view, false);
 });
 
 test('file exports fetch only eligible originals once, prefer paired images and never upgrade previews or URLs', async () => {

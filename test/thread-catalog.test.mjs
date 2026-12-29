@@ -26,6 +26,18 @@ async function fixture(t) {
   return { dir, indexPath, db, add, catalog: createThreadCatalog({ indexPath }) };
 }
 
+test('bridge return picks the newest visible metadata or verifies an explicit target', async t => {
+  const f = await fixture(t);
+  assert.equal(await f.catalog.returnTarget(), null);
+  const selected = f.add('Selected', 1);
+  const newest = [f.add('One', 2), f.add('Two', 2, 0, '/other')].sort().at(-1);
+  const archived = f.add('Archived', 3, 1), blank = f.add('  ', 4);
+  assert.equal(await f.catalog.returnTarget(), newest);
+  assert.equal(await f.catalog.returnTarget(selected), selected);
+  f.db.prepare('UPDATE threads SET archived=1 WHERE id=?').run(selected);
+  for (const id of [selected, archived, blank, randomUUID(), 'bad', null]) assert.equal(await f.catalog.returnTarget(id), null);
+});
+
 test('catalog paginates all metadata, searches bound literal text, and never returns bodies or writes the index', async t => {
   const f = await fixture(t);
   for (let i = 0; i < 205; i++) f.add(`Chat ${i}`, i);
@@ -123,6 +135,8 @@ test('spawned children are hidden at every depth while existing sharing IDs rema
   edge.run(root, child, 'active');
   edge.run(child, grandchild, 'closed');
   edge.run(randomUUID(), orphan, 'closed');
+  assert.equal(await f.catalog.returnTarget(), root);
+  assert.equal(await f.catalog.returnTarget(child), null);
 
   for (const search of ['', '/synthetic/project']) {
     const page = await f.catalog.list({ search });
@@ -136,4 +150,18 @@ test('spawned children are hidden at every depth while existing sharing IDs rema
     assert.deepEqual(page.threads, []);
   }
   for (const id of [root, child, grandchild, orphan]) assert.equal(await f.catalog.contains(id), true);
+});
+
+test('API metadata keeps ordinary headless IDs with blank titles but rejects truncated, child and archived paths', async t => {
+  const f = await fixture(t);
+  const project = id => f.catalog.projectFor(id, { topLevelOnly: true });
+  const headless = f.add('', 1), child = f.add('Worker', 2), archived = f.add('Archived', 3, 1);
+  assert.equal(await project(headless), '/synthetic/project');
+  assert.equal(await project(archived), null);
+  assert.equal(await project(f.add('Long', 4, 0, '/synthetic/' + 'a'.repeat(4096))), null);
+  assert.equal(await project(f.add('Invalid', 5, 0, '/synthetic/project\0-other')), null);
+  f.db.exec('CREATE TABLE thread_spawn_edges(parent_thread_id TEXT,child_thread_id TEXT)');
+  f.db.prepare('INSERT INTO thread_spawn_edges VALUES(?,?)').run(headless, child);
+  assert.equal(await project(child), null);
+  assert.equal(await f.catalog.projectFor(child), '/synthetic/project');
 });

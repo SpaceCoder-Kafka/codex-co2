@@ -171,7 +171,7 @@ test('real admitted relay sends only current room activity details in bounded ch
   pending.send({ type: 'activity-request', activityId: 'a'.repeat(64) });
   await until(() => pending.messages.find(m => m.type === 'not-admitted'));
   const peer = await h.join(room), item = peer.snapshot.items.find(i => i.role === 'activity');
-  assert.deepEqual(peer.snapshot.capabilities, ['file-original', 'activity-details', 'transfer-ack', 'ack-lane', 'resource-lane']);
+  assert.deepEqual(peer.snapshot.capabilities, ['file-original', 'activity-details', 'transfer-ack', 'notice-pages', 'ack-lane', 'resource-lane']);
   peer.send({ type: 'activity-request', activityId: item.detailId });
   await until(() => peer.messages.find(m => m.payload?.type === 'activity-chunk' && m.payload.index + 1 === m.payload.total));
   const chunks = peer.messages.filter(m => m.payload?.type === 'activity-chunk').map(m => m.payload);

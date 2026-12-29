@@ -226,23 +226,26 @@ test('bridge diagnostics separate list, registration and native navigation failu
   }
 });
 
-test('queue wake requests background delivery while opening the bridge and explicit thread stay interactive', async () => {
+test('queue wake requests background delivery and only explicit thread navigation is interactive', async () => {
   const calls = [];
   const launcher = await createDesktopAppLauncher({ runtimeDir: '/synthetic/runtime', resourceRoot,
     executables: { cliPath: '/synthetic/official/codex', nodePath: '/synthetic/official/node' },
     execute: async (file, args) => { calls.push({ file, args }); } });
   const threadId = '00000000-0000-4000-8000-000000000001';
   await launcher.wakeThread(threadId);
-  await launcher.openBridge();
+  assert.equal(launcher.launch, undefined);
   await launcher.openThread(threadId);
   await assert.rejects(launcher.openThread(`${threadId}?redirect=other`), /Invalid thread ID/);
   await assert.rejects(launcher.openThread([threadId]), /Invalid thread ID/);
   assert.deepEqual(calls[0], { file: '/usr/bin/open', args: ['-g', `codex://threads/wake/${threadId}`] });
-  assert.equal(calls[1].file, '/usr/bin/open');
-  assert.equal(calls[1].args.length, 1);
-  assert.ok(calls[1].args[0].startsWith(launcher.link + '?path='));
-  assert.deepEqual(calls[2], { file: '/usr/bin/open', args: [`codex://threads/${threadId}`] });
-  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[1], { file: '/usr/bin/open', args: [`codex://threads/${threadId}`] });
+  assert.equal(calls.length, 2);
+  await launcher.openBridge();
+  const opened = new URL(calls[2].args[0]);
+  assert.equal(opened.protocol, 'codex:');
+  assert.equal(opened.hostname, 'plugins');
+  assert.equal(opened.pathname, `/${encodeURIComponent(launcher.pluginId)}/app/start_bridge`);
+  assert.match(opened.searchParams.get('path'), /^\/\?nonce=[a-f0-9-]{36}$/);
 });
 
 test('bridge installation checks only query the scoped CLI and never publish, register, install or navigate', async t => {
@@ -302,19 +305,12 @@ test('bootstrap installs only bundled local source and uses official URLs withou
   };
   const launcher = await createDesktopAppLauncher({ runtimeDir, resourceRoot,
     executables: { cliPath: '/synthetic/official/codex', nodePath: '/synthetic/official/node' }, execute, openUrl });
-  await Promise.all([launcher.launch(), launcher.launch()]);
+  await Promise.all([launcher.ensureInstalled(), launcher.ensureInstalled()]);
   assert.deepEqual(calls.map(c => c.args[1]), ['list', 'marketplace', 'marketplace', 'list']);
   assert.ok(calls.every(c => c.file === '/synthetic/official/codex' && c.args[0] === 'plugin'));
   assert.equal(calls.some(c => c.args.includes('exec') || c.args.includes('thread/start')), false);
   assert.equal(new URL(urls[0]).pathname, '/co2-desktop-bridge');
-  assert.ok(urls.slice(1).every(value => {
-    const url = new URL(value);
-    return url.protocol === 'codex:' && url.hostname === 'plugins'
-      && url.pathname === `/${encodeURIComponent(launcher.pluginId)}/app/start_bridge`
-      && /^\/\?nonce=[a-f0-9-]{36}$/.test(url.searchParams.get('path'));
-  }));
-  assert.equal(new Set(urls).size, 3);
-  assert.equal(new URL(launcher.link).search, '');
+  assert.equal(urls.length, 1);
   const manifestPath = path.join(runtimeDir, 'desktop-app-plugin/plugins/co2-desktop-bridge/.mcp.json');
   const servers = JSON.parse(await fs.readFile(manifestPath, 'utf8')).mcpServers;
   assert.equal(Object.keys(servers).length, 1);
@@ -337,30 +333,30 @@ test('bootstrap installs only bundled local source and uses official URLs withou
   // A previous release registered only the bridge. Refreshing the same
   // marketplace must expose the new item even when the bridge is up to date.
   catalog.plugins.pop(); await fs.writeFile(catalogFile, JSON.stringify(catalog));
-  await launcher.launch(); // A one-click reconnect can reuse generated files.
+  await launcher.ensureInstalled(); // A one-click reconnect can reuse generated files.
   assert.equal(JSON.parse(await fs.readFile(catalogFile)).plugins[1].name, 'co2-agent');
   const restarted = await createDesktopAppLauncher({ runtimeDir, resourceRoot,
     executables: { cliPath: '/synthetic/official/codex', nodePath: '/synthetic/official/node' }, execute,
     openUrl });
-  await restarted.launch(); // A new Co² process can reuse the same runtime.
+  await restarted.ensureInstalled(); // A new Co² process can reuse the same runtime.
   assert.deepEqual(calls.map(c => c.args[1]), ['list', 'marketplace', 'marketplace', 'list', 'list', 'list']);
-  assert.equal(new Set(urls).size, 5); // Each retry reaches an already-open App.
+  assert.equal(urls.length, 1, 'retries must not navigate Desktop');
   await launcher.wakeThread('00000000-0000-4000-8000-000000000001');
   assert.equal(urls.at(-1), 'codex://threads/wake/00000000-0000-4000-8000-000000000001');
   await assert.rejects(launcher.wakeThread('../other-command'));
   installed.enabled = false;
   const urlCount = urls.length;
-  await assert.rejects(restarted.launch(), /已停用/);
+  await assert.rejects(restarted.ensureInstalled(), /已停用/);
   assert.equal(calls.at(-1).args[1], 'list');
   assert.equal(urls.length, urlCount);
   installed.enabled = true;
   installed.version = 'old';
-  await restarted.launch();
+  await restarted.ensureInstalled();
   assert.deepEqual(calls.slice(-5).map(c => c.args[1]), ['list', 'marketplace', 'list', 'add', 'list']);
   installed = undefined; // User uninstalled the plugin between manager launches.
   assert.equal(await restarted.isInstalled(), false);
-  await restarted.launch();
-  assert.equal(new URL(urls.at(-2)).searchParams.get('marketplacePath'), path.join(marketplace, '.agents/plugins/marketplace.json'));
+  await restarted.ensureInstalled();
+  assert.equal(new URL(urls.at(-1)).searchParams.get('marketplacePath'), path.join(marketplace, '.agents/plugins/marketplace.json'));
   assert.equal(await restarted.isInstalled(), true);
 });
 
@@ -399,7 +395,7 @@ test('an uncertain plugin install never opens the bridge or reports launch succe
     execute: async (_file, args) => ({ stdout: args[1] === 'list' ? '{"installed":[]}' :
       args[2] === 'list' ? '{"marketplaces":[]}' : '{"pluginId":"wrong","version":"wrong"}' }),
     openUrl: async () => { opened = true; } });
-  await assert.rejects(launcher.launch(), /无法注册/);
+  await assert.rejects(launcher.ensureInstalled(), /无法注册/);
   assert.equal(opened, false);
 });
 
@@ -414,7 +410,7 @@ test('an unconfirmed native install leaves the running Desktop alone and keeps t
       return { stdout: JSON.stringify(args[1] === 'list' ? { installed: [] }
         : args[2] === 'list' ? { marketplaces: [] } : { marketplaceName: launcher.pluginId.split('@')[1], installedRoot: args[3] }) };
     }, openUrl: async url => urls.push(new URL(url)) });
-  await assert.rejects(launcher.launch(), { code: 'DESKTOP_BRIDGE_INSTALL_PENDING' });
+  await assert.rejects(launcher.ensureInstalled(), { code: 'DESKTOP_BRIDGE_INSTALL_PENDING' });
   assert.deepEqual(commands, [['plugin', 'list'], ['plugin', 'marketplace'], ['plugin', 'marketplace'], ['plugin', 'list']]);
   assert.equal(urls.length, 1);
   assert.equal(urls[0].pathname, '/co2-desktop-bridge');
@@ -467,26 +463,25 @@ test('an enabled older local bridge is updated once through the qualified offici
   assert.equal(state.version, launcher.version);
   assert.equal(commands.filter(args => args[1] === 'add').length, 1);
   assert.deepEqual(urls, [], 'upgrading must not rely on a detail page changing an installed version');
-  await launcher.launch();
+  await launcher.ensureInstalled();
   assert.equal(commands.filter(args => args[1] === 'add').length, 1);
-  assert.equal(urls.length, 1);
-  assert.ok(urls[0].startsWith(launcher.link + '?path='));
+  assert.deepEqual(urls, []);
 });
 
 test('bridge updates reject false receipts and an unchanged installed cache without opening the bridge', async t => {
   for (const receipt of [{ pluginId: 'other' }, { name: 'other' }, { marketplaceName: 'other' }, { version: 'other' }]) {
     const { launcher, state, urls } = await bridgeUpgradeFixture(t);
     state.receipt = receipt;
-    await assert.rejects(launcher.launch(), { code: 'DESKTOP_BRIDGE_UPDATE_FAILED' });
+    await assert.rejects(launcher.ensureInstalled(), { code: 'DESKTOP_BRIDGE_UPDATE_FAILED' });
     assert.deepEqual(urls, []);
   }
   const { launcher, state, urls } = await bridgeUpgradeFixture(t);
   state.keepOld = true;
-  await assert.rejects(launcher.launch(), { code: 'DESKTOP_BRIDGE_UPDATE_FAILED' });
+  await assert.rejects(launcher.ensureInstalled(), { code: 'DESKTOP_BRIDGE_UPDATE_FAILED' });
   assert.deepEqual(urls, []);
   state.keepOld = false;
   state.error = new Error('NEVER_EXPOSE_NATIVE_STDERR_OR_PRIVATE_PATH');
-  await assert.rejects(launcher.launch(), error => error.code === 'DESKTOP_BRIDGE_UPDATE_FAILED'
+  await assert.rejects(launcher.ensureInstalled(), error => error.code === 'DESKTOP_BRIDGE_UPDATE_FAILED'
     && !error.message.includes('NEVER_EXPOSE'));
   assert.deepEqual(urls, []);
 });
@@ -503,13 +498,13 @@ test('disabled, ambiguous or foreign bridge installations are never updated', as
   ]) {
     const { launcher, state, commands, urls } = await bridgeUpgradeFixture(t);
     mutate(state);
-    await assert.rejects(launcher.launch());
+    await assert.rejects(launcher.ensureInstalled());
     assert.equal(commands.some(args => args[1] === 'add' || args[1] === 'remove'), false);
     assert.deepEqual(urls, []);
   }
   const { launcher, state, urls } = await bridgeUpgradeFixture(t);
   state.onAdd = () => { state.row = { source: { source: 'local', path: '/synthetic/unexpected' } }; };
-  await assert.rejects(launcher.launch(), { code: 'DESKTOP_BRIDGE_SOURCE_CONFLICT' });
+  await assert.rejects(launcher.ensureInstalled(), { code: 'DESKTOP_BRIDGE_SOURCE_CONFLICT' });
   assert.deepEqual(urls, []);
 });
 
@@ -518,12 +513,12 @@ test('bridge upgrade cancellation does not mutate plugins and fresh installs sti
   const launcher = await createDesktopAppLauncher({ ...f.options, signal: controller.signal });
   f.setLauncher(launcher);
   f.state.onMarketplace = () => controller.abort();
-  await assert.rejects(launcher.launch(), { name: 'AbortError' });
+  await assert.rejects(launcher.ensureInstalled(), { name: 'AbortError' });
   assert.equal(f.commands.some(args => args[1] === 'add'), false);
   assert.deepEqual(f.urls, []);
   const fresh = await bridgeUpgradeFixture(t);
   fresh.state.version = null;
-  await assert.rejects(fresh.launcher.launch(), { code: 'DESKTOP_BRIDGE_INSTALL_PENDING' });
+  await assert.rejects(fresh.launcher.ensureInstalled(), { code: 'DESKTOP_BRIDGE_INSTALL_PENDING' });
   assert.equal(fresh.commands.some(args => args[1] === 'add'), false);
   assert.equal(fresh.urls.length, 1);
   assert.ok(new URL(fresh.urls[0]).searchParams.has('marketplacePath'));
