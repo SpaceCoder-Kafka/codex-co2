@@ -6,6 +6,15 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <link>https://github.com/SpaceCoder-Kafka/codex-co2</link>
     <description>Real-time collaboration for Codex</description>
     <item>
+      <title>Codex Co² 0.8.0 (Build 58)</title>
+      <link>https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.8.0</link>
+      <pubDate>Tue, 29 Dec 2026 07:58:23 GMT</pubDate>
+      <sparkle:version>58</sparkle:version>
+      <sparkle:shortVersionString>0.8.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <enclosure url="https://github.com/SpaceCoder-Kafka/codex-co2/releases/download/v0.8.0/Codex-Co2-0.8.0-build58-x86_64.dmg" sparkle:edSignature="LL9uINJ9xWI642rkPEydIg+q8Kn+EIXpxjQpYOpTQ+3Xdw/2reZdF/hWyBnWZH6gCnKZKY9Le7iaYZMXjfUBCg==" length="73197475" type="application/octet-stream"></enclosure>
+    </item>
+<item>
       <title>Codex Co² 0.7.5 (Build 57)</title>
       <link>https://github.com/SpaceCoder-Kafka/codex-co2/releases/tag/v0.7.5</link>
       <pubDate>Wed, 23 Dec 2026 04:11:05 GMT</pubDate>
@@ -61,6 +70,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     </item>
   </channel>
 </rss><!-- sparkle-signatures:
-edSignature: EYfV1alJH63srWC/gtVInHvK3sG7lVzDlxJ/ZHELXWpN93LvgX8olZ9nIP0eROdTIvUaIV/YK+NAm4rusnojAA==
-length: 4756
+edSignature: SSCmsPLXgI6egfKcovYoakz13zynwuVyL++FQ3gfOpr7BSNoQxrl4wTjM3SRSPL74f3pK/ZiLQfJpE8cjmH5Ag==
+length: 5452
 -->
